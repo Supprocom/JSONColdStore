@@ -11,6 +11,7 @@ public sealed class JsonColdStoreOptionsBuilder
     private JsonColdStoreStartupMode _startupMode = JsonColdStoreStartupMode.MetadataOnly;
     private JsonColdStoreDurability _durability = JsonColdStoreDurability.ManifestedAtomicWrites;
     private bool _fsyncOnWrite = true;
+    private TimeSpan _writerLockTimeout = TimeSpan.FromSeconds(30);
     private JsonColdStoreAsyncFlushOptions _asyncFlush = new();
     private JsonColdStoreRetryOptions _flushRetry = JsonColdStoreRetryOptions.DefaultFlushRetry;
     private JsonColdStoreRetryOptions _transactionReplay = JsonColdStoreRetryOptions.DefaultTransactionReplay;
@@ -214,6 +215,14 @@ public sealed class JsonColdStoreOptionsBuilder
         return this;
     }
 
+    /// <summary>Sets how long a writer waits for a busy writer lock; internal, not part of the public API.</summary>
+    internal JsonColdStoreOptionsBuilder UseWriterLockTimeout(TimeSpan timeout)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.Zero);
+        _writerLockTimeout = timeout;
+        return this;
+    }
+
     /// <summary>Builds an immutable options instance.</summary>
     public JsonColdStoreOptions Build() => new()
     {
@@ -223,6 +232,7 @@ public sealed class JsonColdStoreOptionsBuilder
         StartupMode = _startupMode,
         Durability = _durability,
         FsyncOnWrite = _fsyncOnWrite,
+        WriterLockTimeout = _writerLockTimeout,
         AsyncFlush = _asyncFlush,
         FlushRetry = _flushRetry,
         TransactionReplay = _transactionReplay,

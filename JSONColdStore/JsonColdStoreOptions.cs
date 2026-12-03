@@ -52,6 +52,9 @@ public sealed record JsonColdStoreOptions
 
     /// <summary>Behavior for query shapes that require full scans.</summary>
     public JsonColdStoreScanPolicy FullScanPolicy { get; init; } = JsonColdStoreScanPolicy.FailUnlessExplicit;
+
+    /// <summary>How long a writer waits for a busy writer lock before failing. Zero fails at once.</summary>
+    internal TimeSpan WriterLockTimeout { get; init; } = TimeSpan.FromSeconds(30);
 }
 
 /// <summary>Encrypted-at-rest provider configuration.</summary>

@@ -341,7 +341,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
         await using var firstSession = await JsonColdStoreDatabaseSession.OpenAsync(options);
 
         await Assert.ThrowsAsync<InvalidOperationException>(
-            () => JsonColdStoreDatabaseSession.OpenAsync(options));
+            () => JsonColdStoreDatabaseSession.OpenAsync(options with { WriterLockTimeout = TimeSpan.Zero }));
     }
 
     [Fact]

@@ -907,7 +907,9 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     {
         var directory = TestDirectory("ensure-deleted-locked-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
-        builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+        builder.UseJsonColdStoreDatabase(
+            directory,
+            store => store.UseFsyncOnWrite(false).UseWriterLockTimeout(TimeSpan.Zero));
         var storageOptions = new JsonColdStoreOptionsBuilder(directory)
             .UseFsyncOnWrite(false)
             .Build();

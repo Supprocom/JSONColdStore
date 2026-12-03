@@ -7,6 +7,10 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
 {
     internal const string LockDirectoryName = "_locks";
     internal const string WriterLockFileName = "write.lock";
+    internal const string OwnerFileName = "write.owner.json";
+
+    private static readonly TimeSpan InitialRetryDelay = TimeSpan.FromMilliseconds(10);
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMilliseconds(200);
 
     private static readonly JsonSerializerOptions LockJsonOptions = new()
     {
@@ -16,12 +20,14 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
 
     private readonly FileStream _stream;
     private readonly string _lockPath;
+    private readonly string? _ownerPath;
     private bool _disposed;
 
-    private JsonColdStoreDatabaseLock(FileStream stream, string lockPath)
+    private JsonColdStoreDatabaseLock(FileStream stream, string lockPath, string? ownerPath)
     {
         _stream = stream;
         _lockPath = lockPath;
+        _ownerPath = ownerPath;
     }
 
     internal static async Task<JsonColdStoreDatabaseLock> AcquireAsync(
@@ -42,42 +48,96 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
             lockPath,
             "The JSONColdStore writer lock file cannot be a reparse point.");
 
-        FileStream stream;
+        var ownerPath = Path.Combine(Path.GetDirectoryName(lockPath)!, OwnerFileName);
+        var stopwatch = Stopwatch.StartNew();
+        var delay = InitialRetryDelay;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var stream = TryOpen(lockPath, out var busy);
+            if (stream is not null)
+            {
+                var lockInfo = JsonColdStoreLockInfo.Create();
+                var lockBytes = JsonSerializer.SerializeToUtf8Bytes(lockInfo, LockJsonOptions);
+                try
+                {
+                    stream.SetLength(0);
+                    await stream.WriteAsync(lockBytes, cancellationToken);
+                    await stream.FlushAsync(cancellationToken);
+                    stream.Flush(flushToDisk: true);
+
+                    if (OperatingSystem.IsWindows())
+                        return new JsonColdStoreDatabaseLock(stream, lockPath, null);
+
+                    // The exclusive flock also blocks readers, so the owner is
+                    // published in a plain side file for lock-failure messages.
+                    if (PathNamesStream(stream, lockPath))
+                    {
+                        await File.WriteAllBytesAsync(ownerPath, lockBytes, cancellationToken);
+                        return new JsonColdStoreDatabaseLock(stream, lockPath, ownerPath);
+                    }
+
+                    // The previous holder unlinked the file after we opened it.
+                    await stream.DisposeAsync();
+                    continue;
+                }
+                catch
+                {
+                    await stream.DisposeAsync();
+                    throw;
+                }
+            }
+
+            if (stopwatch.Elapsed >= options.WriterLockTimeout)
+                throw CreateLockFailure(lockPath, ownerPath, busy!);
+
+            var remaining = options.WriterLockTimeout - stopwatch.Elapsed;
+            await Task.Delay(delay < remaining ? delay : remaining, cancellationToken);
+            delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, MaxRetryDelay.Ticks));
+        }
+    }
+
+    private static FileStream? TryOpen(string lockPath, out Exception? busy)
+    {
+        busy = null;
         try
         {
-            stream = new FileStream(
+            // .NET takes an exclusive flock on Unix only for FileShare.None; any
+            // other share mode takes a shared flock that two writers could both hold.
+            return new FileStream(
                 lockPath,
                 FileMode.OpenOrCreate,
                 FileAccess.ReadWrite,
-                FileShare.Read | FileShare.Delete,
+                OperatingSystem.IsWindows()
+                    ? FileShare.Read | FileShare.Delete
+                    : FileShare.None,
                 bufferSize: 4096,
                 FileOptions.Asynchronous);
         }
         catch (IOException ex)
         {
-            throw CreateLockFailure(lockPath, ex);
+            busy = ex;
         }
         catch (UnauthorizedAccessException ex)
         {
-            throw CreateLockFailure(lockPath, ex);
+            busy = ex;
         }
 
-        var lockInfo = JsonColdStoreLockInfo.Create();
-        var lockBytes = JsonSerializer.SerializeToUtf8Bytes(lockInfo, LockJsonOptions);
-        try
-        {
-            stream.SetLength(0);
-            await stream.WriteAsync(lockBytes, cancellationToken);
-            await stream.FlushAsync(cancellationToken);
-            stream.Flush(flushToDisk: true);
-        }
-        catch
-        {
-            await stream.DisposeAsync();
-            throw;
-        }
+        return null;
+    }
 
-        return new JsonColdStoreDatabaseLock(stream, lockPath);
+    // Dispose unlinks the lock file, so a waiter may have opened and then locked
+    // an already-unlinked inode. The flock blocks reading the path, so identity is
+    // proven through metadata instead: stamp a random last-write time through our
+    // handle and require the path to report that same time.
+    private static bool PathNamesStream(FileStream stream, string lockPath)
+    {
+        var stamp = new DateTime(
+            DateTime.UnixEpoch.Ticks + Random.Shared.NextInt64(1, TimeSpan.TicksPerDay * 365),
+            DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(stream.SafeFileHandle, stamp);
+        return File.Exists(lockPath) && File.GetLastWriteTimeUtc(lockPath) == stamp;
     }
 
     public void Dispose()
@@ -86,13 +146,22 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
             return;
 
         _disposed = true;
+        if (_ownerPath is not null)
+            TryDeleteFile(_ownerPath);
+
+        // Unlink while the lock is still held on Unix so a waiter never sees the
+        // path free before the file is gone; Windows cannot delete an open file.
+        if (!OperatingSystem.IsWindows())
+            TryDeleteFile(_lockPath);
+
         _stream.Dispose();
-        TryDeleteLockFile(_lockPath);
+        if (OperatingSystem.IsWindows())
+            TryDeleteFile(_lockPath);
     }
 
-    private static InvalidOperationException CreateLockFailure(string lockPath, Exception innerException)
+    private static InvalidOperationException CreateLockFailure(string lockPath, string ownerPath, Exception innerException)
     {
-        var owner = TryReadLockOwner(lockPath);
+        var owner = TryReadLockOwner(lockPath) ?? TryReadLockOwner(ownerPath);
         var message = owner is null
             ? "The JSONColdStore database writer lock is already held."
             : $"The JSONColdStore database writer lock is already held by process {owner.ProcessId}.";
@@ -133,7 +202,7 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
         }
     }
 
-    private static void TryDeleteLockFile(string lockPath)
+    private static void TryDeleteFile(string lockPath)
     {
         try
         {
