@@ -22,6 +22,8 @@ public sealed class JsonColdStoreLegacyRecordNamesTests
     [InlineData("child/name")]
     [InlineData("child\\name")]
     [InlineData("record?.json")]
+    [InlineData("record:name.json")]
+    [InlineData("record*.json")]
     public void IsSafeRecordIdRejectsUnsafeFileNames(string recordId)
     {
         Assert.False(JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId));
@@ -44,6 +46,8 @@ public sealed class JsonColdStoreLegacyRecordNamesTests
     [InlineData("_store.json")]
     [InlineData("../record.json")]
     [InlineData("record?.json")]
+    [InlineData("record:name.json")]
+    [InlineData("record*.json")]
     public void TryGetRecordIdFromFileNameRejectsUnsafeNames(string fileName)
     {
         var ok = JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName(fileName, out var recordId);

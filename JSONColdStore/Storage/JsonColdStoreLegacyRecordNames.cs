@@ -1,3 +1,4 @@
+using System.Buffers;
 namespace JSONColdStore.Storage;
 
 internal static class JsonColdStoreLegacyRecordNames
@@ -25,6 +26,10 @@ internal static class JsonColdStoreLegacyRecordNames
     internal static bool IsSafeRecordFile(string path) =>
         TryGetRecordIdFromFileName(Path.GetFileName(path), out _);
 
+    // Fixed set so a name accepted on Linux is also a valid file name on Windows.
+    private static readonly SearchValues<char> InvalidFileNameChars = SearchValues.Create(
+        "\"<>|:*?" + string.Concat(Enumerable.Range(0, 32).Select(static c => (char)c)));
+
     internal static bool IsSafeRecordId(string? recordId)
     {
         if (string.IsNullOrWhiteSpace(recordId))
@@ -35,7 +40,7 @@ internal static class JsonColdStoreLegacyRecordNames
             return false;
         if (recordId.Contains('\\') || recordId.Contains('/'))
             return false;
-        if (recordId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        if (recordId.AsSpan().IndexOfAny(InvalidFileNameChars) >= 0)
             return false;
 
         return string.Equals(Path.GetFileName(recordId), recordId, StringComparison.Ordinal);
