@@ -3,6 +3,7 @@ using System.Text.Json;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Update;
@@ -83,7 +84,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(entries[0].Context.Model);
         if (_transactionManager.CurrentJsonColdStoreTransaction is not null)
         {
-            var batch = CreateTransactionalSaveBatch(entries, modelDescriptor);
+            var batch = CreateTransactionalSaveBatch(entries, entries[0].Context.Model, modelDescriptor);
             _transactionManager.EnqueueSaveBatch(batch);
             return batch.Operations.Count;
         }
@@ -146,6 +147,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
     private static JsonColdStoreTransactionalSaveBatch CreateTransactionalSaveBatch(
         IEnumerable<IUpdateEntry> entries,
+        IModel model,
         JsonColdStoreModelDescriptor modelDescriptor)
     {
         var operations = new List<JsonColdStoreTransactionalOperation>();
@@ -182,7 +184,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 indexValues));
         }
 
-        return new JsonColdStoreTransactionalSaveBatch(modelDescriptor, operations);
+        return new JsonColdStoreTransactionalSaveBatch(model, modelDescriptor, operations);
     }
 
     private static JsonColdStorePendingChanges CreatePendingChanges(

@@ -60,11 +60,43 @@ internal sealed class JsonColdStoreModelCatalog
         }
 
         var stored = await ReadAsync(cancellationToken);
-        Validate(stored, expectedHash);
+        Validate(stored);
         return true;
     }
 
-    private static string ComputeHash(JsonColdStoreModelSnapshot snapshot)
+    /// <summary>
+    /// Reads the stored model, or returns null when there is none. The stored model is only a record
+    /// of what the files were last arranged for; it never stops the store from opening.
+    /// </summary>
+    internal async Task<JsonColdStoreModelDocument?> ReadStoredAsync(CancellationToken cancellationToken = default)
+    {
+        if (!ModelFileExists(GetModelFilePath()))
+            return null;
+
+        var stored = await ReadAsync(cancellationToken);
+        Validate(stored);
+        return stored;
+    }
+
+    /// <summary>The bytes of <c>_model.json</c> for the given model, as plain indented JSON.</summary>
+    internal byte[] CreateDocumentBytes(
+        JsonColdStoreModelSnapshot snapshot,
+        DateTimeOffset? createdAt = null)
+    {
+        var document = new JsonColdStoreModelDocument
+        {
+            FormatVersion = CurrentFormatVersion,
+            CreatedAt = createdAt ?? DateTimeOffset.UtcNow,
+            ProviderVersion = JsonColdStoreProviderInfo.Version,
+            ModelHash = ComputeHash(snapshot),
+            Model = snapshot,
+        };
+        return EncodeDocument(JsonSerializer.SerializeToUtf8Bytes(document, CatalogJsonOptions));
+    }
+
+    internal static readonly string[] ModelFileSegments = [ModelFileName];
+
+    internal static string ComputeHash(JsonColdStoreModelSnapshot snapshot)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(snapshot, HashJsonOptions);
         return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
@@ -116,7 +148,7 @@ internal sealed class JsonColdStoreModelCatalog
             ? JsonColdStorePayloadCodec.Decode(bytes, _options)
             : bytes.ToArray();
 
-    private static void Validate(JsonColdStoreModelDocument stored, string expectedHash)
+    private static void Validate(JsonColdStoreModelDocument stored)
     {
         if (stored.FormatVersion != CurrentFormatVersion)
         {
@@ -143,12 +175,6 @@ internal sealed class JsonColdStoreModelCatalog
         {
             throw new InvalidDataException(
                 "The JSONColdStore model catalog hash does not match its model snapshot.");
-        }
-
-        if (!string.Equals(stored.ModelHash, expectedHash, StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException(
-                "The configured EF model does not match the JSONColdStore model catalog for this database directory.");
         }
     }
 

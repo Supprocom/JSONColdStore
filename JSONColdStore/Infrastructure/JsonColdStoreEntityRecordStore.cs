@@ -28,6 +28,7 @@ internal sealed class JsonColdStoreEntityRecordStore
     private readonly JsonColdStoreHashStore _hashStore;
     private readonly JsonColdStoreJournalBatch _batch;
     private readonly bool _commitEachOperation;
+    private readonly HashSet<string> _staleIndexes = new(StringComparer.Ordinal);
     private bool _modelCatalogValidatedForReads;
     private bool _modelCatalogValidatedForWrites;
 
@@ -464,7 +465,22 @@ internal sealed class JsonColdStoreEntityRecordStore
         JsonColdStoreEntityDescriptor descriptor,
         CancellationToken cancellationToken)
     {
-        var bucketsByIndex = descriptor.Indexes.ToDictionary(
+        var records = await BuildIndexesAsync(descriptor, descriptor.Indexes, enforceUnique: false, cancellationToken);
+        await CommitIfStandaloneAsync(cancellationToken);
+        return records;
+    }
+
+    /// <summary>
+    /// Reads every record and stages fresh index documents for the given indexes. With
+    /// <paramref name="enforceUnique"/> a unique index that meets duplicate values is an error.
+    /// </summary>
+    private async Task<int> BuildIndexesAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlyList<JsonColdStoreIndexDescriptor> indexes,
+        bool enforceUnique,
+        CancellationToken cancellationToken)
+    {
+        var bucketsByIndex = indexes.ToDictionary(
             index => index,
             _ => new Dictionary<string, List<string>>(StringComparer.Ordinal));
         var records = 0;
@@ -481,7 +497,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             var recordId = descriptor.CreateRecordIdFromEntity(entity);
             seenRecordIds.Add(recordId);
             records++;
-            AddEntityToIndexBuckets(descriptor, bucketsByIndex, entity, recordId);
+            AddEntityToIndexBuckets(bucketsByIndex, entity, recordId);
         }
 
         await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(
@@ -496,11 +512,19 @@ internal sealed class JsonColdStoreEntityRecordStore
                 continue;
 
             records++;
-            AddEntityToIndexBuckets(descriptor, bucketsByIndex, entity, legacyRecord.RecordId);
+            AddEntityToIndexBuckets(bucketsByIndex, entity, legacyRecord.RecordId);
         }
 
         foreach (var (index, buckets) in bucketsByIndex)
         {
+            var duplicate = buckets.FirstOrDefault(pair => pair.Value.Count > 1);
+            if (enforceUnique && index.IsUnique && duplicate.Value is not null)
+            {
+                throw new InvalidDataException(
+                    $"The unique index '{index.StorageName}' of '{descriptor.EntityName}' has the value "
+                    + $"'{duplicate.Key}' in records {string.Join(", ", duplicate.Value.Order(StringComparer.Ordinal))}.");
+            }
+
             await _indexStore.ReplaceAsync(
                 descriptor.EntityName,
                 index.StorageName,
@@ -511,7 +535,6 @@ internal sealed class JsonColdStoreEntityRecordStore
                 cancellationToken);
         }
 
-        await CommitIfStandaloneAsync(cancellationToken);
         return records;
     }
 
@@ -632,15 +655,13 @@ internal sealed class JsonColdStoreEntityRecordStore
     }
 
     private static void AddEntityToIndexBuckets(
-        JsonColdStoreEntityDescriptor descriptor,
         Dictionary<JsonColdStoreIndexDescriptor, Dictionary<string, List<string>>> bucketsByIndex,
         object entity,
         string recordId)
     {
-        foreach (var index in descriptor.Indexes)
+        foreach (var (index, buckets) in bucketsByIndex)
         {
             var indexKey = index.CreateIndexKeyFromEntity(entity);
-            var buckets = bucketsByIndex[index];
             if (!buckets.TryGetValue(indexKey, out var recordIds))
             {
                 recordIds = [];
@@ -1032,6 +1053,38 @@ internal sealed class JsonColdStoreEntityRecordStore
             _batch,
             _session.LegacyRecords.GetExistingRecordPath(descriptor, recordId));
 
+    internal Task LoadModelStateAsync(CancellationToken cancellationToken = default) =>
+        EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+
+    /// <summary>Brings the store in line with the live model.</summary>
+    internal Task SynchronizeModelAsync(CancellationToken cancellationToken = default) =>
+        EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
+
+    /// <summary>
+    /// Whether the index on the property cannot be trusted because the model changed since the
+    /// store's files were last arranged for it.
+    /// </summary>
+    internal bool IsIndexStale(JsonColdStoreEntityDescriptor descriptor, string propertyName) =>
+        descriptor.Indexes.Any(index =>
+            index.PropertyNames.Length == 1
+            && string.Equals(index.PropertyNames[0], propertyName, StringComparison.Ordinal)
+            && _staleIndexes.Contains(StaleKey(descriptor, index)));
+
+    internal bool HasStaleIndexes(JsonColdStoreEntityDescriptor descriptor) =>
+        descriptor.Indexes.Any(index => _staleIndexes.Contains(StaleKey(descriptor, index)));
+
+    private static string StaleKey(JsonColdStoreEntityDescriptor descriptor, JsonColdStoreIndexDescriptor index) =>
+        descriptor.EntityName + "\u001F" + index.StorageName;
+
+    /// <summary>
+    /// Compares the live model with <c>_model.json</c>. A writer brings the files in line with the
+    /// live model, in the same journal entry as the write that follows: indexes that are new or whose
+    /// definition changed are built from the records, indexes the model no longer has are deleted,
+    /// and <c>_model.json</c> is rewritten. A reader never writes; it only notes which indexes it
+    /// must not use, so its queries scan instead. The model never stops the store from opening.
+    /// A changed key makes the old records fail the file-name check when read, and a renamed entity
+    /// type starts empty because its records live under the old name.
+    /// </summary>
     private async Task EnsureModelCatalogAsync(
         bool createIfMissing,
         CancellationToken cancellationToken)
@@ -1046,15 +1099,114 @@ internal sealed class JsonColdStoreEntityRecordStore
             return;
         }
 
-        var catalogExists = await _modelCatalog.EnsureCompatibleAsync(
-            _modelDescriptor,
-            createIfMissing,
-            cancellationToken);
+        var live = JsonColdStoreModelSnapshot.FromDescriptor(_modelDescriptor);
+        var stored = await _modelCatalog.ReadStoredAsync(cancellationToken);
+        var catalogExists = stored is not null;
+        if (stored is null)
+        {
+            if (createIfMissing)
+            {
+                _batch.Stage(JsonColdStoreModelCatalog.ModelFileSegments, _modelCatalog.CreateDocumentBytes(live));
+                await CommitIfStandaloneAsync(cancellationToken);
+                catalogExists = true;
+            }
+        }
+        else if (!string.Equals(stored.ModelHash, JsonColdStoreModelCatalog.ComputeHash(live), StringComparison.Ordinal))
+        {
+            if (createIfMissing)
+                await SynchronizeIndexesAsync(stored, live, cancellationToken);
+            else
+                FindStaleIndexes(stored.Model);
+        }
 
         if (catalogExists)
             _modelCatalogValidatedForReads = true;
         if (createIfMissing)
             _modelCatalogValidatedForWrites = true;
+    }
+
+    private static bool IndexIsRecorded(
+        JsonColdStoreModelSnapshot stored,
+        JsonColdStoreEntityDescriptor descriptor,
+        JsonColdStoreIndexDescriptor index)
+    {
+        var entity = stored.Entities.FirstOrDefault(candidate =>
+            string.Equals(candidate.EntityName, descriptor.EntityName, StringComparison.Ordinal));
+        var types = index.Properties.Select(property => property.ClrType.FullName ?? property.ClrType.Name).ToArray();
+        return entity is not null
+            && entity.Indexes.Any(recorded =>
+                recorded.IsUnique == index.IsUnique
+                && recorded.PropertyNames.SequenceEqual(index.PropertyNames, StringComparer.Ordinal)
+                && recorded.PropertyTypeNames.SequenceEqual(types, StringComparer.Ordinal));
+    }
+
+    private bool IndexNeedsBuilding(
+        JsonColdStoreModelSnapshot stored,
+        JsonColdStoreEntityDescriptor descriptor,
+        JsonColdStoreIndexDescriptor index) =>
+        !IndexIsRecorded(stored, descriptor, index)
+        || (!_indexStore.DocumentExists(descriptor.EntityName, index.StorageName)
+            && _session.Records.EntityHasRecords(descriptor.EntityName));
+
+    private void FindStaleIndexes(JsonColdStoreModelSnapshot stored)
+    {
+        foreach (var descriptor in _modelDescriptor.Entities)
+        {
+            foreach (var index in descriptor.Indexes.Where(index => IndexNeedsBuilding(stored, descriptor, index)))
+                _staleIndexes.Add(StaleKey(descriptor, index));
+        }
+    }
+
+    private async Task SynchronizeIndexesAsync(
+        JsonColdStoreModelDocument stored,
+        JsonColdStoreModelSnapshot live,
+        CancellationToken cancellationToken)
+    {
+        foreach (var descriptor in _modelDescriptor.Entities)
+        {
+            var toBuild = descriptor.Indexes
+                .Where(index => IndexNeedsBuilding(stored.Model, descriptor, index))
+                .ToArray();
+            if (toBuild.Length > 0)
+                await BuildIndexesAsync(descriptor, toBuild, enforceUnique: true, cancellationToken);
+
+            StageRemovedIndexDeletes(descriptor);
+        }
+
+        _batch.Stage(
+            JsonColdStoreModelCatalog.ModelFileSegments,
+            _modelCatalog.CreateDocumentBytes(live, stored.CreatedAt));
+        await CommitIfStandaloneAsync(cancellationToken);
+    }
+
+    /// <summary>Deletes index files of the entity that no index in the live model uses.</summary>
+    private void StageRemovedIndexDeletes(JsonColdStoreEntityDescriptor descriptor)
+    {
+        var directory = JsonColdStorePathValidator.GetSafeChildPath(
+            _session.Options.DatabaseDirectory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(descriptor.EntityName),
+            "indexes");
+        if (!Directory.Exists(directory))
+            return;
+
+        var live = descriptor.Indexes
+            .Select(index => JsonColdStoreNameEncoder.EncodePathSegment(index.StorageName) + ".json")
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var file in Directory.EnumerateFiles(directory, "*.json"))
+        {
+            var name = Path.GetFileName(file);
+            if (live.Contains(name))
+                continue;
+
+            _batch.Delete(
+            [
+                "entities",
+                JsonColdStoreNameEncoder.EncodePathSegment(descriptor.EntityName),
+                "indexes",
+                name,
+            ]);
+        }
     }
 
     private async Task UpsertIndexesAsync(

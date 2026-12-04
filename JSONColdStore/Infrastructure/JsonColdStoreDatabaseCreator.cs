@@ -113,15 +113,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             _options,
             acquireWriterLock: true,
             cancellationToken).ConfigureAwait(false);
-        var modelCatalog = new JsonColdStoreModelCatalog(
-            _options,
-            session.Metadata.Policy.EncryptionEnabled);
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model);
-        await modelCatalog.EnsureCompatibleAsync(
-            modelDescriptor,
-            createIfMissing: true,
-            cancellationToken).ConfigureAwait(false);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
+        await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.ImportLegacyRecordsAsync(cancellationToken).ConfigureAwait(false);
 
         return !existed;

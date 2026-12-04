@@ -394,6 +394,7 @@ internal static class JsonColdStoreQueryExecutor
             modelDescriptor,
             new JsonColdStoreJournalBatch());
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
+        await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         var candidates = await ReadCandidatesAsync<TEntity>(
                 options,
                 queryContext,
@@ -1351,9 +1352,15 @@ internal static class JsonColdStoreQueryExecutor
         CancellationToken cancellationToken)
         where TEntity : class
     {
+        // After a model change the indexes the live model declares may not be built yet. A reader does
+        // not build them; it skips them and scans, whatever the scan policy says.
+        await entityStore.LoadModelStateAsync(cancellationToken).ConfigureAwait(false);
         var seek = plan.Filters
             .Select(filter => TryCreateSeek(queryContext, filter))
-            .FirstOrDefault(candidate => candidate is not null && CanUseSeek(entityDescriptor, candidate));
+            .FirstOrDefault(candidate => candidate is not null
+                && CanUseSeek(entityDescriptor, candidate)
+                && (IsSinglePropertyKeySeek(entityDescriptor, candidate)
+                    || !entityStore.IsIndexStale(entityDescriptor, candidate.PropertyName)));
 
         if (seek is not null)
         {
@@ -1378,7 +1385,10 @@ internal static class JsonColdStoreQueryExecutor
 
         var contains = plan.Filters
             .Select(filter => TryCreateContains(queryContext, filter))
-            .FirstOrDefault(candidate => candidate is not null && CanUseContains(entityDescriptor, candidate));
+            .FirstOrDefault(candidate => candidate is not null
+                && CanUseContains(entityDescriptor, candidate)
+                && (IsSinglePropertyKeyContains(entityDescriptor, candidate)
+                    || !entityStore.IsIndexStale(entityDescriptor, candidate.PropertyName)));
         if (contains is not null)
         {
             var containsResults = await ReadContainsCandidatesAsync<TEntity>(
@@ -1390,7 +1400,7 @@ internal static class JsonColdStoreQueryExecutor
             return containsResults;
         }
 
-        var range = TryCreateRangeCandidate(queryContext, entityDescriptor, plan);
+        var range = TryCreateRangeCandidate(queryContext, entityDescriptor, plan, entityStore);
         if (range is not null)
         {
             var indexed = await entityStore.ReadEntitiesByIndexedRangeAsync<TEntity>(
@@ -1418,7 +1428,7 @@ internal static class JsonColdStoreQueryExecutor
             return boundedResults;
         }
 
-        if (!CanExecuteFullScan(options, plan))
+        if (!CanExecuteFullScan(options, plan) && !entityStore.HasStaleIndexes(entityDescriptor))
         {
             throw Unsupported(
                 "LINQ query execution would require a full scan. Declare a single-property index, "
@@ -1502,11 +1512,14 @@ internal static class JsonColdStoreQueryExecutor
     private static JsonColdStoreQueryRangeCandidate? TryCreateRangeCandidate(
         QueryContext queryContext,
         JsonColdStoreEntityDescriptor entityDescriptor,
-        JsonColdStoreQueryPlan plan)
+        JsonColdStoreQueryPlan plan,
+        JsonColdStoreEntityRecordStore entityStore)
     {
         var indexedRanges = plan.Filters
             .Select(filter => TryCreateRange(queryContext, filter))
-            .Where(range => range is not null && CanUseIndexedRange(entityDescriptor, range))
+            .Where(range => range is not null
+                && CanUseIndexedRange(entityDescriptor, range)
+                && !entityStore.IsIndexStale(entityDescriptor, range.PropertyName))
             .Cast<JsonColdStoreQueryRange>()
             .GroupBy(range => range.PropertyName, StringComparer.Ordinal)
             .OrderByDescending(group => group.Count())

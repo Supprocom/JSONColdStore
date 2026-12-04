@@ -2,6 +2,7 @@ using System.Data;
 using System.Data.Common;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
 
 namespace JSONColdStore.Infrastructure;
@@ -149,6 +150,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
     private readonly JsonColdStoreDatabaseLock _writerLock;
     private readonly List<JsonColdStoreTransactionalSaveBatch> _batches = [];
     private JsonColdStoreModelDescriptor? _modelDescriptor;
+    private IModel? _model;
     private bool _completed;
     private bool _disposed;
 
@@ -177,11 +179,13 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         if (batch.Operations.Count == 0)
             return;
 
+        // A descriptor is built per save, so the EF model itself is what must stay the same.
         if (_modelDescriptor is null)
         {
             _modelDescriptor = batch.ModelDescriptor;
+            _model = batch.Model;
         }
-        else if (!ReferenceEquals(_modelDescriptor, batch.ModelDescriptor))
+        else if (!ReferenceEquals(_model, batch.Model))
         {
             throw new InvalidOperationException(
                 "JSONColdStore transactions cannot mix multiple EF models.");
@@ -397,6 +401,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
 }
 
 internal sealed record JsonColdStoreTransactionalSaveBatch(
+    IModel Model,
     JsonColdStoreModelDescriptor ModelDescriptor,
     IReadOnlyList<JsonColdStoreTransactionalOperation> Operations);
 

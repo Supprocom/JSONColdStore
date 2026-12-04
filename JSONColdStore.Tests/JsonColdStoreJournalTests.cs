@@ -291,6 +291,61 @@ public sealed class JsonColdStoreJournalTests
     }
 
     [Fact]
+    public void SeveralSavesInOneTransactionAreOneJournalEntryOnCommit()
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+        var options = OptionsFor(root);
+        var before = JsonColdStoreCommitSequence.ReadCount(options);
+        using (var context = NewContext(root))
+        {
+            using var transaction = context.Database.BeginTransaction();
+            context.Accounts.Add(new JournalAccount { Id = 20, Name = "twenty", Version = 1 });
+            context.SaveChanges();
+            context.Accounts.Single(a => a.Id == 20).Name = "renamed";
+            context.Notes.Add(new JournalNote { Id = 30, Text = "thirty", Version = 1 });
+            context.SaveChanges();
+            context.Remove(context.Accounts.Single(a => a.Id == 1));
+            context.SaveChanges();
+            Assert.Equal(before, JsonColdStoreCommitSequence.ReadCount(options));
+            Assert.Equal(["1", "2"], RecordIds(root, typeof(JournalAccount)));
+            transaction.Commit();
+        }
+
+        Assert.Equal(before + 1, JsonColdStoreCommitSequence.ReadCount(options));
+        Assert.Empty(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
+        Assert.Equal(["2", "20"], RecordIds(root, typeof(JournalAccount)));
+        Assert.Equal(["1", "2", "30"], RecordIds(root, typeof(JournalNote)));
+        AssertHashesMatchRecords(root, typeof(JournalAccount));
+        AssertHashesMatchRecords(root, typeof(JournalNote));
+        using var verify = NewContext(root);
+        Assert.Equal("renamed", verify.Accounts.Single(a => a.Id == 20).Name);
+    }
+
+    [Fact]
+    public void ARolledBackTransactionWritesNothing()
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+        var options = OptionsFor(root);
+        var before = JsonColdStoreCommitSequence.ReadCount(options);
+        using (var context = NewContext(root))
+        {
+            using var transaction = context.Database.BeginTransaction();
+            context.Accounts.Add(new JournalAccount { Id = 20, Name = "twenty", Version = 1 });
+            context.SaveChanges();
+            context.Remove(context.Accounts.Single(a => a.Id == 1));
+            context.SaveChanges();
+            transaction.Rollback();
+        }
+
+        Assert.Equal(before, JsonColdStoreCommitSequence.ReadCount(options));
+        Assert.Equal(["1", "2"], RecordIds(root, typeof(JournalAccount)));
+        Assert.Empty(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
+        AssertHashesMatchRecords(root, typeof(JournalAccount));
+    }
+
+    [Fact]
     public void ExecuteUpdateIsOneJournalEntry()
     {
         var root = NewDirectory();
