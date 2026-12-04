@@ -2937,7 +2937,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             "entities",
             JsonColdStoreNameEncoder.EncodePathSegment(typeof(WritableEntity).FullName!),
             "records",
-            JsonColdStoreNameEncoder.EncodePathSegment(id.ToString()) + ".json")));
+            id.ToString() + ".json")));
         Assert.False(Directory.Exists(Path.Combine(result.SnapshotDirectory, "_locks")));
         Assert.False(Directory.Exists(Path.Combine(result.SnapshotDirectory, "_snapshots")));
         Assert.False(File.Exists(Path.Combine(

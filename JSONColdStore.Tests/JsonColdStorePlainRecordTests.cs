@@ -423,8 +423,148 @@ public sealed class JsonColdStorePlainRecordTests : IDisposable
         Assert.Contains(NoteFileName(1), message);
     }
 
+    [Fact]
+    public async Task IntLongAndGuidKeysGetReadableFileNames()
+    {
+        var guid = Guid.Parse("0f8fad5b-d9cb-469f-a165-70867728950e");
+        var options = NameOptions();
+        await using (var context = new NameContext(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Notes.Add(new Note { Id = 42, Title = "int" });
+            context.Longs.Add(new LongKeyed { Id = 5_000_000_000L });
+            context.Guids.Add(new GuidKeyed { Id = guid });
+            await context.SaveChangesAsync();
+        }
+
+        Assert.True(File.Exists(Path.Combine(RecordsDirectoryFor<Note>(), "42.json")));
+        Assert.True(File.Exists(Path.Combine(RecordsDirectoryFor<LongKeyed>(), "5000000000.json")));
+        Assert.True(File.Exists(Path.Combine(RecordsDirectoryFor<GuidKeyed>(), guid + ".json")));
+        await using var reader = new NameContext(options);
+        Assert.NotNull(await reader.Guids.SingleOrDefaultAsync(item => item.Id == guid));
+    }
+
+    [Theory]
+    [InlineData("a_b")]
+    [InlineData("a.b")]
+    [InlineData("a b")]
+    [InlineData("Upper")]
+    [InlineData("CON")]
+    [InlineData("con")]
+    [InlineData("com1")]
+    [InlineData("lpt9")]
+    [InlineData("nul")]
+    public async Task OtherStringKeysGetEncodedFileNames(string id)
+    {
+        var options = NameOptions();
+        await using (var context = new NameContext(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Tags.Add(new Tag { Id = id });
+            await context.SaveChangesAsync();
+        }
+
+        var files = Directory.GetFiles(RecordsDirectoryFor<Tag>()).Select(path => Path.GetFileName(path)).ToArray();
+        var expected = JsonColdStoreNameEncoder.EncodePathSegment(id) + ".json";
+        Assert.Equal([expected], files);
+        Assert.Contains('_', expected);
+        await using var reader = new NameContext(options);
+        Assert.NotNull(await reader.Tags.SingleOrDefaultAsync(item => item.Id == id));
+    }
+
+    [Fact]
+    public async Task PlainStringKeyIsReadableAndLongNamesAreEncoded()
+    {
+        var options = NameOptions();
+        var longId = new string('a', 101);
+        await using (var context = new NameContext(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Tags.AddRange(new Tag { Id = "abc-123" }, new Tag { Id = longId });
+            await context.SaveChangesAsync();
+        }
+
+        var files = Directory.GetFiles(RecordsDirectoryFor<Tag>()).Select(path => Path.GetFileName(path)).ToArray();
+        Assert.Contains("abc-123.json", files);
+        Assert.Contains(JsonColdStoreNameEncoder.EncodePathSegment(longId) + ".json", files);
+    }
+
+    [Fact]
+    public async Task IdsDifferingOnlyInCaseDoNotCollide()
+    {
+        var options = NameOptions();
+        await using (var context = new NameContext(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Tags.AddRange(new Tag { Id = "Abc", Note = "upper" }, new Tag { Id = "abc", Note = "lower" });
+            await context.SaveChangesAsync();
+        }
+
+        var files = Directory.GetFiles(RecordsDirectoryFor<Tag>()).Select(path => Path.GetFileName(path)).ToArray();
+        Assert.Equal(2, files.Select(name => name!.ToLowerInvariant()).Distinct().Count());
+        await using var reader = new NameContext(options);
+        Assert.Equal("upper", (await reader.Tags.SingleAsync(item => item.Id == "Abc")).Note);
+        Assert.Equal("lower", (await reader.Tags.SingleAsync(item => item.Id == "abc")).Note);
+    }
+
+    [Fact]
+    public async Task StoreWithEncodedNamesReadsAndRewriteMovesToReadableName()
+    {
+        var options = NameOptions();
+        await using (var context = new NameContext(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Notes.AddRange(new Note { Id = 1, Title = "one" }, new Note { Id = 2, Title = "two" });
+            context.Tags.Add(new Tag { Id = "abc", Note = "tag" });
+            await context.SaveChangesAsync();
+        }
+
+        foreach (var (directory, id) in new[]
+        {
+            (RecordsDirectoryFor<Note>(), "1"),
+            (RecordsDirectoryFor<Note>(), "2"),
+            (RecordsDirectoryFor<Tag>(), "abc"),
+        })
+        {
+            File.Move(
+                Path.Combine(directory, id + ".json"),
+                Path.Combine(directory, JsonColdStoreNameEncoder.EncodePathSegment(id) + ".json"));
+        }
+
+        await using (var context = new NameContext(options))
+        {
+            Assert.Equal("one", (await context.Notes.SingleAsync(item => item.Id == 1)).Title);
+            Assert.Equal("tag", (await context.Tags.SingleAsync(item => item.Id == "abc")).Note);
+            var note = await context.Notes.SingleAsync(item => item.Id == 1);
+            note.Title = "one rewritten";
+            await context.SaveChangesAsync();
+        }
+
+        var noteFiles = Directory.GetFiles(RecordsDirectoryFor<Note>()).Select(path => Path.GetFileName(path)).Order().ToArray();
+        Assert.Equal(
+            ["1.json", JsonColdStoreNameEncoder.EncodePathSegment("2") + ".json"],
+            noteFiles);
+        await using var reader = new NameContext(options);
+        Assert.Equal("one rewritten", (await reader.Notes.SingleAsync(item => item.Id == 1)).Title);
+        Assert.Equal("two", (await reader.Notes.SingleAsync(item => item.Id == 2)).Title);
+    }
+
+    private DbContextOptions<NameContext> NameOptions()
+    {
+        var builder = new DbContextOptionsBuilder<NameContext>();
+        builder.UseJsonColdStoreDatabase(_directory, store => store.UseFsyncOnWrite(false));
+        return builder.Options;
+    }
+
+    private string RecordsDirectoryFor<TEntity>() =>
+        Path.Combine(
+            _directory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(typeof(TEntity).FullName!),
+            "records");
+
     private static string NoteFileName(int id) =>
-        JsonColdStoreNameEncoder.EncodePathSegment(id.ToString()) + ".json";
+        id + ".json";
 
     private string RecordsDirectory =>
         Path.Combine(
@@ -436,7 +576,7 @@ public sealed class JsonColdStorePlainRecordTests : IDisposable
     private string PlainPath(int id) => Path.Combine(RecordsDirectory, NoteFileName(id));
 
     private string EnvelopePath(int id) =>
-        Path.Combine(RecordsDirectory, JsonColdStoreNameEncoder.EncodePathSegment(id.ToString()) + ".jcs");
+        Path.Combine(RecordsDirectory, id + ".jcs");
 
     private DbContextOptions<NoteContext> Options(Action<JsonColdStoreOptionsBuilder>? configure = null)
     {
@@ -542,6 +682,45 @@ public sealed class JsonColdStorePlainRecordTests : IDisposable
         public decimal Price { get; set; }
 
         public Shade Shade { get; set; }
+    }
+
+    private sealed class LongKeyed
+    {
+        public long Id { get; set; }
+    }
+
+    private sealed class GuidKeyed
+    {
+        public Guid Id { get; set; }
+    }
+
+    private sealed class Tag
+    {
+        public string Id { get; set; } = string.Empty;
+
+        public string Note { get; set; } = string.Empty;
+    }
+
+    private sealed class NameContext(DbContextOptions<NameContext> options) : DbContext(options)
+    {
+        public DbSet<Note> Notes => Set<Note>();
+
+        public DbSet<LongKeyed> Longs => Set<LongKeyed>();
+
+        public DbSet<GuidKeyed> Guids => Set<GuidKeyed>();
+
+        public DbSet<Tag> Tags => Set<Tag>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Note>().HasKey(value => value.Id);
+            modelBuilder.Entity<Note>().Property(value => value.Id).ValueGeneratedNever();
+            modelBuilder.Entity<LongKeyed>().HasKey(value => value.Id);
+            modelBuilder.Entity<LongKeyed>().Property(value => value.Id).ValueGeneratedNever();
+            modelBuilder.Entity<GuidKeyed>().HasKey(value => value.Id);
+            modelBuilder.Entity<GuidKeyed>().Property(value => value.Id).ValueGeneratedNever();
+            modelBuilder.Entity<Tag>().HasKey(value => value.Id);
+        }
     }
 
     private sealed class NoteContext(DbContextOptions<NoteContext> options) : DbContext(options)

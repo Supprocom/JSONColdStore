@@ -4,6 +4,8 @@ namespace JSONColdStore.Storage;
 
 internal static class JsonColdStoreNameEncoder
 {
+    private const int MaxReadableLength = 100;
+
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(
         encoderShouldEmitUTF8Identifier: false,
         throwOnInvalidBytes: true);
@@ -19,6 +21,69 @@ internal static class JsonColdStoreNameEncoder
             .Replace('/', '_');
 
         return "n_" + encoded;
+    }
+
+    /// <summary>
+    /// Whether a record id can be used as its own file name. Readable names are 1-100 characters
+    /// of lowercase letters, digits and '-', and are not Windows device names. Encoded names always
+    /// contain '_' (the "n_" prefix), which a readable name never does, so the two cannot collide.
+    /// Uppercase ids are encoded so ids differing only in case stay distinct on case-insensitive
+    /// file systems; GUID ids are lowercase because they are formatted with Convert.ToString.
+    /// Composite ids contain U+001F and are therefore always encoded.
+    /// </summary>
+    internal static bool IsReadableRecordName(string value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length > MaxReadableLength)
+            return false;
+
+        foreach (var character in value)
+        {
+            if (!(character is >= 'a' and <= 'z' or >= '0' and <= '9' or '-'))
+                return false;
+        }
+
+        return !IsReservedDeviceName(value);
+    }
+
+    /// <summary>Returns the readable file name for a record id, or null when it must be encoded.</summary>
+    internal static string? TryGetReadableRecordName(string recordId) =>
+        IsReadableRecordName(recordId) ? recordId : null;
+
+    internal static string EncodeRecordName(string recordId) =>
+        TryGetReadableRecordName(recordId) ?? EncodePathSegment(recordId);
+
+    /// <summary>Recovers a record id from a file name stem in either form.</summary>
+    internal static string DecodeRecordName(string stem)
+    {
+        if (string.IsNullOrWhiteSpace(stem))
+            throw new InvalidDataException("A record file name is required.");
+
+        if (stem.Contains('_'))
+            return DecodePathSegment(stem);
+
+        foreach (var character in stem)
+        {
+            if (!(character is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '-'))
+                throw new InvalidDataException("The record file name contains unsupported characters.");
+        }
+
+        return stem;
+    }
+
+    private static bool IsReservedDeviceName(string value)
+    {
+        if (value.Length == 3)
+        {
+            return value.Equals("con", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("prn", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("aux", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("nul", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return value.Length == 4
+            && value[3] is >= '0' and <= '9'
+            && (value.StartsWith("com", StringComparison.OrdinalIgnoreCase)
+                || value.StartsWith("lpt", StringComparison.OrdinalIgnoreCase));
     }
 
     internal static string DecodePathSegment(string value)

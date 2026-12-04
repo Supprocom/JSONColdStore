@@ -355,7 +355,7 @@ internal sealed class JsonColdStoreRecordStore
         try
         {
             ValidateCurrentRecordPathShape(recordPath);
-            return JsonColdStoreNameEncoder.DecodePathSegment(
+            return JsonColdStoreNameEncoder.DecodeRecordName(
                 Path.GetFileNameWithoutExtension(recordPath));
         }
         catch (InvalidDataException ex)
@@ -422,7 +422,7 @@ internal sealed class JsonColdStoreRecordStore
         try
         {
             ValidateCurrentRecordPathShape(recordPath);
-            _ = JsonColdStoreNameEncoder.DecodePathSegment(
+            _ = JsonColdStoreNameEncoder.DecodeRecordName(
                 Path.GetFileNameWithoutExtension(recordPath));
             return true;
         }
@@ -797,14 +797,26 @@ internal sealed class JsonColdStoreRecordStore
         "entities",
         JsonColdStoreNameEncoder.EncodePathSegment(entityName),
         "records",
-        JsonColdStoreNameEncoder.EncodePathSegment(recordId) + JsonColdStoreRecordFiles.GetExtension(envelope),
+        JsonColdStoreNameEncoder.EncodeRecordName(recordId) + JsonColdStoreRecordFiles.GetExtension(envelope),
     ];
 
-    /// <summary>Candidate record paths in read order: the plain file first, then the envelope.</summary>
+    /// <summary>
+    /// Candidate record paths in read order: the readable name first (when the id has one), then the
+    /// encoded name, each as .json then .jcs.
+    /// </summary>
     private static IEnumerable<string[]> GetRecordPathCandidates(string entityName, string recordId)
     {
-        yield return GetRecordPathSegments(entityName, recordId, envelope: false);
-        yield return GetRecordPathSegments(entityName, recordId, envelope: true);
+        var entityDirectory = JsonColdStoreNameEncoder.EncodePathSegment(entityName);
+        var names = new List<string>(2);
+        if (JsonColdStoreNameEncoder.TryGetReadableRecordName(recordId) is { } readable)
+            names.Add(readable);
+
+        names.Add(JsonColdStoreNameEncoder.EncodePathSegment(recordId));
+        foreach (var name in names)
+        {
+            yield return ["entities", entityDirectory, "records", name + JsonColdStoreRecordFiles.PlainExtension];
+            yield return ["entities", entityDirectory, "records", name + JsonColdStoreRecordFiles.EnvelopeExtension];
+        }
     }
 
     private string[] ResolveRecordPathSegments(string entityName, string recordId)
@@ -824,8 +836,8 @@ internal sealed class JsonColdStoreRecordStore
     }
 
     /// <summary>
-    /// Removes the same record stored under the other extension so that a record id never
-    /// exists as both a plain file and an envelope.
+    /// Removes every other file that holds the same record (the other extension, and the readable
+    /// or encoded spelling of the name) so that a record id never exists twice.
     /// </summary>
     private void DeleteAlternateRecordFile(IReadOnlyList<string> targetPathSegments)
     {
@@ -835,7 +847,8 @@ internal sealed class JsonColdStoreRecordStore
         var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
             [.. targetPathSegments]);
-        DeleteFileIfExists(JsonColdStoreRecordFiles.GetAlternatePath(targetPath));
+        foreach (var sibling in JsonColdStoreRecordFiles.GetSiblingPaths(targetPath))
+            DeleteFileIfExists(sibling);
     }
 
     internal static string[] GetPendingManifestPathSegments(Guid manifestId) =>

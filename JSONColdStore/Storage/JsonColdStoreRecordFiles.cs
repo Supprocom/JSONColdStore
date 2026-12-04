@@ -33,42 +33,66 @@ internal static class JsonColdStoreRecordFiles
         string.Equals(Path.GetExtension(path), PlainExtension, StringComparison.Ordinal);
 
     /// <summary>
-    /// Lists record files in a directory in name order. When one record id exists under
-    /// both extensions only the <c>.json</c> file is listed, matching the read order.
+    /// Lists record files in name order. When one record id exists under several names (readable or
+    /// encoded, .json or .jcs) only the first in read order is listed.
     /// </summary>
     internal static IEnumerable<string> Enumerate(string directory)
     {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         var files = Directory.EnumerateFiles(directory)
             .Where(IsRecordFileName)
-            .OrderBy(path => Path.GetFileNameWithoutExtension(path), StringComparer.Ordinal)
+            .OrderBy(ReadPriority)
             .ThenBy(path => path, StringComparer.Ordinal)
-            .ToArray();
-
-        string? previousStem = null;
+            .Where(path => seen.Add(TryGetRecordId(path) ?? path))
+            .OrderBy(path => path, StringComparer.Ordinal);
         foreach (var file in files)
-        {
-            var stem = Path.GetFileNameWithoutExtension(file);
-            if (string.Equals(stem, previousStem, StringComparison.Ordinal))
-                continue;
-
-            previousStem = stem;
             yield return file;
+    }
+
+    /// <summary>Read order: readable before encoded, .json before .jcs.</summary>
+    private static int ReadPriority(string path) =>
+        (Path.GetFileNameWithoutExtension(path).Contains('_') ? 2 : 0) + (IsPlainPath(path) ? 0 : 1);
+
+    private static string? TryGetRecordId(string path)
+    {
+        try
+        {
+            return JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(path));
+        }
+        catch (InvalidDataException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Other paths in the same directory that can hold the same record.</summary>
+    internal static IEnumerable<string> GetSiblingPaths(string recordPath)
+    {
+        var directory = Path.GetDirectoryName(recordPath)!;
+        var stem = Path.GetFileNameWithoutExtension(recordPath);
+        var names = new List<string> { stem };
+        var recordId = TryGetRecordId(recordPath);
+        if (recordId is not null)
+        {
+            if (JsonColdStoreNameEncoder.TryGetReadableRecordName(recordId) is { } readable)
+                names.Add(readable);
+
+            names.Add(JsonColdStoreNameEncoder.EncodePathSegment(recordId));
+        }
+
+        foreach (var name in names.Distinct(StringComparer.Ordinal))
+        {
+            foreach (var extension in new[] { PlainExtension, EnvelopeExtension })
+            {
+                var candidate = Path.Combine(directory, name + extension);
+                if (!string.Equals(candidate, recordPath, StringComparison.Ordinal))
+                    yield return candidate;
+            }
         }
     }
 
     internal static bool Any(string directory) =>
         Directory.EnumerateFiles(directory).Any(IsRecordFileName);
-
-    /// <summary>Returns the same record path with the other extension.</summary>
-    internal static string GetAlternatePath(string recordPath) =>
-        Path.ChangeExtension(recordPath, IsPlainPath(recordPath) ? EnvelopeExtension : PlainExtension);
-
-    internal static string[] WithExtension(string[] pathSegments, string extension)
-    {
-        var copy = (string[])pathSegments.Clone();
-        copy[^1] = Path.GetFileNameWithoutExtension(copy[^1]) + extension;
-        return copy;
-    }
 
     /// <summary>Whether the segments name a file directly under an entity's records directory.</summary>
     internal static bool IsRecordPathSegments(IReadOnlyList<string> segments) =>

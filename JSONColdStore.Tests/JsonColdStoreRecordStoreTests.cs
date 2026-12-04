@@ -569,7 +569,7 @@ public sealed class JsonColdStoreRecordStoreTests
             root,
             options,
             "Entity",
-            "plain-record-id.jcs");
+            "plain_record_id.jcs");
 
         await Assert.ThrowsAsync<InvalidDataException>(() => store.VerifyAllRecordsAsync());
 
@@ -650,7 +650,7 @@ public sealed class JsonColdStoreRecordStoreTests
             root,
             options,
             "Entity",
-            "plain-record-id.jcs");
+            "plain_record_id.jcs");
 
         var result = await store.RepairAllRecordsAsync();
 
