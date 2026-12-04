@@ -143,6 +143,131 @@ public sealed class JsonColdStoreQueryFilterTests
         Assert.Equal([3, 4], page);
     }
 
+    [Fact]
+    public void DeeperRequiredPrincipalDropsTheChainThroughRequiredReferences()
+    {
+        var directory = ChainStore();
+        using var tenantOne = CreateContext(directory, 1);
+
+        var shallow = tenantOne.Tasks.Include(task => task.Project).OrderBy(task => task.Id).ToList();
+        Assert.Equal([1, 4, 7, 8, 9], shallow.Select(task => task.Id).ToArray());
+
+        var deep = tenantOne.Tasks
+            .AsNoTracking()
+            .Include(task => task.Project)
+            .ThenInclude(project => project!.Owner)
+            .OrderBy(task => task.Id)
+            .ToList();
+        Assert.Equal([1, 4, 7, 9], deep.Select(task => task.Id).ToArray());
+        Assert.All(deep, task => Assert.NotNull(task.Project!.Owner));
+    }
+
+    [Fact]
+    public void DeeperRequiredPrincipalClearsAnOptionalReference()
+    {
+        var directory = ChainStore();
+        using var tenantOne = CreateContext(directory, 1);
+
+        var task = tenantOne.Tasks
+            .AsNoTracking()
+            .Include(item => item.Parent)
+            .ThenInclude(parent => parent!.Project)
+            .Single(item => item.Id == 9);
+
+        Assert.Equal(3, task.ParentId);
+        Assert.Null(task.Parent);
+    }
+
+    [Fact]
+    public void MissingRequiredPrincipalDropsTheDependent()
+    {
+        var directory = ChainStore();
+        using var tenantOne = CreateContext(directory, 1);
+
+        Assert.Contains(10, tenantOne.Tasks.AsNoTracking().Select(task => task.Id).ToArray());
+        var withInclude = tenantOne.Tasks.AsNoTracking().Include(task => task.Project).ToList().Select(task => task.Id).ToArray();
+        Assert.DoesNotContain(10, withInclude);
+    }
+
+    [Fact]
+    public void DeeperRequiredPrincipalRemovesElementsFromCollections()
+    {
+        var directory = ChainStore();
+        using var tenantOne = CreateContext(directory, 1);
+
+        var project = tenantOne.Projects
+            .AsNoTracking()
+            .Include(item => item.Tasks)
+            .ThenInclude(task => task.Project)
+            .ThenInclude(owner => owner!.Owner)
+            .Single(item => item.Id == 4);
+
+        Assert.Empty(project.Tasks);
+    }
+
+    [Fact]
+    public void ClosureCapturedContextReadsTheExecutingContext()
+    {
+        var directory = Path.Combine(
+            Path.GetTempPath(),
+            "jsoncoldstore-tests",
+            "query-filters-closure-" + Guid.NewGuid().ToString("N"));
+        using (var seed = CreateClosureContext(directory, 0))
+        {
+            seed.Database.EnsureCreated();
+            seed.Tags.AddRange(
+                new FilterTag { Id = 1, TenantId = 1, Name = "a" },
+                new FilterTag { Id = 2, TenantId = 2, Name = "b" });
+            seed.SaveChanges();
+        }
+
+        using var tenantOne = CreateClosureContext(directory, 1);
+        using var tenantTwo = CreateClosureContext(directory, 2);
+
+        Assert.Equal([1], tenantOne.Tags.Select(tag => tag.Id).ToArray());
+        Assert.Equal([2], tenantTwo.Tags.Select(tag => tag.Id).ToArray());
+    }
+
+    private static string ChainStore()
+    {
+        var directory = SeededStore();
+        using var seed = CreateContext(directory, 0);
+        seed.AddRange(
+            new FilterProject { Id = 4, TenantId = 1, OwnerId = 2, Name = "p4" },
+            new FilterTask { Id = 8, TenantId = 1, ProjectId = 4, Title = "t8" },
+            new FilterTask { Id = 9, TenantId = 1, ProjectId = 1, Title = "t9", ParentId = 3 },
+            new FilterTask { Id = 10, TenantId = 1, ProjectId = 99, Title = "t10" });
+        seed.SaveChanges();
+        return directory;
+    }
+
+    private static ClosureContext CreateClosureContext(string directory, int tenantId)
+    {
+        var builder = new DbContextOptionsBuilder<ClosureContext>();
+        builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+        return new ClosureContext(builder.Options, tenantId);
+    }
+
+    private sealed class ClosureContext(DbContextOptions<ClosureContext> options, int tenantId) : DbContext(options)
+    {
+        public int Tenant { get; } = tenantId;
+
+        public DbSet<FilterTag> Tags => Set<FilterTag>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            var ctx = this;
+            modelBuilder.Entity<FilterTag>(entity =>
+            {
+                entity.HasKey(value => value.Id);
+                entity.Property(value => value.Id).ValueGeneratedNever();
+                entity.Ignore(value => value.Tasks);
+                entity.HasIndex(value => value.TenantId);
+                entity.HasQueryFilter(value => value.TenantId == ctx.Tenant);
+            });
+        }
+    }
+
     private static string SeededStore()
     {
         var directory = Path.Combine(
@@ -156,9 +281,9 @@ public sealed class JsonColdStoreQueryFilterTests
         seed.AddRange(
             new FilterTenant { Id = 1, TenantId = 1, Name = "one" },
             new FilterTenant { Id = 2, TenantId = 2, Name = "two" },
-            new FilterProject { Id = 1, TenantId = 1, Name = "p1" },
-            new FilterProject { Id = 2, TenantId = 1, Name = "p2" },
-            new FilterProject { Id = 3, TenantId = 2, Name = "p3" },
+            new FilterProject { Id = 1, TenantId = 1, OwnerId = 1, Name = "p1" },
+            new FilterProject { Id = 2, TenantId = 1, OwnerId = 1, Name = "p2" },
+            new FilterProject { Id = 3, TenantId = 2, OwnerId = 2, Name = "p3" },
             tagOne,
             tagTwo,
             new FilterTask { Id = 1, TenantId = 1, ProjectId = 1, Title = "t1", Tags = [tagOne] },
@@ -211,6 +336,10 @@ public sealed class JsonColdStoreQueryFilterTests
                 entity.Property(value => value.Id).ValueGeneratedNever();
                 entity.HasIndex(value => value.TenantId);
                 entity.HasQueryFilter(value => value.TenantId == _currentTenantId);
+                entity.HasOne(value => value.Owner)
+                    .WithMany()
+                    .HasForeignKey(value => value.OwnerId)
+                    .IsRequired();
             });
             modelBuilder.Entity<FilterTag>(entity =>
             {
@@ -255,6 +384,10 @@ public sealed class JsonColdStoreQueryFilterTests
         public int TenantId { get; set; }
 
         public string Name { get; set; } = string.Empty;
+
+        public int OwnerId { get; set; }
+
+        public FilterTenant? Owner { get; set; }
 
         public List<FilterTask> Tasks { get; set; } = [];
     }
