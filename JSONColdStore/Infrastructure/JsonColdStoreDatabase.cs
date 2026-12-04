@@ -92,7 +92,10 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             _options,
             acquireWriterLock: true,
             cancellationToken);
-        var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
+        var entityStore = new JsonColdStoreEntityRecordStore(
+            session,
+            modelDescriptor,
+            new JsonColdStoreJournalBatch());
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
         await ValidatePendingUniqueIndexesAsync(
             pendingChanges,
@@ -137,6 +140,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             }
         }
 
+        await entityStore.CommitAsync(cancellationToken);
         return saved;
     }
 

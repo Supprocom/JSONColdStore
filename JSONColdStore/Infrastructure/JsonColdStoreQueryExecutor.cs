@@ -239,6 +239,36 @@ internal static class JsonColdStoreQueryExecutor
         CancellationToken cancellationToken)
         where TEntity : class
     {
+        // The read is repeated when a save was applied while it ran; tracking happens once, after.
+        var read = await JsonColdStoreCommitSequence.ReadConsistentAsync(
+                options,
+                token => ReadSequenceAsync<TEntity>(options, queryContext, plan, token),
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (read.TrackEntityResults)
+        {
+            foreach (var includedEntity in read.IncludedEntities)
+                _ = TrackEntityResult(queryContext, includedEntity.Descriptor, includedEntity.Entity);
+
+            return TrackEntityResults(queryContext, read.EntityDescriptor, read.Results);
+        }
+
+        return read.Results;
+    }
+
+    private sealed record SequenceRead<TEntity>(
+        List<TEntity> Results,
+        List<JsonColdStoreMaterializedEntity> IncludedEntities,
+        JsonColdStoreEntityDescriptor EntityDescriptor,
+        bool TrackEntityResults);
+
+    private static async Task<SequenceRead<TEntity>> ReadSequenceAsync<TEntity>(
+        JsonColdStoreOptions options,
+        QueryContext queryContext,
+        JsonColdStoreQueryPlan plan,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
                 options,
                 acquireWriterLock: false,
@@ -319,15 +349,8 @@ internal static class JsonColdStoreQueryExecutor
                     cancellationToken)
                 .ConfigureAwait(false);
         }
-        if (trackEntityResults)
-        {
-            foreach (var includedEntity in includedEntities)
-                _ = TrackEntityResult(queryContext, includedEntity.Descriptor, includedEntity.Entity);
 
-            filtered = TrackEntityResults(queryContext, entityDescriptor, filtered);
-        }
-
-        return filtered;
+        return new SequenceRead<TEntity>(filtered, includedEntities, entityDescriptor, trackEntityResults);
     }
 
     private static bool ContainsAnyOperator(LambdaExpression filter)
@@ -366,7 +389,10 @@ internal static class JsonColdStoreQueryExecutor
                 cancellationToken)
             .ConfigureAwait(false);
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context.Model);
-        var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
+        var entityStore = new JsonColdStoreEntityRecordStore(
+            session,
+            modelDescriptor,
+            new JsonColdStoreJournalBatch());
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
         var candidates = await ReadCandidatesAsync<TEntity>(
                 options,
@@ -421,6 +447,7 @@ internal static class JsonColdStoreQueryExecutor
                 .ConfigureAwait(false);
         }
 
+        await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
         return matched.Count;
     }
 

@@ -205,7 +205,10 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                 await using var session = await JsonColdStoreDatabaseSession
                     .OpenWithExistingWriterLockAsync(_options, _writerLock, cancellationToken)
                     .ConfigureAwait(false);
-                var entityStore = new JsonColdStoreEntityRecordStore(session, _modelDescriptor);
+                var entityStore = new JsonColdStoreEntityRecordStore(
+                    session,
+                    _modelDescriptor,
+                    new JsonColdStoreJournalBatch());
                 await CommitOperationsAsync(entityStore, operations, cancellationToken)
                     .ConfigureAwait(false);
             }
@@ -341,6 +344,8 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                 ignoredRecordIds,
                 cancellationToken).ConfigureAwait(false);
         }
+
+        await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static void EnsureNoDuplicateUniqueIndexValues(

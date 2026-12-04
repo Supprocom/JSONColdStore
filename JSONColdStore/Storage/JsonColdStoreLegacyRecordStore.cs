@@ -216,6 +216,24 @@ internal sealed class JsonColdStoreLegacyRecordStore
             File.Delete(recordPath);
     }
 
+    /// <summary>The full path of the record's legacy-layout file, or null when it has none to delete.</summary>
+    internal string? GetExistingRecordPath(JsonColdStoreEntityDescriptor descriptor, string recordId)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (!JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
+            return null;
+
+        ThrowIfExistingLegacyDirectoryIsReparsePoint(
+            GetEntityDirectory(descriptor),
+            "The legacy entity directory cannot be a reparse point.");
+
+        var recordPath = GetRecordPath(descriptor, recordId);
+        JsonColdStoreFileGuard.ThrowIfReparsePoint(
+            recordPath,
+            "The legacy record delete target cannot be a reparse point.");
+        return File.Exists(recordPath) ? recordPath : null;
+    }
+
     internal void DeleteSharedRowsIfExists(JsonColdStoreEntityDescriptor descriptor)
     {
         ArgumentNullException.ThrowIfNull(descriptor);

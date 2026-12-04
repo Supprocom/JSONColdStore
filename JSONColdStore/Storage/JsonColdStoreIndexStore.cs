@@ -12,11 +12,20 @@ internal sealed class JsonColdStoreIndexStore
 
     private readonly JsonColdStoreOptions _options;
     private readonly bool _protectDocuments;
+    private readonly JsonColdStoreJournalBatch? _batch;
 
-    internal JsonColdStoreIndexStore(JsonColdStoreOptions options, bool protectDocuments)
+    /// <summary>
+    /// With a <paramref name="batch"/> the documents are staged into it instead of written, and reads
+    /// see the batch's pending version of a document first.
+    /// </summary>
+    internal JsonColdStoreIndexStore(
+        JsonColdStoreOptions options,
+        bool protectDocuments,
+        JsonColdStoreJournalBatch? batch = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _protectDocuments = protectDocuments;
+        _batch = batch;
     }
 
     internal async Task UpsertAsync(
@@ -98,6 +107,9 @@ internal sealed class JsonColdStoreIndexStore
         if (string.IsNullOrWhiteSpace(indexName))
             throw new ArgumentException("An index name is required.", nameof(indexName));
 
+        if (_batch is not null && _batch.TryGet(GetIndexPathSegments(entityName, indexName), out var pending))
+            return pending is not null;
+
         var path = GetIndexPath(entityName, indexName);
         return IndexDocumentFileExists(path);
     }
@@ -139,11 +151,23 @@ internal sealed class JsonColdStoreIndexStore
         string indexName,
         CancellationToken cancellationToken)
     {
-        var path = GetIndexPath(entityName, indexName);
-        if (!IndexDocumentFileExists(path))
-            return new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
+        byte[] bytes;
+        if (_batch is not null && _batch.TryGet(GetIndexPathSegments(entityName, indexName), out var pending))
+        {
+            if (pending is null)
+                return new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
 
-        var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
+            bytes = pending;
+        }
+        else
+        {
+            var path = GetIndexPath(entityName, indexName);
+            if (!IndexDocumentFileExists(path))
+                return new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
+
+            bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
+        }
+
         var json = DecodeDocument(bytes);
         var document = JsonSerializer.Deserialize<JsonColdStoreIndexDocument>(
             json,
@@ -160,6 +184,12 @@ internal sealed class JsonColdStoreIndexStore
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(document, IndexJsonOptions);
         var bytes = EncodeDocument(json);
+        if (_batch is not null)
+        {
+            _batch.Stage(GetIndexPathSegments(entityName, indexName), bytes);
+            return;
+        }
+
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             _options,
             GetIndexPathSegments(entityName, indexName),

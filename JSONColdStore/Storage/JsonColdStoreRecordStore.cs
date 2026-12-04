@@ -32,6 +32,74 @@ internal sealed class JsonColdStoreRecordStore
         _protectManifests = protectManifests;
         _allowStorageMutations = allowStorageMutations;
         _eventLog = new JsonColdStoreEventLog(options, protectManifests);
+        Journal = new JsonColdStoreJournal(options, protectManifests);
+    }
+
+    /// <summary>Applies batches of file changes, records and index documents together, as one unit.</summary>
+    internal JsonColdStoreJournal Journal { get; }
+
+    /// <summary>
+    /// Adds a record write to a journal batch: the new record file, plus the removal of the same
+    /// record under any other name or extension. Returns the SHA-256 of the file's bytes.
+    /// </summary>
+    internal string StageRecordWrite(
+        JsonColdStoreJournalBatch batch,
+        string entityName,
+        string recordId,
+        ReadOnlyMemory<byte> utf8Json)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+        RequireStorageMutations();
+
+        var envelope = JsonColdStoreRecordFiles.UsesEnvelope(_writeOptions);
+        var recordPath = GetRecordPathSegments(entityName, recordId, envelope);
+        var payload = envelope
+            ? JsonColdStorePayloadCodec.Encode(utf8Json.Span, _writeOptions)
+            : JsonColdStorePlainRecord.Format(utf8Json.Span);
+        batch.Stage(recordPath, payload);
+        StageSiblingDeletes(batch, recordPath);
+        return JsonColdStoreHashStore.ComputeHash(payload);
+    }
+
+    /// <summary>Adds the removal of a record, under every name and extension it can have, to a batch.</summary>
+    internal void StageRecordDelete(
+        JsonColdStoreJournalBatch batch,
+        string entityName,
+        string recordId)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+        RequireStorageMutations();
+
+        var recordPath = GetRecordPathSegments(
+            entityName,
+            recordId,
+            JsonColdStoreRecordFiles.UsesEnvelope(_writeOptions));
+        var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
+            _options.DatabaseDirectory,
+            [.. recordPath]);
+        if (File.Exists(targetPath) || batch.TryGet(recordPath, out _))
+            batch.Delete(recordPath);
+
+        StageSiblingDeletes(batch, recordPath);
+    }
+
+    /// <summary>Adds the removal of a file given by its full path to a batch when the file exists.</summary>
+    internal void StageDeleteIfExists(JsonColdStoreJournalBatch batch, string? absolutePath)
+    {
+        if (absolutePath is null || !File.Exists(absolutePath))
+            return;
+
+        var root = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory);
+        batch.Delete(Path.GetRelativePath(root, absolutePath).Split(Path.DirectorySeparatorChar));
+    }
+
+    private void StageSiblingDeletes(JsonColdStoreJournalBatch batch, string[] recordPath)
+    {
+        var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
+            _options.DatabaseDirectory,
+            [.. recordPath]);
+        foreach (var sibling in JsonColdStoreRecordFiles.GetSiblingPaths(targetPath))
+            StageDeleteIfExists(batch, sibling);
     }
 
     internal async Task WriteRecordAsync(
@@ -141,10 +209,21 @@ internal sealed class JsonColdStoreRecordStore
         return DecodeRecordFile(recordId, activeRecordPath, payload, _options);
     }
 
-    internal bool RecordExists(string entityName, string recordId)
+    internal bool RecordExists(
+        string entityName,
+        string recordId,
+        JsonColdStoreJournalBatch? batch = null)
     {
         foreach (var segments in GetRecordPathCandidates(entityName, recordId))
         {
+            if (batch is not null && batch.TryGet(segments, out var pending))
+            {
+                if (pending is not null)
+                    return true;
+
+                continue;
+            }
+
             var path = JsonColdStorePathValidator.GetSafeChildPath(
                 _options.DatabaseDirectory,
                 [.. segments]);
@@ -474,12 +553,19 @@ internal sealed class JsonColdStoreRecordStore
             cancellationToken.ThrowIfCancellationRequested();
 
             JsonColdStoreWriteManifest? manifest;
+            JsonColdStoreJournalManifest? journal;
             try
             {
                 var manifestBytes = await ExecuteReplayAsync(
                     token => JsonColdStoreFileReader.ReadAllBytesAsync(_options, manifestPath, token),
                     cancellationToken);
-                manifest = DecodeManifest(manifestBytes);
+                var manifestJson = _protectManifests
+                    ? JsonColdStorePayloadCodec.Decode(manifestBytes, _options)
+                    : manifestBytes;
+                journal = JsonColdStoreJournal.TryReadManifest(manifestJson);
+                manifest = journal is null
+                    ? JsonSerializer.Deserialize<JsonColdStoreWriteManifest>(manifestJson, ManifestJsonOptions)
+                    : null;
             }
             catch (CryptographicException)
             {
@@ -500,6 +586,33 @@ internal sealed class JsonColdStoreRecordStore
                 continue;
             }
 
+            if (journal is not null)
+            {
+                try
+                {
+                    await Journal.ReplayAsync(journal, cancellationToken);
+                }
+                catch (InvalidDataException)
+                {
+                    await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                    await _eventLog.AppendAsync(
+                        "manifest.failed",
+                        manifestId: journal.JournalId,
+                        detail: "unsupported-operation",
+                        cancellationToken: cancellationToken);
+                    failed++;
+                    continue;
+                }
+
+                await _eventLog.AppendAsync(
+                    "manifest.recovered",
+                    manifestId: journal.JournalId,
+                    detail: "journal",
+                    cancellationToken: cancellationToken);
+                completed++;
+                continue;
+            }
+
             if (manifest is null)
             {
                 await MoveManifestToFailedAsync(manifestPath, cancellationToken);
@@ -513,24 +626,7 @@ internal sealed class JsonColdStoreRecordStore
 
             switch (manifest.Operation)
             {
-                case JsonColdStoreManifestOperation.Write when File.Exists(targetPath):
-                    await ExecuteReplayAsync(
-                        _ =>
-                        {
-                            DeleteStagedIfExists(manifest);
-                            DeleteAlternateRecordFile(manifest.TargetPathSegments);
-                            File.Delete(manifestPath);
-                            return Task.CompletedTask;
-                        },
-                        cancellationToken);
-                    await _eventLog.AppendAsync(
-                        "manifest.recovered",
-                        manifestId: manifest.ManifestId,
-                        detail: "write",
-                        cancellationToken: cancellationToken);
-                    completed++;
-                    break;
-
+                // With a manifest present the staged payload is the newer version, so it wins over an existing target.
                 case JsonColdStoreManifestOperation.Write
                     when manifest.StagedPathSegments is not null
                     && StagedPayloadExists(manifest):
@@ -547,6 +643,24 @@ internal sealed class JsonColdStoreRecordStore
                         "manifest.recovered",
                         manifestId: manifest.ManifestId,
                         detail: "write-staged",
+                        cancellationToken: cancellationToken);
+                    completed++;
+                    break;
+
+                case JsonColdStoreManifestOperation.Write when File.Exists(targetPath):
+                    await ExecuteReplayAsync(
+                        _ =>
+                        {
+                            DeleteStagedIfExists(manifest);
+                            DeleteAlternateRecordFile(manifest.TargetPathSegments);
+                            File.Delete(manifestPath);
+                            return Task.CompletedTask;
+                        },
+                        cancellationToken);
+                    await _eventLog.AppendAsync(
+                        "manifest.recovered",
+                        manifestId: manifest.ManifestId,
+                        detail: "write",
                         cancellationToken: cancellationToken);
                     completed++;
                     break;
@@ -637,6 +751,22 @@ internal sealed class JsonColdStoreRecordStore
             deleted++;
         }
 
+        // A journal entry stages its files in a directory named after its manifest.
+        foreach (var stagedDirectoryPath in Directory.EnumerateDirectories(stagedDirectory))
+        {
+            if (Guid.TryParseExact(Path.GetFileName(stagedDirectoryPath), "N", out var journalId)
+                && activeManifestIds.Contains(journalId))
+            {
+                continue;
+            }
+
+            if (JsonColdStoreDirectoryWalker.IsReparsePoint(stagedDirectoryPath))
+                continue;
+
+            Directory.Delete(stagedDirectoryPath, recursive: true);
+            deleted++;
+        }
+
         return deleted;
     }
 
@@ -688,17 +818,6 @@ internal sealed class JsonColdStoreRecordStore
         return _protectManifests
             ? JsonColdStorePayloadCodec.Encode(json, _options)
             : json;
-    }
-
-    private JsonColdStoreWriteManifest? DecodeManifest(ReadOnlySpan<byte> bytes)
-    {
-        var json = _protectManifests
-            ? JsonColdStorePayloadCodec.Decode(bytes, _options)
-            : bytes.ToArray();
-
-        return JsonSerializer.Deserialize<JsonColdStoreWriteManifest>(
-            json,
-            ManifestJsonOptions);
     }
 
     private Task ExecuteReplayAsync(

@@ -1,0 +1,140 @@
+using System.Diagnostics;
+using System.Runtime.ExceptionServices;
+using System.Text.Json;
+
+namespace JSONColdStore.Storage;
+
+/// <summary>
+/// Lets a reader tell whether a save was applied while it was reading. The journal counts every
+/// published save in <c>_transactions/commits.json</c> and keeps a manifest in
+/// <c>_transactions/pending/</c> while one is being applied. A read is trusted when no manifest
+/// existed before it and the counter and the manifests are unchanged after it.
+/// </summary>
+internal static class JsonColdStoreCommitSequence
+{
+    private static readonly TimeSpan InitialRetryDelay = TimeSpan.FromMilliseconds(10);
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMilliseconds(200);
+
+    private static readonly JsonSerializerOptions CounterJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true,
+    };
+
+    /// <summary>Reads without creating anything; a missing counter file is 0.</summary>
+    internal static long ReadCount(JsonColdStoreOptions options)
+    {
+        var path = JsonColdStorePathValidator.GetSafeChildPath(
+            options.DatabaseDirectory,
+            "_transactions",
+            "commits.json");
+        while (true)
+        {
+            try
+            {
+                if (!File.Exists(path))
+                    return 0;
+
+                JsonColdStoreFileGuard.ThrowIfReparsePoint(
+                    path,
+                    "The JSONColdStore commit counter cannot be a reparse point.");
+                var counter = JsonSerializer.Deserialize<JsonColdStoreCommitCounter>(
+                    File.ReadAllBytes(path),
+                    CounterJsonOptions);
+                return counter?.Commits ?? 0;
+            }
+            catch (FileNotFoundException)
+            {
+                return 0;
+            }
+            catch (IOException)
+            {
+                // The counter is replaced by rename; a read that lands in the swap is repeated.
+                Thread.Sleep(1);
+            }
+        }
+    }
+
+    internal static bool HasPendingManifest(JsonColdStoreOptions options)
+    {
+        var directory = JsonColdStorePathValidator.GetSafeChildPath(
+            options.DatabaseDirectory,
+            "_transactions",
+            "pending");
+        return Directory.Exists(directory)
+            && Directory.EnumerateFiles(directory, "*.json").Any();
+    }
+
+    internal static async Task IncrementAsync(
+        JsonColdStoreOptions options,
+        CancellationToken cancellationToken)
+    {
+        var next = new JsonColdStoreCommitCounter(ReadCount(options) + 1);
+        await JsonColdStoreAtomicFileWriter.WriteAsync(
+            options,
+            ["_transactions", "commits.json"],
+            JsonSerializer.SerializeToUtf8Bytes(next, CounterJsonOptions),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs <paramref name="read"/> until it completes with no save applied around it. It waits
+    /// while a save is being applied and repeats the whole read when one was applied during it,
+    /// for up to the writer lock timeout.
+    /// </summary>
+    internal static async Task<TResult> ReadConsistentAsync<TResult>(
+        JsonColdStoreOptions options,
+        Func<CancellationToken, Task<TResult>> read,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(read);
+
+        var stopwatch = Stopwatch.StartNew();
+        var delay = InitialRetryDelay;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var before = ReadCount(options);
+            if (HasPendingManifest(options))
+            {
+                if (stopwatch.Elapsed >= options.WriterLockTimeout)
+                    throw new InvalidOperationException("The JSONColdStore store is still being written.");
+            }
+            else
+            {
+                TResult result = default!;
+                Exception? failure = null;
+                try
+                {
+                    result = await read(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // A read that raced a save can fail on a file the save just replaced.
+                    failure = ex;
+                }
+
+                if (ReadCount(options) == before && !HasPendingManifest(options))
+                {
+                    if (failure is not null)
+                        ExceptionDispatchInfo.Capture(failure).Throw();
+
+                    return result;
+                }
+
+                if (stopwatch.Elapsed >= options.WriterLockTimeout)
+                    throw new InvalidOperationException("The JSONColdStore store changed during the read.");
+            }
+
+            var remaining = options.WriterLockTimeout - stopwatch.Elapsed;
+            if (remaining > TimeSpan.Zero)
+                await Task.Delay(delay < remaining ? delay : remaining, cancellationToken).ConfigureAwait(false);
+
+            delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, MaxRetryDelay.Ticks));
+        }
+    }
+}
+
+internal sealed record JsonColdStoreCommitCounter(long Commits);
