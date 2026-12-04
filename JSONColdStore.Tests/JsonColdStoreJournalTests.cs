@@ -300,9 +300,10 @@ public sealed class JsonColdStoreJournalTests
         using (var context = NewContext(root))
         {
             using var transaction = context.Database.BeginTransaction();
-            context.Accounts.Add(new JournalAccount { Id = 20, Name = "twenty", Version = 1 });
+            var twenty = new JournalAccount { Id = 20, Name = "twenty", Version = 1 };
+            context.Accounts.Add(twenty);
             context.SaveChanges();
-            context.Accounts.Single(a => a.Id == 20).Name = "renamed";
+            twenty.Name = "renamed";
             context.Notes.Add(new JournalNote { Id = 30, Text = "thirty", Version = 1 });
             context.SaveChanges();
             context.Remove(context.Accounts.Single(a => a.Id == 1));

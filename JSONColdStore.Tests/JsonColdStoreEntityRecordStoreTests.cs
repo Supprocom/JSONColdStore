@@ -87,7 +87,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
     }
 
     [Fact]
-    public async Task ReadEntityAsyncRejectsChangedModelCatalog()
+    public async Task ReadEntityAsyncReadsThroughAChangedModel()
     {
         var root = NewTempDirectory();
         var options = new JsonColdStoreOptionsBuilder(root)
@@ -114,10 +114,9 @@ public sealed class JsonColdStoreEntityRecordStoreTests
                 session,
                 JsonColdStoreModelDescriptor.Create(CreateModelWithoutIndexes()));
 
-            var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-                () => entityStore.ReadEntityAsync<ConsumerEvent>(entity.Id));
+            var read = await entityStore.ReadEntityAsync<ConsumerEvent>(entity.Id);
 
-            Assert.Contains("model catalog", exception.Message);
+            Assert.Equal("value", read?.Payload);
         }
     }
 

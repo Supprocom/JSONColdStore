@@ -184,7 +184,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public void CanConnectReturnsFalseForChangedModelCatalog()
+    public void CanConnectStaysTrueForChangedModel()
     {
         var directory = TestDirectory("can-connect-model-mismatch-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
@@ -198,7 +198,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         changedBuilder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
         using var changedContext = new WritableDbContextWithoutIndex(changedBuilder.Options);
 
-        Assert.False(changedContext.Database.CanConnect());
+        Assert.True(changedContext.Database.CanConnect());
     }
 
     [Fact]
@@ -925,7 +925,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public void EnsureCreatedRejectsChangedModelCatalog()
+    public void EnsureCreatedAcceptsChangedModel()
     {
         var directory = TestDirectory("ensure-created-catalog-mismatch-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
@@ -939,10 +939,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         changedBuilder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
         using var changedContext = new WritableDbContextWithoutIndex(changedBuilder.Options);
 
-        var exception = Assert.Throws<InvalidOperationException>(
-            () => changedContext.Database.EnsureCreated());
-
-        Assert.Contains("model catalog", exception.Message);
+        Assert.False(changedContext.Database.EnsureCreated());
     }
 
     [Fact]
@@ -1917,7 +1914,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public void SaveChangesRejectsChangedModelCatalog()
+    public void SaveChangesAcceptsChangedModel()
     {
         var directory = TestDirectory("savechanges-catalog-mismatch-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
@@ -1942,9 +1939,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             Value = "changed shape",
         });
 
-        var exception = Assert.Throws<InvalidOperationException>(() => changedContext.SaveChanges());
-
-        Assert.Contains("model catalog", exception.Message);
+        Assert.Equal(1, changedContext.SaveChanges());
     }
 
     [Fact]

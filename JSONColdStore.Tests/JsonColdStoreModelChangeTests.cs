@@ -76,7 +76,7 @@ public sealed class JsonColdStoreModelChangeTests
 
         Assert.True(File.Exists(IndexFile(root)));
         using var verify = Open<IndexedContext>(root);
-        Assert.Equal([2, 3], verify.Widgets.Where(w => w.Name == "b").Select(w => w.Id).Order().ToArray());
+        Assert.Equal([2, 3], verify.Widgets.Where(w => w.Name == "b").Select(w => w.Id).ToArray().Order().ToArray());
     }
 
     [Fact]
@@ -189,7 +189,7 @@ public sealed class JsonColdStoreModelChangeTests
         Path.Combine(EntityDirectory(root), "records", id + ".json");
 
     private static string IndexFile(string root) =>
-        Path.Combine(EntityDirectory(root), "indexes", "Name.json");
+        Path.Combine(EntityDirectory(root), "indexes", JsonColdStoreNameEncoder.EncodePathSegment("Name") + ".json");
 
     private static string NewDirectory()
     {
