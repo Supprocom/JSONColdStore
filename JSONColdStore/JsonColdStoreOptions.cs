@@ -9,7 +9,7 @@ public sealed record JsonColdStoreOptions
     public required string DatabaseDirectory { get; init; }
 
     /// <summary>Default compression policy for eligible payloads.</summary>
-    public JsonColdStoreCompression Compression { get; init; } = JsonColdStoreCompression.Auto;
+    public JsonColdStoreCompression Compression { get; init; } = JsonColdStoreCompression.None;
 
     /// <summary>Encrypted-at-rest configuration, or <see langword="null"/> for no key.</summary>
     public JsonColdStoreEncryptionOptions? Encryption { get; init; }
@@ -115,7 +115,7 @@ public sealed record JsonColdStoreRetryOptions
 public sealed record JsonColdStoreIntegrityOptions
 {
     /// <summary>Whether checksum manifests are maintained.</summary>
-    public bool EnableChecksums { get; init; } = true;
+    public bool EnableChecksums { get; init; }
 
     /// <summary>Optional host-forwarded key used for HMAC-SHA256 payload tags.</summary>
     public JsonColdStoreIntegrityKey? Key { get; init; }

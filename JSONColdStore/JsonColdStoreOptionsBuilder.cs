@@ -6,7 +6,7 @@ namespace JSONColdStore;
 public sealed class JsonColdStoreOptionsBuilder
 {
     private readonly string _databaseDirectory;
-    private JsonColdStoreCompression _compression = JsonColdStoreCompression.Auto;
+    private JsonColdStoreCompression _compression = JsonColdStoreCompression.None;
     private JsonColdStoreEncryptionOptions? _encryption;
     private JsonColdStoreStartupMode _startupMode = JsonColdStoreStartupMode.MetadataOnly;
     private JsonColdStoreDurability _durability = JsonColdStoreDurability.ManifestedAtomicWrites;

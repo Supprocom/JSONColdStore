@@ -48,7 +48,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
 
-        await store.WriteRecordAsync("Entity", "event-disabled", "payload"u8.ToArray());
+        await store.WriteRecordAsync("Entity", "event-disabled", "{}"u8.ToArray());
 
         Assert.False(Directory.Exists(Path.Combine(root, "_events")));
     }
@@ -60,7 +60,7 @@ public sealed class JsonColdStoreRecordStoreTests
         var outside = NewTempDirectory();
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "linked-read")]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "linked-read", envelope: true)]);
         Directory.CreateDirectory(Path.GetDirectoryName(recordPath)!);
         var outsideFile = Path.Combine(outside, "outside.jcs");
         await File.WriteAllTextAsync(outsideFile, "outside-record");
@@ -87,13 +87,14 @@ public sealed class JsonColdStoreRecordStoreTests
         var outside = NewTempDirectory();
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseCompression(JsonColdStoreCompression.None)
+            .UseChecksums()
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(options);
         await store.WriteRecordAsync("Entity", "linked-delete", "payload"u8.ToArray());
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "linked-delete")]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "linked-delete", envelope: true)]);
         File.Delete(recordPath);
         var outsideFile = Path.Combine(outside, "outside.jcs");
         await File.WriteAllTextAsync(outsideFile, "outside-delete");
@@ -115,7 +116,7 @@ public sealed class JsonColdStoreRecordStoreTests
         var outside = NewTempDirectory();
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "linked-exists")]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "linked-exists", envelope: true)]);
         Directory.CreateDirectory(Path.GetDirectoryName(recordPath)!);
         var outsideFile = Path.Combine(outside, "outside.jcs");
         await File.WriteAllTextAsync(outsideFile, "outside-record-exists");
@@ -144,21 +145,24 @@ public sealed class JsonColdStoreRecordStoreTests
         var root = NewTempDirectory();
         var writeOptions = new JsonColdStoreOptionsBuilder(root)
             .UseCompression(JsonColdStoreCompression.None)
+            .UseChecksums()
             .UseFsyncOnWrite(false)
             .Build();
         var writer = new JsonColdStoreRecordStore(writeOptions);
         await writer.WriteRecordAsync("Entity", "locked", "payload"u8.ToArray());
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "locked")]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "locked", envelope: true)]);
 
         var noRetryOptions = new JsonColdStoreOptionsBuilder(root)
             .UseCompression(JsonColdStoreCompression.None)
+            .UseChecksums()
             .UseFsyncOnWrite(false)
             .UseReadRetry(maxRetries: 0, baseDelay: TimeSpan.Zero)
             .Build();
         var retryOptions = new JsonColdStoreOptionsBuilder(root)
             .UseCompression(JsonColdStoreCompression.None)
+            .UseChecksums()
             .UseFsyncOnWrite(false)
             .UseReadRetry(maxRetries: 20, baseDelay: TimeSpan.FromMilliseconds(10))
             .Build();
@@ -198,7 +202,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
 
-        await store.WriteRecordAsync("Entity", "raw-record-id", "payload"u8.ToArray());
+        await store.WriteRecordAsync("Entity", "raw-record-id", "{}"u8.ToArray());
 
         var logText = await ReadOnlyEventLogTextAsync(root);
         Assert.Contains("record.write", logText);
@@ -223,7 +227,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
 
-        await store.WriteRecordAsync("Entity", "event-reparse", "payload"u8.ToArray());
+        await store.WriteRecordAsync("Entity", "event-reparse", "{}"u8.ToArray());
 
         Assert.True(store.RecordExists("Entity", "event-reparse"));
         Assert.Empty(Directory.EnumerateFileSystemEntries(outside));
@@ -250,7 +254,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
 
-        await store.WriteRecordAsync("Entity", "event-file-reparse", "payload"u8.ToArray());
+        await store.WriteRecordAsync("Entity", "event-file-reparse", "{}"u8.ToArray());
 
         Assert.True(store.RecordExists("Entity", "event-file-reparse"));
         Assert.Equal("outside-event", await File.ReadAllTextAsync(outsideFile));
@@ -292,7 +296,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
 
-        await store.WriteRecordAsync("Entity", "event-retention", "payload"u8.ToArray());
+        await store.WriteRecordAsync("Entity", "event-retention", "{}"u8.ToArray());
 
         Assert.False(File.Exists(expiredLog));
         Assert.NotEmpty(Directory.GetFiles(eventsDirectory, "*.jsonl"));
@@ -304,6 +308,7 @@ public sealed class JsonColdStoreRecordStoreTests
         var root = NewTempDirectory();
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseCompression(JsonColdStoreCompression.None)
+            .UseChecksums()
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(options);
@@ -422,7 +427,7 @@ public sealed class JsonColdStoreRecordStoreTests
         await store.WriteRecordAsync("Entity", "1", """{"id":1}"""u8.ToArray());
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1")]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1", envelope: true)]);
         var bytes = await File.ReadAllBytesAsync(recordPath);
         bytes[^1] ^= 0x7F;
         await File.WriteAllBytesAsync(recordPath, bytes);
@@ -454,7 +459,7 @@ public sealed class JsonColdStoreRecordStoreTests
         await store.WriteRecordAsync("Entity", "1", """{"id":1}"""u8.ToArray());
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1")]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1", envelope: true)]);
         var bytes = await File.ReadAllBytesAsync(recordPath);
         bytes[^1] ^= 0x7F;
         await File.WriteAllBytesAsync(recordPath, bytes);
@@ -479,7 +484,7 @@ public sealed class JsonColdStoreRecordStoreTests
         await store.WriteRecordAsync("Entity", "quarantine-reparse", "payload"u8.ToArray());
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "quarantine-reparse")]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "quarantine-reparse", envelope: true)]);
         var bytes = await File.ReadAllBytesAsync(recordPath);
         bytes[^1] ^= 0x7F;
         await File.WriteAllBytesAsync(recordPath, bytes);
@@ -510,7 +515,7 @@ public sealed class JsonColdStoreRecordStoreTests
         await store.WriteRecordAsync("Entity", "old-corrupt", """{"id":1}"""u8.ToArray());
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "old-corrupt")]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "old-corrupt", envelope: true)]);
         var bytes = await File.ReadAllBytesAsync(recordPath);
         bytes[^1] ^= 0x7F;
         await File.WriteAllBytesAsync(recordPath, bytes);
@@ -535,7 +540,7 @@ public sealed class JsonColdStoreRecordStoreTests
         await store.WriteRecordAsync("Entity", "1", """{"id":1}"""u8.ToArray());
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1")]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1", envelope: true)]);
         var bytes = await File.ReadAllBytesAsync(recordPath);
         bytes[^1] ^= 0x7F;
         await File.WriteAllBytesAsync(recordPath, bytes);
@@ -579,7 +584,7 @@ public sealed class JsonColdStoreRecordStoreTests
         var outside = NewTempDirectory();
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "linked-maintenance-file")]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "linked-maintenance-file", envelope: true)]);
         Directory.CreateDirectory(Path.GetDirectoryName(recordPath)!);
         var outsideFile = Path.Combine(outside, "outside.jcs");
         await File.WriteAllTextAsync(outsideFile, "outside maintenance file");
@@ -717,7 +722,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(options);
-        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1");
+        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1", envelope: true);
         await JsonColdStoreAtomicFileWriter.WriteAsync(root, targetSegments, "payload"u8.ToArray(), fsync: false);
         var manifest = JsonColdStoreWriteManifest.CreateWrite(targetSegments, payloadLength: 7);
         await WriteManifestAsync(root, manifest);
@@ -738,11 +743,12 @@ public sealed class JsonColdStoreRecordStoreTests
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(options);
-        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "staged");
+        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "staged", envelope: true);
         var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, options);
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(
             targetSegments,
-            encodedPayload.Length);
+            encodedPayload.Length,
+            envelope: true);
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             root,
             manifest.StagedPathSegments!,
@@ -771,11 +777,12 @@ public sealed class JsonColdStoreRecordStoreTests
             .UseTransactionReplay(maxRetries: 5)
             .Build();
         var store = new JsonColdStoreRecordStore(options);
-        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "staged");
+        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "staged", envelope: true);
         var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, options);
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(
             targetSegments,
-            encodedPayload.Length);
+            encodedPayload.Length,
+            envelope: true);
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             root,
             manifest.StagedPathSegments!,
@@ -870,11 +877,12 @@ public sealed class JsonColdStoreRecordStoreTests
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(options);
-        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "linked-staged");
+        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "linked-staged", envelope: true);
         var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, options);
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(
             targetSegments,
-            encodedPayload.Length);
+            encodedPayload.Length,
+            envelope: true);
         await WriteManifestAsync(root, manifest);
         Directory.CreateDirectory(outside);
         var outsideStagedPayload = Path.Combine(outside, manifest.ManifestId.ToString("N") + ".jcs");
@@ -977,7 +985,7 @@ public sealed class JsonColdStoreRecordStoreTests
         var orphanedManifestId = Guid.NewGuid();
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             root,
-            JsonColdStoreRecordStore.GetStagedWritePathSegments(orphanedManifestId),
+            JsonColdStoreRecordStore.GetStagedWritePathSegments(orphanedManifestId, envelope: true),
             JsonColdStorePayloadCodec.Encode("orphaned"u8, options),
             fsync: false);
 
@@ -1022,7 +1030,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(options, protectManifests: true);
-        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "protected-record");
+        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "protected-record", envelope: true);
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             root,
             targetSegments,
@@ -1056,11 +1064,12 @@ public sealed class JsonColdStoreRecordStoreTests
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(readOptions, protectManifests: true);
-        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "wrong-key");
+        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "wrong-key", envelope: true);
         var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, writeOptions);
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(
             targetSegments,
-            encodedPayload.Length);
+            encodedPayload.Length,
+            envelope: true);
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             root,
             manifest.StagedPathSegments!,
@@ -1090,7 +1099,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
         var manifest = JsonColdStoreWriteManifest.CreateWrite(
-            JsonColdStoreRecordStore.GetRecordPathSegments("Missing", "1"),
+            JsonColdStoreRecordStore.GetRecordPathSegments("Missing", "1", envelope: true),
             payloadLength: 7);
         await WriteManifestAsync(root, manifest);
 
@@ -1134,8 +1143,9 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(
-            JsonColdStoreRecordStore.GetRecordPathSegments("Missing", "staged"),
-            payloadLength: 7);
+            JsonColdStoreRecordStore.GetRecordPathSegments("Missing", "staged", envelope: true),
+            payloadLength: 7,
+            envelope: true);
         await WriteManifestAsync(root, manifest);
 
         var result = await store.RecoverPendingManifestsAsync();
@@ -1158,7 +1168,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
         var manifest = JsonColdStoreWriteManifest.CreateWrite(
-            JsonColdStoreRecordStore.GetRecordPathSegments("Missing", "1"),
+            JsonColdStoreRecordStore.GetRecordPathSegments("Missing", "1", envelope: true),
             payloadLength: 7);
         await WriteManifestAsync(root, manifest);
         Directory.CreateDirectory(Path.Combine(root, "_transactions"));
@@ -1186,7 +1196,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
         var manifest = JsonColdStoreWriteManifest.CreateWrite(
-            JsonColdStoreRecordStore.GetRecordPathSegments("Missing", "linked-failed"),
+            JsonColdStoreRecordStore.GetRecordPathSegments("Missing", "linked-failed", envelope: true),
             payloadLength: 7);
         await WriteManifestAsync(root, manifest);
         var failedDirectory = Path.Combine(root, "_transactions", "failed");
@@ -1225,7 +1235,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(options);
-        await store.WriteRecordAsync("Entity", "1", "payload"u8.ToArray());
+        await store.WriteRecordAsync("Entity", "1", "{}"u8.ToArray());
 
         await store.DeleteRecordAsync("Entity", "1");
 
@@ -1243,7 +1253,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(options);
-        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1");
+        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1", envelope: true);
         await JsonColdStoreAtomicFileWriter.WriteAsync(root, targetSegments, "payload"u8.ToArray(), fsync: false);
         var manifest = JsonColdStoreWriteManifest.CreateDelete(targetSegments);
         await WriteManifestAsync(root, manifest);

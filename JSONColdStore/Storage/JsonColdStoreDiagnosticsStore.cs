@@ -51,8 +51,8 @@ internal sealed class JsonColdStoreDiagnosticsStore
             .ToArray();
         var pendingManifests = CountFiles(skippedUnsafePaths, "_transactions", "pending", "*.json");
         var failedManifests = CountFiles(skippedUnsafePaths, "_transactions", "failed", "*.json");
-        var stagedWrites = CountFiles(skippedUnsafePaths, "_transactions", "staged", "*.jcs");
-        var quarantineFiles = CountFiles(skippedUnsafePaths, "_quarantine", "records", "*.jcs");
+        var stagedWrites = CountRecordFiles(skippedUnsafePaths, "_transactions", "staged");
+        var quarantineFiles = CountRecordFiles(skippedUnsafePaths, "_quarantine", "records");
         var snapshots = CountDirectories(skippedUnsafePaths, "_snapshots");
         var eventLogs = CountFiles(skippedUnsafePaths, "_events", "*.jsonl");
         var temporaryFiles = CountTemporaryFiles(_options.DatabaseDirectory, skippedUnsafePaths);
@@ -227,12 +227,11 @@ internal sealed class JsonColdStoreDiagnosticsStore
         JsonColdStoreEntityDescriptor descriptor,
         ISet<string> skippedUnsafePaths)
     {
-        var recordFiles = CountFiles(
+        var recordFiles = CountRecordFiles(
             skippedUnsafePaths,
             "entities",
             JsonColdStoreNameEncoder.EncodePathSegment(descriptor.EntityName),
-            "records",
-            "*.jcs");
+            "records");
         var indexFiles = CountFiles(
             skippedUnsafePaths,
             "entities",
@@ -397,6 +396,15 @@ internal sealed class JsonColdStoreDiagnosticsStore
 
         return CountFilesInDirectory(directory, pattern, skippedUnsafePaths);
     }
+
+    private DiagnosticCounter CountRecordFiles(
+        ISet<string> skippedUnsafePaths,
+        params string[] directorySegments) =>
+        CountFilesInDirectory(
+            JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, directorySegments),
+            "*",
+            skippedUnsafePaths,
+            JsonColdStoreRecordFiles.IsRecordFileName);
 
     private static DiagnosticCounter CountFilesInChildDirectories(
         string directory,

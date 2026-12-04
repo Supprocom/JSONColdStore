@@ -242,27 +242,25 @@ internal sealed class JsonColdStoreEntityRecordStore
 
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         var recordId = descriptor.CreateRecordId(keyValue);
-        byte[] payload;
         if (_session.Records.RecordExists(descriptor.EntityName, recordId))
         {
-            payload = await _session.Records.ReadRecordAsync(
+            var record = await _session.Records.ReadNamedRecordAsync(
                 descriptor.EntityName,
                 recordId,
                 cancellationToken);
+            return DeserializeEntity(record, descriptor);
         }
-        else if (_session.LegacyRecords.RecordExists(descriptor, recordId))
+
+        if (_session.LegacyRecords.RecordExists(descriptor, recordId))
         {
-            payload = await _session.LegacyRecords.ReadRecordAsync(
+            var payload = await _session.LegacyRecords.ReadRecordAsync(
                 descriptor,
                 recordId,
                 cancellationToken);
-        }
-        else
-        {
-            return null;
+            return DeserializeEntity(payload, descriptor);
         }
 
-        return DeserializeEntity(payload, descriptor);
+        return null;
     }
 
     internal async Task<IReadOnlyList<TEntity>> ReadEntitiesByIndexAsync<TEntity>(
@@ -295,11 +293,11 @@ internal sealed class JsonColdStoreEntityRecordStore
             if (!_session.Records.RecordExists(descriptor.EntityName, recordId))
                 continue;
 
-            var payload = await _session.Records.ReadRecordAsync(
+            var record = await _session.Records.ReadNamedRecordAsync(
                 descriptor.EntityName,
                 recordId,
                 cancellationToken);
-            var entity = (TEntity?)DeserializeEntity(payload, descriptor);
+            var entity = (TEntity?)DeserializeEntity(record, descriptor);
             if (entity is not null)
             {
                 seenRecordIds.Add(recordId);
@@ -388,11 +386,11 @@ internal sealed class JsonColdStoreEntityRecordStore
 
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
-        await foreach (var payload in _session.Records.ReadAllRecordsAsync(
+        await foreach (var record in _session.Records.ReadAllNamedRecordsAsync(
             descriptor.EntityName,
             cancellationToken))
         {
-            var entity = DeserializeEntity(payload, descriptor);
+            var entity = DeserializeEntity(record, descriptor);
             if (entity is not null)
             {
                 seenRecordIds.Add(descriptor.CreateRecordIdFromEntity(entity));
@@ -444,11 +442,11 @@ internal sealed class JsonColdStoreEntityRecordStore
         var records = 0;
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
 
-        await foreach (var payload in _session.Records.ReadAllRecordsAsync(
+        await foreach (var record in _session.Records.ReadAllNamedRecordsAsync(
             descriptor.EntityName,
             cancellationToken))
         {
-            var entity = DeserializeEntity(payload, descriptor);
+            var entity = DeserializeEntity(record, descriptor);
             if (entity is null)
                 continue;
 
@@ -644,7 +642,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 descriptor.EntityName,
                 cancellationToken))
             {
-                var entity = VerifyPayload(record.Payload, descriptor);
+                var entity = VerifyRecord(record, descriptor);
                 var verifiedRecord = new JsonColdStoreVerifiedEntityRecord(record.RecordId, entity);
                 currentRecords.Add(verifiedRecord);
                 indexRecords.Add(verifiedRecord);
@@ -813,11 +811,11 @@ internal sealed class JsonColdStoreEntityRecordStore
             if (!_session.Records.RecordExists(descriptor.EntityName, recordId))
                 continue;
 
-            var payload = await _session.Records.ReadRecordAsync(
+            var record = await _session.Records.ReadNamedRecordAsync(
                 descriptor.EntityName,
                 recordId,
                 cancellationToken);
-            var entity = (TEntity?)DeserializeEntity(payload, descriptor);
+            var entity = (TEntity?)DeserializeEntity(record, descriptor);
             if (entity is not null)
             {
                 seenRecordIds.Add(recordId);
@@ -935,11 +933,20 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
     }
 
+    private static object VerifyRecord(
+        JsonColdStoreRecord record,
+        JsonColdStoreEntityDescriptor descriptor) =>
+        VerifyPayload(DeserializeEntity(record, descriptor), descriptor);
+
     private static object VerifyPayload(
         byte[] payload,
+        JsonColdStoreEntityDescriptor descriptor) =>
+        VerifyPayload(DeserializeEntity(payload, descriptor), descriptor);
+
+    private static object VerifyPayload(
+        object? entity,
         JsonColdStoreEntityDescriptor descriptor)
     {
-        var entity = DeserializeEntity(payload, descriptor);
         if (entity is null)
             throw new InvalidDataException(
                 $"The JSONColdStore record for '{descriptor.EntityName}' deserialized to null.");
@@ -1357,6 +1364,124 @@ internal sealed class JsonColdStoreEntityRecordStore
             StringComparison.Ordinal);
 
     private static object? DeserializeEntity(
+        JsonColdStoreRecord record,
+        JsonColdStoreEntityDescriptor descriptor) =>
+        record.PlainFilePath is null
+            ? DeserializeEntity(record.Payload, descriptor)
+            : DeserializePlainEntity(record, descriptor);
+
+    /// <summary>
+    /// Reads a record from a plain text file that may have been edited by hand. Every
+    /// failure names the file, the line and column, and the property where it is known.
+    /// </summary>
+    private static object? DeserializePlainEntity(
+        JsonColdStoreRecord record,
+        JsonColdStoreEntityDescriptor descriptor)
+    {
+        var filePath = record.PlainFilePath!;
+        var positions = new Lazy<Dictionary<string, (int Line, int Column)>>(
+            () => JsonColdStorePlainRecord.GetPropertyPositions(record.Payload));
+        (int Line, int Column) PositionOf(string name) =>
+            positions.Value.TryGetValue(name, out var position)
+                ? position
+                : positions.Value.GetValueOrDefault(string.Empty, (1, 1));
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(record.Payload, JsonColdStorePlainRecord.ReadOptions);
+        }
+        catch (JsonException ex)
+        {
+            throw JsonColdStorePlainRecord.SyntaxError(filePath, ex);
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+            foreach (var keyProperty in descriptor.Key.Properties)
+            {
+                if (!TryGetJsonProperty(root, keyProperty.Name, out _))
+                {
+                    throw JsonColdStorePlainRecord.Error(
+                        filePath,
+                        PositionOf(string.Empty),
+                        $"key property '{keyProperty.Name}' is missing.");
+                }
+            }
+
+            foreach (var property in descriptor.Properties)
+            {
+                if (!TryGetJsonProperty(root, property.Name, out var value))
+                    continue;
+
+                var problem = JsonColdStorePlainValueCheck.Check(value, property.ClrType);
+                if (problem is not null)
+                {
+                    throw JsonColdStorePlainRecord.Error(
+                        filePath,
+                        PositionOf(property.Name),
+                        $"property '{property.Name}' value {JsonColdStorePlainValueCheck.Describe(value)} "
+                        + $"cannot be read as {JsonColdStorePlainValueCheck.DescribeType(property.ClrType)}: {problem}.");
+                }
+            }
+
+            object? entity;
+            try
+            {
+                entity = descriptor.IsSharedType
+                    ? BuildSharedEntity(root, descriptor, tolerateMissing: true)
+                    : BuildMappedEntity(root, descriptor);
+            }
+            catch (JsonException ex)
+            {
+                var name = GetPropertyNameFromPath(ex.Path);
+                throw JsonColdStorePlainRecord.Error(
+                    filePath,
+                    PositionOf(name),
+                    $"property '{name}' cannot be read: {JsonColdStorePlainRecord.Describe(ex)}");
+            }
+            catch (InvalidDataException ex)
+            {
+                throw JsonColdStorePlainRecord.Error(filePath, PositionOf(string.Empty), ex.Message);
+            }
+
+            if (entity is null)
+                return null;
+
+            string computedRecordId;
+            try
+            {
+                computedRecordId = descriptor.CreateRecordIdFromEntity(entity);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw JsonColdStorePlainRecord.Error(filePath, PositionOf(string.Empty), ex.Message);
+            }
+
+            if (!string.Equals(computedRecordId, record.RecordId, StringComparison.Ordinal))
+            {
+                throw JsonColdStorePlainRecord.Error(
+                    filePath,
+                    PositionOf(string.Empty),
+                    $"the key values give record id '{computedRecordId}' but the file name gives '{record.RecordId}'.");
+            }
+
+            return entity;
+        }
+    }
+
+    private static string GetPropertyNameFromPath(string? path)
+    {
+        if (string.IsNullOrEmpty(path) || !path.StartsWith("$.", StringComparison.Ordinal))
+            return string.Empty;
+
+        var name = path[2..];
+        var end = name.IndexOfAny(['.', '[']);
+        return end >= 0 ? name[..end] : name;
+    }
+
+    private static object? DeserializeEntity(
         byte[] payload,
         JsonColdStoreEntityDescriptor descriptor)
     {
@@ -1370,13 +1495,29 @@ internal sealed class JsonColdStoreEntityRecordStore
                 $"The shared JSONColdStore record for '{descriptor.EntityName}' must be a JSON object.");
         }
 
+        return BuildSharedEntity(document.RootElement, descriptor, tolerateMissing: false);
+    }
+
+    private static Dictionary<string, object?> BuildSharedEntity(
+        JsonElement root,
+        JsonColdStoreEntityDescriptor descriptor,
+        bool tolerateMissing)
+    {
         var entity = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var property in descriptor.Properties)
         {
-            if (!TryGetJsonProperty(document.RootElement, property.Name, out var value))
+            if (!TryGetJsonProperty(root, property.Name, out var value))
             {
-                throw new InvalidDataException(
-                    $"The shared JSONColdStore record for '{descriptor.EntityName}' is missing '{property.Name}'.");
+                if (!tolerateMissing)
+                {
+                    throw new InvalidDataException(
+                        $"The shared JSONColdStore record for '{descriptor.EntityName}' is missing '{property.Name}'.");
+                }
+
+                entity[property.Name] = property.ClrType.IsValueType
+                    ? Activator.CreateInstance(property.ClrType)
+                    : null;
+                continue;
             }
 
             entity[property.Name] = ConvertJsonValue(
@@ -1397,13 +1538,20 @@ internal sealed class JsonColdStoreEntityRecordStore
         if (document.RootElement.ValueKind != JsonValueKind.Object)
             return JsonSerializer.Deserialize(payload, descriptor.ClrType, EntityReadJsonOptions);
 
+        return BuildMappedEntity(document.RootElement, descriptor);
+    }
+
+    private static object? BuildMappedEntity(
+        JsonElement root,
+        JsonColdStoreEntityDescriptor descriptor)
+    {
         var filtered = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(filtered))
         {
             writer.WriteStartObject();
             foreach (var property in descriptor.Properties)
             {
-                if (!TryGetJsonProperty(document.RootElement, property.Name, out var value))
+                if (!TryGetJsonProperty(root, property.Name, out var value))
                     continue;
 
                 writer.WritePropertyName(property.Name);
@@ -1415,7 +1563,7 @@ internal sealed class JsonColdStoreEntityRecordStore
 
         var entity = JsonSerializer.Deserialize(filtered.WrittenSpan, descriptor.ClrType, EntityReadJsonOptions);
         if (entity is not null)
-            CaptureShadowPropertyValues(document.RootElement, descriptor, entity);
+            CaptureShadowPropertyValues(root, descriptor, entity);
 
         return entity;
     }

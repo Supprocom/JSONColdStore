@@ -46,7 +46,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
 
         Assert.NotNull(extension);
         Assert.Equal(Path.GetFullPath(directory), extension.Options.DatabaseDirectory);
-        Assert.Equal(JsonColdStoreCompression.Auto, extension.Options.Compression);
+        Assert.Equal(JsonColdStoreCompression.None, extension.Options.Compression);
         Assert.Equal(JsonColdStoreStartupMode.MetadataOnly, extension.Options.StartupMode);
         Assert.Equal(JsonColdStoreScanPolicy.FailUnlessExplicit, extension.Options.FullScanPolicy);
         Assert.True(extension.Info.IsDatabaseProvider);
@@ -2689,7 +2689,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     {
         var directory = TestDirectory("verify-corrupt-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
-        builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+        builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false).UseChecksums());
         var id = Guid.Parse("51000000-0000-0000-0000-000000000005");
         using var context = new WritableDbContext(builder.Options);
         context.Entities.Add(new WritableEntity
@@ -2842,7 +2842,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     {
         var directory = TestDirectory("repair-corrupt-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
-        builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+        builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false).UseChecksums());
         var corruptId = Guid.Parse("51000000-0000-0000-0000-000000000006");
         var validId = Guid.Parse("51000000-0000-0000-0000-000000000007");
         using var context = new WritableDbContext(builder.Options);
@@ -2937,7 +2937,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             "entities",
             JsonColdStoreNameEncoder.EncodePathSegment(typeof(WritableEntity).FullName!),
             "records",
-            JsonColdStoreNameEncoder.EncodePathSegment(id.ToString()) + ".jcs")));
+            JsonColdStoreNameEncoder.EncodePathSegment(id.ToString()) + ".json")));
         Assert.False(Directory.Exists(Path.Combine(result.SnapshotDirectory, "_locks")));
         Assert.False(Directory.Exists(Path.Combine(result.SnapshotDirectory, "_snapshots")));
         Assert.False(File.Exists(Path.Combine(
@@ -5283,12 +5283,18 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             typeof(WritableEntity).FullName!,
             id.ToString());
 
-    private static string CurrentRecordPath(string directory, string entityName, string recordId) =>
-        JsonColdStorePathValidator.GetSafeChildPath(
+    /// <summary>The plain record file when it exists, otherwise the envelope path.</summary>
+    private static string CurrentRecordPath(string directory, string entityName, string recordId)
+    {
+        var plainPath = JsonColdStorePathValidator.GetSafeChildPath(
             directory,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments(
-                entityName,
-                recordId)]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments(entityName, recordId, envelope: false)]);
+        return File.Exists(plainPath)
+            ? plainPath
+            : JsonColdStorePathValidator.GetSafeChildPath(
+                directory,
+                [.. JsonColdStoreRecordStore.GetRecordPathSegments(entityName, recordId, envelope: true)]);
+    }
 
     private static string CurrentRecordsDirectory(string directory, string entityName) =>
         Path.GetDirectoryName(CurrentRecordPath(directory, entityName, "probe"))!;
@@ -5474,7 +5480,8 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             directory,
             [.. JsonColdStoreRecordStore.GetRecordPathSegments(
                 typeof(WritableEntity).FullName!,
-                id.ToString())]);
+                id.ToString(),
+                envelope: true)]);
         await CorruptStoredRecordFileAsync(recordPath);
         return recordPath;
     }

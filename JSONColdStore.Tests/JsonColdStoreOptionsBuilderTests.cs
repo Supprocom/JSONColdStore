@@ -9,7 +9,7 @@ public sealed class JsonColdStoreOptionsBuilderTests
     {
         var options = new JsonColdStoreOptionsBuilder(TestDirectory("store")).Build();
 
-        Assert.Equal(JsonColdStoreCompression.Auto, options.Compression);
+        Assert.Equal(JsonColdStoreCompression.None, options.Compression);
         Assert.Equal(JsonColdStoreStartupMode.MetadataOnly, options.StartupMode);
         Assert.Equal(JsonColdStoreDurability.ManifestedAtomicWrites, options.Durability);
         Assert.True(options.FsyncOnWrite);
@@ -17,7 +17,7 @@ public sealed class JsonColdStoreOptionsBuilderTests
         Assert.Equal(256, options.AsyncFlush.QueueCapacity);
         Assert.Equal(3, options.FlushRetry.MaxRetries);
         Assert.Equal(TimeSpan.FromMilliseconds(200), options.FlushRetry.BaseDelay);
-        Assert.True(options.Integrity.EnableChecksums);
+        Assert.False(options.Integrity.EnableChecksums);
         Assert.Null(options.Integrity.Key);
         Assert.True(options.Integrity.VerifyOnStartup);
         Assert.False(options.Integrity.VerifyOnRead);

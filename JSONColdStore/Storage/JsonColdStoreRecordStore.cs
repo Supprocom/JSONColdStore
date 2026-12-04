@@ -42,9 +42,12 @@ internal sealed class JsonColdStoreRecordStore
     {
         RequireStorageMutations();
 
-        var recordPath = GetRecordPathSegments(entityName, recordId);
-        var payload = JsonColdStorePayloadCodec.Encode(utf8Json.Span, _writeOptions);
-        var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(recordPath, payload.Length);
+        var envelope = JsonColdStoreRecordFiles.UsesEnvelope(_writeOptions);
+        var recordPath = GetRecordPathSegments(entityName, recordId, envelope);
+        var payload = envelope
+            ? JsonColdStorePayloadCodec.Encode(utf8Json.Span, _writeOptions)
+            : JsonColdStorePlainRecord.Format(utf8Json.Span);
+        var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(recordPath, payload.Length, envelope);
         var manifestPath = GetPendingManifestPathSegments(manifest.ManifestId);
         var manifestBytes = EncodeManifest(manifest);
 
@@ -63,6 +66,7 @@ internal sealed class JsonColdStoreRecordStore
         try
         {
             PublishStagedWrite(manifest);
+            DeleteAlternateRecordFile(manifest.TargetPathSegments);
             DeleteIfExists(manifestPath);
             await _eventLog.AppendAsync(
                 "record.write",
@@ -84,7 +88,10 @@ internal sealed class JsonColdStoreRecordStore
     {
         RequireStorageMutations();
 
-        var recordPath = GetRecordPathSegments(entityName, recordId);
+        var recordPath = GetRecordPathSegments(
+            entityName,
+            recordId,
+            JsonColdStoreRecordFiles.UsesEnvelope(_writeOptions));
         var manifest = JsonColdStoreWriteManifest.CreateDelete(recordPath);
         var manifestPath = GetPendingManifestPathSegments(manifest.ManifestId);
         var manifestBytes = EncodeManifest(manifest);
@@ -100,6 +107,7 @@ internal sealed class JsonColdStoreRecordStore
             [.. recordPath]);
 
         DeleteFileIfExists(targetPath);
+        DeleteAlternateRecordFile(manifest.TargetPathSegments);
 
         DeleteIfExists(manifestPath);
         await _eventLog.AppendAsync(
@@ -113,9 +121,15 @@ internal sealed class JsonColdStoreRecordStore
     internal async Task<byte[]> ReadRecordAsync(
         string entityName,
         string recordId,
+        CancellationToken cancellationToken = default) =>
+        (await ReadNamedRecordAsync(entityName, recordId, cancellationToken)).Payload;
+
+    internal async Task<JsonColdStoreRecord> ReadNamedRecordAsync(
+        string entityName,
+        string recordId,
         CancellationToken cancellationToken = default)
     {
-        var recordPath = GetRecordPathSegments(entityName, recordId);
+        var recordPath = ResolveRecordPathSegments(entityName, recordId);
         var activeRecordPath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
             [.. recordPath]);
@@ -124,28 +138,26 @@ internal sealed class JsonColdStoreRecordStore
             recordPath,
             cancellationToken);
 
-        try
-        {
-            return JsonColdStorePayloadCodec.Decode(payload, _options);
-        }
-        catch (InvalidDataException)
-        {
-            QuarantineRecordPath(activeRecordPath);
-            throw;
-        }
+        return DecodeRecordFile(recordId, activeRecordPath, payload, _options);
     }
 
     internal bool RecordExists(string entityName, string recordId)
     {
-        var path = JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            [.. GetRecordPathSegments(entityName, recordId)]);
+        foreach (var segments in GetRecordPathCandidates(entityName, recordId))
+        {
+            var path = JsonColdStorePathValidator.GetSafeChildPath(
+                _options.DatabaseDirectory,
+                [.. segments]);
 
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            path,
-            "The JSONColdStore current record cannot be a reparse point.");
+            JsonColdStoreFileGuard.ThrowIfReparsePoint(
+                path,
+                "The JSONColdStore current record cannot be a reparse point.");
 
-        return File.Exists(path);
+            if (File.Exists(path))
+                return true;
+        }
+
+        return false;
     }
 
     internal bool EntityHasRecords(string entityName)
@@ -157,7 +169,7 @@ internal sealed class JsonColdStoreRecordStore
             "records");
 
         return CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory)
-            && Directory.EnumerateFiles(recordsDirectory, "*.jcs").Any();
+            && JsonColdStoreRecordFiles.Any(recordsDirectory);
     }
 
     internal async IAsyncEnumerable<byte[]> ReadAllRecordsAsync(
@@ -181,23 +193,12 @@ internal sealed class JsonColdStoreRecordStore
         if (!CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory))
             yield break;
 
-        foreach (var recordPath in Directory.EnumerateFiles(recordsDirectory, "*.jcs").Order(StringComparer.Ordinal))
+        foreach (var recordPath in JsonColdStoreRecordFiles.Enumerate(recordsDirectory))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var recordId = DecodeCurrentRecordId(recordPath);
             var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
-            byte[] decoded;
-            try
-            {
-                decoded = JsonColdStorePayloadCodec.Decode(payload, _options);
-            }
-            catch (InvalidDataException)
-            {
-                QuarantineRecordPath(recordPath);
-                throw;
-            }
-
-            yield return new JsonColdStoreRecord(recordId, decoded);
+            yield return DecodeRecordFile(recordId, recordPath, payload, _options);
         }
     }
 
@@ -225,7 +226,7 @@ internal sealed class JsonColdStoreRecordStore
         if (!Directory.Exists(entitiesDirectory))
             return new JsonColdStoreStartupValidationResult(0);
 
-        var verificationOptions = _options.Integrity.VerifyOnStartup
+        var verificationOptions = _options.Integrity.VerifyOnStartup && _options.Integrity.EnableChecksums
             ? _options with
             {
                 Integrity = _options.Integrity with
@@ -241,15 +242,7 @@ internal sealed class JsonColdStoreRecordStore
             cancellationToken.ThrowIfCancellationRequested();
             _ = DecodeCurrentRecordId(recordPath);
             var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
-            try
-            {
-                _ = JsonColdStorePayloadCodec.Decode(payload, verificationOptions);
-            }
-            catch (InvalidDataException)
-            {
-                QuarantineRecordPath(recordPath);
-                throw;
-            }
+            _ = DecodeRecordFile(string.Empty, recordPath, payload, verificationOptions);
 
             verifiedRecords++;
         }
@@ -296,8 +289,13 @@ internal sealed class JsonColdStoreRecordStore
             var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
             try
             {
-                _ = JsonColdStorePayloadCodec.Decode(payload, repairOptions);
+                _ = DecodeRecordFile(string.Empty, recordPath, payload, repairOptions, quarantine: false);
                 verifiedRecords++;
+            }
+            catch (InvalidDataException) when (JsonColdStoreRecordFiles.IsPlainPath(recordPath)
+                && !JsonColdStorePayloadCodec.IsEnvelope(payload))
+            {
+                // A plain file that does not parse is left in place for its owner to fix.
             }
             catch (InvalidDataException)
             {
@@ -326,7 +324,15 @@ internal sealed class JsonColdStoreRecordStore
                 "The JSONColdStore current record directory cannot be a reparse point.");
         }
 
-        foreach (var file in Directory.EnumerateFiles(directory, "*.jcs").Order(StringComparer.Ordinal))
+        var inRecordsDirectory = string.Equals(
+            Path.GetFileName(directory),
+            "records",
+            StringComparison.Ordinal);
+        foreach (var file in Directory.EnumerateFiles(directory)
+            .Where(file => JsonColdStoreRecordFiles.IsPlainPath(file)
+                ? inRecordsDirectory
+                : JsonColdStoreRecordFiles.IsRecordFileName(file))
+            .Order(StringComparer.Ordinal))
         {
             if (JsonColdStoreDirectoryWalker.IsReparsePoint(file))
             {
@@ -352,9 +358,61 @@ internal sealed class JsonColdStoreRecordStore
             return JsonColdStoreNameEncoder.DecodePathSegment(
                 Path.GetFileNameWithoutExtension(recordPath));
         }
-        catch (InvalidDataException)
+        catch (InvalidDataException ex)
         {
+            if (JsonColdStoreRecordFiles.IsPlainPath(recordPath))
+            {
+                throw new InvalidDataException(
+                    $"Record file '{recordPath}': the file name is not a valid record name. {ex.Message}",
+                    ex);
+            }
+
             QuarantineRecordPath(recordPath);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Turns a record file's bytes into the entity JSON. The content decides the decoder:
+    /// an envelope is decoded and a corrupt one is quarantined, anything else is read as
+    /// plain JSON text and a file that does not parse stays where it is.
+    /// </summary>
+    private JsonColdStoreRecord DecodeRecordFile(
+        string recordId,
+        string recordPath,
+        byte[] fileBytes,
+        JsonColdStoreOptions options,
+        bool quarantine = true)
+    {
+        if (JsonColdStorePayloadCodec.IsEnvelope(fileBytes))
+        {
+            try
+            {
+                return new JsonColdStoreRecord(recordId, JsonColdStorePayloadCodec.Decode(fileBytes, options));
+            }
+            catch (InvalidDataException)
+            {
+                if (quarantine)
+                    QuarantineRecordPath(recordPath);
+                throw;
+            }
+        }
+
+        if (options.Encryption?.RequireEncryptedStore == true)
+            throw new InvalidOperationException("The store requires encrypted payloads.");
+
+        try
+        {
+            return new JsonColdStoreRecord(
+                recordId,
+                JsonColdStorePlainRecord.Read(fileBytes, recordPath),
+                recordPath);
+        }
+        catch (InvalidDataException) when (!JsonColdStoreRecordFiles.IsPlainPath(recordPath))
+        {
+            // A .jcs file promises an envelope, so content that is neither one nor JSON is corrupt.
+            if (quarantine)
+                QuarantineRecordPath(recordPath);
             throw;
         }
     }
@@ -460,6 +518,7 @@ internal sealed class JsonColdStoreRecordStore
                         _ =>
                         {
                             DeleteStagedIfExists(manifest);
+                            DeleteAlternateRecordFile(manifest.TargetPathSegments);
                             File.Delete(manifestPath);
                             return Task.CompletedTask;
                         },
@@ -479,6 +538,7 @@ internal sealed class JsonColdStoreRecordStore
                         _ =>
                         {
                             PublishStagedWrite(manifest);
+                            DeleteAlternateRecordFile(manifest.TargetPathSegments);
                             File.Delete(manifestPath);
                             return Task.CompletedTask;
                         },
@@ -506,6 +566,7 @@ internal sealed class JsonColdStoreRecordStore
                         _ =>
                         {
                             DeleteFileIfExists(targetPath);
+                            DeleteAlternateRecordFile(manifest.TargetPathSegments);
                             DeleteFileIfExists(manifestPath);
                             return Task.CompletedTask;
                         },
@@ -560,7 +621,7 @@ internal sealed class JsonColdStoreRecordStore
             return 0;
 
         var deleted = 0;
-        foreach (var stagedPath in Directory.EnumerateFiles(stagedDirectory, "*.jcs"))
+        foreach (var stagedPath in Directory.EnumerateFiles(stagedDirectory).Where(JsonColdStoreRecordFiles.IsRecordFileName))
         {
             var stagedName = Path.GetFileNameWithoutExtension(stagedPath);
             if (Guid.TryParseExact(stagedName, "N", out var manifestId)
@@ -731,13 +792,51 @@ internal sealed class JsonColdStoreRecordStore
         }
     }
 
-    internal static string[] GetRecordPathSegments(string entityName, string recordId) =>
+    internal static string[] GetRecordPathSegments(string entityName, string recordId, bool envelope) =>
     [
         "entities",
         JsonColdStoreNameEncoder.EncodePathSegment(entityName),
         "records",
-        JsonColdStoreNameEncoder.EncodePathSegment(recordId) + ".jcs",
+        JsonColdStoreNameEncoder.EncodePathSegment(recordId) + JsonColdStoreRecordFiles.GetExtension(envelope),
     ];
+
+    /// <summary>Candidate record paths in read order: the plain file first, then the envelope.</summary>
+    private static IEnumerable<string[]> GetRecordPathCandidates(string entityName, string recordId)
+    {
+        yield return GetRecordPathSegments(entityName, recordId, envelope: false);
+        yield return GetRecordPathSegments(entityName, recordId, envelope: true);
+    }
+
+    private string[] ResolveRecordPathSegments(string entityName, string recordId)
+    {
+        string[]? fallback = null;
+        foreach (var segments in GetRecordPathCandidates(entityName, recordId))
+        {
+            fallback = segments;
+            var path = JsonColdStorePathValidator.GetSafeChildPath(
+                _options.DatabaseDirectory,
+                [.. segments]);
+            if (File.Exists(path))
+                return segments;
+        }
+
+        return fallback!;
+    }
+
+    /// <summary>
+    /// Removes the same record stored under the other extension so that a record id never
+    /// exists as both a plain file and an envelope.
+    /// </summary>
+    private void DeleteAlternateRecordFile(IReadOnlyList<string> targetPathSegments)
+    {
+        if (!JsonColdStoreRecordFiles.IsRecordPathSegments(targetPathSegments))
+            return;
+
+        var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
+            _options.DatabaseDirectory,
+            [.. targetPathSegments]);
+        DeleteFileIfExists(JsonColdStoreRecordFiles.GetAlternatePath(targetPath));
+    }
 
     internal static string[] GetPendingManifestPathSegments(Guid manifestId) =>
     [
@@ -746,11 +845,11 @@ internal sealed class JsonColdStoreRecordStore
         manifestId.ToString("N") + ".json",
     ];
 
-    internal static string[] GetStagedWritePathSegments(Guid manifestId) =>
+    internal static string[] GetStagedWritePathSegments(Guid manifestId, bool envelope) =>
     [
         "_transactions",
         "staged",
-        manifestId.ToString("N") + ".jcs",
+        manifestId.ToString("N") + JsonColdStoreRecordFiles.GetExtension(envelope),
     ];
 
     private void DeleteIfExists(IEnumerable<string> pathSegments)
@@ -822,7 +921,7 @@ internal sealed class JsonColdStoreRecordStore
             return;
 
         var cutoff = DateTimeOffset.UtcNow.Subtract(_options.Quarantine.Retention).UtcDateTime;
-        foreach (var file in Directory.EnumerateFiles(quarantineDirectory, "*.jcs"))
+        foreach (var file in Directory.EnumerateFiles(quarantineDirectory).Where(JsonColdStoreRecordFiles.IsRecordFileName))
         {
             try
             {
@@ -874,7 +973,10 @@ internal sealed record JsonColdStoreWriteManifest(
             JsonColdStoreManifestOperation.Write);
     }
 
-    internal static JsonColdStoreWriteManifest CreateStagedWrite(string[] targetPathSegments, int payloadLength)
+    internal static JsonColdStoreWriteManifest CreateStagedWrite(
+        string[] targetPathSegments,
+        int payloadLength,
+        bool envelope)
     {
         if (payloadLength < 0)
             throw new ArgumentOutOfRangeException(nameof(payloadLength), "Payload length cannot be negative.");
@@ -885,7 +987,7 @@ internal sealed record JsonColdStoreWriteManifest(
             DateTimeOffset.UtcNow,
             targetPathSegments,
             payloadLength,
-            JsonColdStoreRecordStore.GetStagedWritePathSegments(manifestId),
+            JsonColdStoreRecordStore.GetStagedWritePathSegments(manifestId, envelope),
             JsonColdStoreManifestOperation.Write);
     }
 
@@ -904,7 +1006,11 @@ internal sealed record JsonColdStoreRecoveryResult(
     int DeletedOrphanedStagedWrites = 0,
     int DeletedTemporaryFiles = 0);
 
-internal sealed record JsonColdStoreRecord(string RecordId, byte[] Payload);
+/// <summary>
+/// A current record. <paramref name="PlainFilePath"/> is set when the record was read from
+/// a plain text file, so later conversion errors can name that file.
+/// </summary>
+internal sealed record JsonColdStoreRecord(string RecordId, byte[] Payload, string? PlainFilePath = null);
 
 internal sealed record JsonColdStoreStartupValidationResult(int VerifiedRecords);
 

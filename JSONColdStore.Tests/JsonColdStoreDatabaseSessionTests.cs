@@ -23,7 +23,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
             .Build();
 
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
-        await session.Records.WriteRecordAsync("Entity", "1", "payload"u8.ToArray());
+        await session.Records.WriteRecordAsync("Entity", "1", "{}"u8.ToArray());
 
         Assert.NotEqual(Guid.Empty, session.Metadata.StoreId);
         Assert.Equal(JsonColdStoreCatalog.CurrentFormatVersion, session.Metadata.FormatVersion);
@@ -39,7 +39,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
             .UseCompression(JsonColdStoreCompression.None)
             .UseFsyncOnWrite(false)
             .Build();
-        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1");
+        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1", envelope: true);
         await JsonColdStoreAtomicFileWriter.WriteAsync(root, targetSegments, "payload"u8.ToArray(), fsync: false);
         var manifest = JsonColdStoreWriteManifest.CreateWrite(targetSegments, payloadLength: 7);
         await WriteManifestAsync(root, manifest);
@@ -59,7 +59,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
             .UseCompression(JsonColdStoreCompression.None)
             .UseFsyncOnWrite(false)
             .Build();
-        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1");
+        var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1", envelope: true);
         await JsonColdStoreAtomicFileWriter.WriteAsync(root, targetSegments, "payload"u8.ToArray(), fsync: false);
         var manifest = JsonColdStoreWriteManifest.CreateDelete(targetSegments);
         await WriteManifestAsync(root, manifest);
@@ -198,8 +198,8 @@ public sealed class JsonColdStoreDatabaseSessionTests
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(writeOptions);
-        await store.WriteRecordAsync("Entity", "1", "first"u8.ToArray());
-        await store.WriteRecordAsync("Entity", "2", "second"u8.ToArray());
+        await store.WriteRecordAsync("Entity", "1", """{"v":1}"""u8.ToArray());
+        await store.WriteRecordAsync("Entity", "2", """{"v":2}"""u8.ToArray());
         var readOptions = new JsonColdStoreOptionsBuilder(root)
             .UseCompression(JsonColdStoreCompression.None)
             .UseStartupMode(JsonColdStoreStartupMode.FullHydration)
@@ -246,6 +246,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
         var root = NewTempDirectory();
         var writeOptions = new JsonColdStoreOptionsBuilder(root)
             .UseCompression(JsonColdStoreCompression.None)
+            .UseChecksums()
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(writeOptions);
@@ -271,6 +272,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
         var root = NewTempDirectory();
         var writeOptions = new JsonColdStoreOptionsBuilder(root)
             .UseCompression(JsonColdStoreCompression.None)
+            .UseChecksums()
             .UseFsyncOnWrite(false)
             .Build();
         var store = new JsonColdStoreRecordStore(writeOptions);
@@ -319,7 +321,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
 
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1")]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1", envelope: false)]);
         var recordText = Encoding.UTF8.GetString(await File.ReadAllBytesAsync(recordPath));
         await using var readSession = await JsonColdStoreDatabaseSession.OpenAsync(
             plainOptions,
@@ -327,7 +329,8 @@ public sealed class JsonColdStoreDatabaseSessionTests
         var read = await readSession.Records.ReadRecordAsync("Entity", "1");
 
         Assert.Contains("policy-plain", recordText);
-        Assert.Equal("""{"value":"policy-plain"}"""u8.ToArray(), read);
+        using var document = System.Text.Json.JsonDocument.Parse(read);
+        Assert.Equal("policy-plain", document.RootElement.GetProperty("value").GetString());
     }
 
     [Fact]
@@ -398,7 +401,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
     {
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments(entityName, recordId)]);
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments(entityName, recordId, envelope: true)]);
         var bytes = await File.ReadAllBytesAsync(recordPath);
         bytes[^1] ^= 0x7F;
         await File.WriteAllBytesAsync(recordPath, bytes);
