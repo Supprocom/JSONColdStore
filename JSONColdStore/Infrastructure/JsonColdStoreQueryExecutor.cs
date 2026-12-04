@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Collections;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -277,17 +278,27 @@ internal static class JsonColdStoreQueryExecutor
             .Where(entity => predicates.All(predicate => predicate(entity)))
             .ToList();
 
-        if (loadIncludes)
+        // A required reference is an inner join in EF: an entity whose required principal is rejected
+        // by a filter (or missing) leaves the results. The drops are found by a trial include load
+        // and applied before ordering and paging so Skip and Take count only the surviving rows.
+        if (loadIncludes
+            && new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters)
+                .EnableDrops(typeof(TEntity), plan.Includes))
         {
-            filtered = await DropParentsWithFilteredRequiredPrincipalsAsync(
+            var droppedRoots = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            _ = await LoadIncludesAsync(
                     entityStore,
                     modelDescriptor,
                     entityDescriptor,
                     queryContext,
                     plan,
                     filtered,
-                    cancellationToken)
+                    resolveTrackedEntities: false,
+                    cancellationToken,
+                    droppedRoots)
                 .ConfigureAwait(false);
+            if (droppedRoots.Count > 0)
+                filtered = filtered.Where(entity => !droppedRoots.Contains(entity)).ToList();
         }
 
         ApplyOrdering(filtered, queryContext, plan);
@@ -317,78 +328,6 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         return filtered;
-    }
-
-    // A required reference navigation is an inner join in EF, so an included principal that its own
-    // query filters reject removes the dependent from the results. This runs before ordering and
-    // paging so Skip and Take count only the surviving rows. Navigations that are not included are
-    // never joined and never reach this method.
-    private static async Task<List<TEntity>> DropParentsWithFilteredRequiredPrincipalsAsync<TEntity>(
-        JsonColdStoreEntityRecordStore entityStore,
-        JsonColdStoreModelDescriptor modelDescriptor,
-        JsonColdStoreEntityDescriptor entityDescriptor,
-        QueryContext queryContext,
-        JsonColdStoreQueryPlan plan,
-        List<TEntity> results,
-        CancellationToken cancellationToken)
-        where TEntity : class
-    {
-        if (results.Count == 0 || plan.Includes.Count == 0)
-            return results;
-
-        var entityType = queryContext.Context.Model.FindEntityType(typeof(TEntity));
-        if (entityType is null)
-            return results;
-
-        var filterResolver = new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters);
-        foreach (var include in plan.Includes)
-        {
-            var navigationName = include.NavigationPath[0];
-            var navigation = entityType.FindNavigation(navigationName);
-            if (navigation is null || !navigation.IsOnDependent || !navigation.ForeignKey.IsRequired)
-                continue;
-
-            var referenceNavigation = entityDescriptor.FindReferenceNavigation(navigationName);
-            if (referenceNavigation is null)
-                continue;
-
-            var targetFilter = filterResolver.Find(referenceNavigation.TargetClrType);
-            if (targetFilter is null)
-                continue;
-
-            var targetDescriptor = modelDescriptor.FindEntity(referenceNavigation.TargetClrType);
-            var verdicts = new Dictionary<string, bool>(StringComparer.Ordinal);
-            var kept = new List<TEntity>(results.Count);
-            foreach (var entity in results)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var targetKeyValue = referenceNavigation.CreateTargetKeyValue(entity);
-                if (targetKeyValue is null)
-                {
-                    kept.Add(entity);
-                    continue;
-                }
-
-                var targetRecordId = targetDescriptor.CreateRecordId(targetKeyValue);
-                if (!verdicts.TryGetValue(targetRecordId, out var accepted))
-                {
-                    var principal = await entityStore.ReadEntityAsync(
-                            targetDescriptor,
-                            targetKeyValue,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    accepted = principal is null || targetFilter(principal);
-                    verdicts[targetRecordId] = accepted;
-                }
-
-                if (accepted)
-                    kept.Add(entity);
-            }
-
-            results = kept;
-        }
-
-        return results;
     }
 
     private static bool ContainsAnyOperator(LambdaExpression filter)
@@ -602,7 +541,8 @@ internal static class JsonColdStoreQueryExecutor
         JsonColdStoreQueryPlan plan,
         IReadOnlyList<TEntity> results,
         bool resolveTrackedEntities,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        HashSet<object>? droppedRoots = null)
         where TEntity : class
     {
         if (plan.SplittingBehavior is QuerySplittingBehavior.SingleQuery)
@@ -622,6 +562,8 @@ internal static class JsonColdStoreQueryExecutor
             return includedEntities;
 
         var filterResolver = new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters);
+        _ = filterResolver.EnableDrops(typeof(TEntity), plan.Includes);
+        droppedRoots ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
         foreach (var include in plan.Includes)
         {
             await LoadIncludePathAsync(
@@ -635,6 +577,7 @@ internal static class JsonColdStoreQueryExecutor
                     depth: 0,
                     includedEntities,
                     resolveTrackedEntities,
+                    droppedRoots,
                     cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -642,7 +585,11 @@ internal static class JsonColdStoreQueryExecutor
         return includedEntities;
     }
 
-    private static async Task<IReadOnlyList<object>> LoadIncludePathAsync(
+    // Loads one navigation level, then the levels below it. Source entities that an inner join would
+    // remove are added to dropped: a required reference whose principal is rejected or missing, or
+    // one whose own required chain below was dropped. An entity dropped below an optional reference
+    // clears that reference, and one dropped below a collection leaves the collection.
+    private static async Task LoadIncludePathAsync(
         JsonColdStoreEntityRecordStore entityStore,
         JsonColdStoreModelDescriptor modelDescriptor,
         JsonColdStoreEntityDescriptor sourceDescriptor,
@@ -653,43 +600,63 @@ internal static class JsonColdStoreQueryExecutor
         int depth,
         List<JsonColdStoreMaterializedEntity> includedEntities,
         bool resolveTrackedEntities,
+        HashSet<object> dropped,
         CancellationToken cancellationToken)
     {
         if (sourceEntities.Count == 0 || depth >= navigationPath.Count)
-            return sourceEntities;
+            return;
 
         var navigationName = navigationPath[depth];
         var referenceNavigation = sourceDescriptor.FindReferenceNavigation(navigationName);
         if (referenceNavigation is not null)
         {
             var targetDescriptor = modelDescriptor.FindEntity(referenceNavigation.TargetClrType);
+            var required = filterResolver.IsRequiredReference(sourceDescriptor.ClrType, navigationName);
             var related = await LoadReferenceIncludeAsync(
                     entityStore,
                     targetDescriptor,
                     referenceNavigation,
                     queryContext,
                     filterResolver,
+                    required,
+                    dropped,
                     sourceEntities,
                     resolveTrackedEntities,
                     cancellationToken)
                 .ConfigureAwait(false);
-            AddMaterializedEntities(includedEntities, targetDescriptor, related);
+            var deeperDropped = await LoadDeeperAsync(
+                    entityStore,
+                    modelDescriptor,
+                    targetDescriptor,
+                    queryContext,
+                    filterResolver,
+                    related,
+                    navigationPath,
+                    depth,
+                    includedEntities,
+                    resolveTrackedEntities,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (deeperDropped.Count > 0)
+            {
+                foreach (var source in sourceEntities)
+                {
+                    var value = referenceNavigation.PropertyInfo.GetValue(source);
+                    if (value is null || !deeperDropped.Contains(value))
+                        continue;
 
-            return depth + 1 >= navigationPath.Count
-                ? related
-                : await LoadIncludePathAsync(
-                        entityStore,
-                        modelDescriptor,
-                        targetDescriptor,
-                        queryContext,
-                        filterResolver,
-                        related,
-                        navigationPath,
-                        depth + 1,
-                        includedEntities,
-                        resolveTrackedEntities,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                    if (required)
+                        dropped.Add(source);
+                    else
+                        referenceNavigation.SetValue(source, null);
+                }
+            }
+
+            AddMaterializedEntities(
+                includedEntities,
+                targetDescriptor,
+                related.Where(entity => !deeperDropped.Contains(entity)));
+            return;
         }
 
         var collectionNavigation = sourceDescriptor.FindCollectionNavigation(navigationName);
@@ -707,23 +674,25 @@ internal static class JsonColdStoreQueryExecutor
                     resolveTrackedEntities,
                     cancellationToken)
                 .ConfigureAwait(false);
-            AddMaterializedEntities(includedEntities, targetDescriptor, related);
-
-            return depth + 1 >= navigationPath.Count
-                ? related
-                : await LoadIncludePathAsync(
-                        entityStore,
-                        modelDescriptor,
-                        targetDescriptor,
-                        queryContext,
-                        filterResolver,
-                        related,
-                        navigationPath,
-                        depth + 1,
-                        includedEntities,
-                        resolveTrackedEntities,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+            var deeperDropped = await LoadDeeperAsync(
+                    entityStore,
+                    modelDescriptor,
+                    targetDescriptor,
+                    queryContext,
+                    filterResolver,
+                    related,
+                    navigationPath,
+                    depth,
+                    includedEntities,
+                    resolveTrackedEntities,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            RemoveDroppedFromCollections(sourceEntities, collectionNavigation.PropertyInfo, deeperDropped);
+            AddMaterializedEntities(
+                includedEntities,
+                targetDescriptor,
+                related.Where(entity => !deeperDropped.Contains(entity)));
+            return;
         }
 
         var skipCollectionNavigation = sourceDescriptor.FindSkipCollectionNavigation(navigationName);
@@ -742,27 +711,81 @@ internal static class JsonColdStoreQueryExecutor
                     resolveTrackedEntities,
                     cancellationToken)
                 .ConfigureAwait(false);
-            AddMaterializedEntities(includedEntities, targetDescriptor, related);
-
-            return depth + 1 >= navigationPath.Count
-                ? related
-                : await LoadIncludePathAsync(
-                        entityStore,
-                        modelDescriptor,
-                        targetDescriptor,
-                        queryContext,
-                        filterResolver,
-                        related,
-                        navigationPath,
-                        depth + 1,
-                        includedEntities,
-                        resolveTrackedEntities,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+            var deeperDropped = await LoadDeeperAsync(
+                    entityStore,
+                    modelDescriptor,
+                    targetDescriptor,
+                    queryContext,
+                    filterResolver,
+                    related,
+                    navigationPath,
+                    depth,
+                    includedEntities,
+                    resolveTrackedEntities,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            RemoveDroppedFromCollections(sourceEntities, skipCollectionNavigation.PropertyInfo, deeperDropped);
+            AddMaterializedEntities(
+                includedEntities,
+                targetDescriptor,
+                related.Where(entity => !deeperDropped.Contains(entity)));
+            return;
         }
 
         throw Unsupported(
             $"Include navigation '{navigationName}' is not a supported reference, collection, or skip-collection navigation.");
+    }
+
+    private static async Task<HashSet<object>> LoadDeeperAsync(
+        JsonColdStoreEntityRecordStore entityStore,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        JsonColdStoreEntityDescriptor targetDescriptor,
+        QueryContext queryContext,
+        JsonColdStoreIncludeFilterResolver filterResolver,
+        IReadOnlyList<object> related,
+        IReadOnlyList<string> navigationPath,
+        int depth,
+        List<JsonColdStoreMaterializedEntity> includedEntities,
+        bool resolveTrackedEntities,
+        CancellationToken cancellationToken)
+    {
+        var deeperDropped = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        await LoadIncludePathAsync(
+                entityStore,
+                modelDescriptor,
+                targetDescriptor,
+                queryContext,
+                filterResolver,
+                related,
+                navigationPath,
+                depth + 1,
+                includedEntities,
+                resolveTrackedEntities,
+                deeperDropped,
+                cancellationToken)
+            .ConfigureAwait(false);
+        return deeperDropped;
+    }
+
+    private static void RemoveDroppedFromCollections(
+        IReadOnlyList<object> sourceEntities,
+        PropertyInfo collectionProperty,
+        HashSet<object> deeperDropped)
+    {
+        if (deeperDropped.Count == 0)
+            return;
+
+        foreach (var source in sourceEntities)
+        {
+            if (collectionProperty.GetValue(source) is not IList list)
+                continue;
+
+            for (var index = list.Count - 1; index >= 0; index--)
+            {
+                if (list[index] is { } item && deeperDropped.Contains(item))
+                    list.RemoveAt(index);
+            }
+        }
     }
 
     private static async Task<IReadOnlyList<object>> LoadReferenceIncludeAsync(
@@ -771,6 +794,8 @@ internal static class JsonColdStoreQueryExecutor
         JsonColdStoreReferenceNavigationDescriptor navigation,
         QueryContext queryContext,
         JsonColdStoreIncludeFilterResolver filterResolver,
+        bool required,
+        HashSet<object> dropped,
         IReadOnlyList<object> sourceEntities,
         bool resolveTrackedEntities,
         CancellationToken cancellationToken)
@@ -815,6 +840,8 @@ internal static class JsonColdStoreQueryExecutor
             navigation.SetValue(entity, related);
             if (related is not null)
                 relatedEntities.Add(related);
+            else if (required)
+                dropped.Add(entity);
         }
 
         return relatedEntities;
@@ -2411,13 +2438,26 @@ internal static class JsonColdStoreQueryFilterBinder
         protected override Expression VisitParameter(ParameterExpression node) =>
             node == parameter ? entity : base.VisitParameter(node);
 
-        // EF builds the filter against the context that created the model, so reads such as
-        // this.TenantId are member accesses on a constant of that context. Swapping the constant
-        // makes them read the executing context.
-        protected override Expression VisitConstant(ConstantExpression node) =>
-            node.Value is DbContext && node.Type.IsInstanceOfType(context)
+        // EF builds the filter against the context that created the model. A read such as
+        // this.TenantId, or ctx.TenantId through a captured local, is a member access whose root is a
+        // DbContext-typed constant or a member chain over closure constants. Any such subexpression
+        // that does not involve the entity parameter is swapped for the executing context.
+        [return: NotNullIfNotNull(nameof(node))]
+        public override Expression? Visit(Expression? node) =>
+            node is ConstantExpression or MemberExpression
+            && typeof(DbContext).IsAssignableFrom(node.Type)
+            && node.Type.IsInstanceOfType(context)
+            && IsParameterFree(node)
                 ? Expression.Constant(context, node.Type)
-                : base.VisitConstant(node);
+                : base.Visit(node);
+
+        private static bool IsParameterFree(Expression node)
+        {
+            while (node is MemberExpression { Expression: { } inner })
+                node = inner;
+
+            return node is ConstantExpression or MemberExpression { Expression: null };
+        }
     }
 }
 
@@ -2426,6 +2466,47 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
     JsonColdStoreIgnoredFilters ignoredFilters)
 {
     private readonly Dictionary<Type, Func<object, bool>?> cache = [];
+
+    private bool dropsEnabled;
+
+    // Turns on inner-join drops when an include path crosses a required reference whose target has a
+    // query filter; without such a path nothing is ever dropped and includes behave as before.
+    internal bool EnableDrops(Type rootClrType, IEnumerable<JsonColdStoreQueryInclude> includes)
+    {
+        foreach (var include in includes)
+        {
+            var type = queryContext.Context.Model.FindEntityType(rootClrType);
+            foreach (var name in include.NavigationPath)
+            {
+                if (type is null)
+                    break;
+
+                var navigation = type.FindNavigation(name);
+                if (navigation is not null)
+                {
+                    if (navigation.IsOnDependent
+                        && navigation.ForeignKey.IsRequired
+                        && Find(navigation.TargetEntityType.ClrType) is not null)
+                    {
+                        dropsEnabled = true;
+                        return true;
+                    }
+
+                    type = navigation.TargetEntityType;
+                    continue;
+                }
+
+                type = type.FindSkipNavigation(name)?.TargetEntityType;
+            }
+        }
+
+        return false;
+    }
+
+    internal bool IsRequiredReference(Type sourceClrType, string navigationName) =>
+        dropsEnabled
+        && queryContext.Context.Model.FindEntityType(sourceClrType)?.FindNavigation(navigationName)
+            is { IsOnDependent: true, ForeignKey.IsRequired: true };
 
     // Returns the combined query filter of an include target as a predicate, or null when it has none.
     internal Func<object, bool>? Find(Type entityClrType)
