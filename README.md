@@ -1,3 +1,72 @@
 # JSONColdStore
 
-JSONColdStore is an EF Core provider for local applications that want durable, file-based JSON storage without managing a database server. It stores data in a configured directory, supports encrypted and compressed data at rest, and is designed for cold or append-heavy records such as logs, history, messages, events, and imported user data. The goal is a small setup surface with practical storage behavior: indexed reads, bounded startup work, manifest-backed writes, and maintenance tools for verification, repair, diagnostics, snapshots, and index rebuilds.
+JSONColdStore is an Entity Framework Core provider that stores data as JSON files in a local directory, with no database server.
+It is managed code only: the NuGet package and its dependencies contain no native libraries, so there is nothing to bundle per platform.
+
+It suits cold or append-heavy records such as logs, history, messages, events and imported user data. It supports encrypted and
+compressed data at rest, indexed reads, and maintenance tools for verification, repair, diagnostics, snapshots and index rebuilds.
+
+## Installation
+
+```shell
+dotnet add package Supprocom.JSONColdStore
+```
+
+## Example
+
+```csharp
+using JSONColdStore;
+using Microsoft.EntityFrameworkCore;
+
+await using (var db = new NotesDb())
+{
+    await db.Database.EnsureCreatedAsync();
+    db.Notes.Add(new Note { Id = "first", Text = "hello" });
+    await db.SaveChangesAsync();
+}
+
+await using (var db = new NotesDb())
+{
+    var note = await db.Notes.SingleOrDefaultAsync(n => n.Id == "first");
+    Console.WriteLine(note?.Text);
+}
+
+public sealed class Note
+{
+    public string Id { get; set; } = "";
+    public string Text { get; set; } = "";
+}
+
+public sealed class NotesDb : DbContext
+{
+    public DbSet<Note> Notes => Set<Note>();
+
+    protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+        options.UseJsonColdStoreDatabase("notes-data");
+}
+```
+
+## Durability
+
+- A save is all or nothing. `SaveChanges` writes each changed record to a staged file, then writes a manifest that lists them.
+  The manifest is the commit point. If the process stops after it is written, the next process that opens the database for
+  writing finishes the save. If the process stops before, that process removes the staged files, and nothing of the save is
+  visible.
+- `SaveChanges` returns after the save is committed and its files are in place.
+- Each staged file and manifest is flushed to disk before it is renamed into place. `UseFsyncOnWrite(false)` turns the flush off;
+  a power failure can then lose saves that had already returned.
+- Files are replaced by renaming, and .NET has no way to flush a directory. After a power failure or an operating system crash, a
+  save that returned shortly before can be missing.
+- One process writes to a database at a time. A second writer waits for the lock and fails after a timeout.
+
+## When not to use it
+
+- You need ad-hoc queries. A query that would read every record fails unless it uses the primary key or an index, or you allow
+  the scan explicitly.
+- You publish with trimming or native AOT. A trimmed or native AOT app fails at runtime. Single-file publishing works.
+- Several processes need to write to the same database at once.
+
+## License
+
+JSONColdStore is available under your choice of the Supprocom Commercial License 3.0 (see the COMMERCIAL-LICENSE file) or the
+AGPL-3.0-only (see the LICENSE file).
