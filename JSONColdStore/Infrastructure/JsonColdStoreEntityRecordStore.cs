@@ -4,6 +4,7 @@ using System.Linq.Expressions;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
@@ -1459,6 +1460,19 @@ internal sealed class JsonColdStoreEntityRecordStore
 
     private static bool IsIgnoredRecord(string recordId, IReadOnlySet<string>? ignoredRecordIds) =>
         ignoredRecordIds?.Contains(recordId) == true;
+
+    internal bool RecordExists(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
+        _session.Records.RecordExists(descriptor.EntityName, recordId, _batch);
+
+    internal static DbUpdateException DuplicateKey(
+        JsonColdStoreEntityDescriptor descriptor,
+        IUpdateEntry? entry)
+    {
+        var message = $"The JSONColdStore entity '{descriptor.EntityName}' already contains a record with the added entity's key.";
+        return entry is null
+            ? new DbUpdateException(message)
+            : new DbUpdateException(message, [entry]);
+    }
 
     private static void ThrowUniqueIndexConflict(
         JsonColdStoreEntityDescriptor descriptor,
