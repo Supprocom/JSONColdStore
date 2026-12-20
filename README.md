@@ -21,8 +21,11 @@ using Microsoft.EntityFrameworkCore;
 await using (var db = new NotesDb())
 {
     await db.Database.EnsureCreatedAsync();
-    db.Notes.Add(new Note { Id = "first", Text = "hello" });
-    await db.SaveChangesAsync();
+    if (await db.Notes.FindAsync("first") is null)
+    {
+        db.Notes.Add(new Note { Id = "first", Text = "hello" });
+        await db.SaveChangesAsync();
+    }
 }
 
 await using (var db = new NotesDb())
