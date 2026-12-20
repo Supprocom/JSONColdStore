@@ -611,7 +611,8 @@ public sealed class JsonColdStorePlainRecordTests : IDisposable
     private async Task AssertReadsAsync(byte[] fileBytes, Action<Note> assert)
     {
         var options = Options();
-        await SeedAsync(options, new Note { Id = 1, Title = "seed" });
+        if (!File.Exists(PlainPath(1)))
+            await SeedAsync(options, new Note { Id = 1, Title = "seed" });
         await File.WriteAllBytesAsync(PlainPath(1), fileBytes);
 
         var note = await FindAsync(options, 1);

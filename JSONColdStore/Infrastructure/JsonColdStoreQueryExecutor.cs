@@ -1679,6 +1679,15 @@ internal static class JsonColdStoreQueryExecutor
         QueryContext queryContext,
         LambdaExpression filter)
     {
+        // DbSet.Find compares a value-type key as object.Equals((object)e.Key, value).
+        if (filter.Body is MethodCallExpression { Object: null, Arguments.Count: 2 } call
+            && call.Method.DeclaringType == typeof(object)
+            && call.Method.Name == nameof(object.Equals))
+        {
+            return TryCreateSeek(queryContext, filter.Parameters[0], call.Arguments[0], call.Arguments[1])
+                ?? TryCreateSeek(queryContext, filter.Parameters[0], call.Arguments[1], call.Arguments[0]);
+        }
+
         if (filter.Body is not BinaryExpression binary || binary.NodeType != ExpressionType.Equal)
             return null;
 
