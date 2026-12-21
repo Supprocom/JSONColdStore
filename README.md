@@ -71,5 +71,5 @@ public sealed class NotesDb : DbContext
 
 ## License
 
-JSONColdStore is available under your choice of the Supprocom Commercial License 3.0 (see the COMMERCIAL-LICENSE file) or the
+JSONColdStore is available under your choice of the Supprocom Commercial License 3.1 (see the COMMERCIAL-LICENSE file) or the
 AGPL-3.0-only (see the LICENSE file).
