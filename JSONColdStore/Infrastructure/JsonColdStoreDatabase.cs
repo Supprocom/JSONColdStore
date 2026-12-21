@@ -2,6 +2,7 @@ using System.Linq.Expressions;
 using System.Text.Json;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
@@ -19,12 +20,15 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
     private readonly JsonColdStoreOptions _options;
     private readonly JsonColdStoreTransactionManager _transactionManager;
+    private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
 
     public JsonColdStoreDatabase(
         IDbContextOptions contextOptions,
-        IDbContextTransactionManager transactionManager)
+        IDbContextTransactionManager transactionManager,
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
     {
         ArgumentNullException.ThrowIfNull(contextOptions);
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
         _transactionManager = transactionManager as JsonColdStoreTransactionManager
@@ -93,6 +97,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             _options,
             acquireWriterLock: true,
             cancellationToken);
+        JsonColdStoreRecoveryLog.ReportFailedSaves(session, _logger);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             modelDescriptor,

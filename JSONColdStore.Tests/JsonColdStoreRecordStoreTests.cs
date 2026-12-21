@@ -1103,12 +1103,12 @@ public sealed class JsonColdStoreRecordStoreTests
             payloadLength: 7);
         await WriteManifestAsync(root, manifest);
 
-        var result = await store.RecoverPendingManifestsAsync();
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.RecoverPendingManifestsAsync());
 
-        Assert.Equal(0, result.CompletedManifests);
-        Assert.Equal(1, result.FailedManifests);
         Assert.False(File.Exists(ManifestPath(root, manifest.ManifestId)));
         Assert.True(File.Exists(Path.Combine(root, "_transactions", "failed", manifest.ManifestId.ToString("N") + ".json")));
+        var second = await store.RecoverPendingManifestsAsync();
+        Assert.Equal(0, second.CompletedManifests);
     }
 
     [Fact]
@@ -1125,12 +1125,12 @@ public sealed class JsonColdStoreRecordStoreTests
         Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
         await File.WriteAllTextAsync(manifestPath, "not json");
 
-        var result = await store.RecoverPendingManifestsAsync();
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.RecoverPendingManifestsAsync());
 
-        Assert.Equal(0, result.CompletedManifests);
-        Assert.Equal(1, result.FailedManifests);
         Assert.False(File.Exists(manifestPath));
         Assert.True(File.Exists(Path.Combine(root, "_transactions", "failed", manifestId.ToString("N") + ".json")));
+        var second = await store.RecoverPendingManifestsAsync();
+        Assert.Equal(0, second.CompletedManifests);
     }
 
     [Fact]
@@ -1148,12 +1148,12 @@ public sealed class JsonColdStoreRecordStoreTests
             envelope: true);
         await WriteManifestAsync(root, manifest);
 
-        var result = await store.RecoverPendingManifestsAsync();
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.RecoverPendingManifestsAsync());
 
-        Assert.Equal(0, result.CompletedManifests);
-        Assert.Equal(1, result.FailedManifests);
         Assert.False(File.Exists(ManifestPath(root, manifest.ManifestId)));
         Assert.True(File.Exists(Path.Combine(root, "_transactions", "failed", manifest.ManifestId.ToString("N") + ".json")));
+        var second = await store.RecoverPendingManifestsAsync();
+        Assert.Equal(0, second.CompletedManifests);
     }
 
     [Fact]
