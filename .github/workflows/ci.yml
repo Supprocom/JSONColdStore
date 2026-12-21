@@ -53,7 +53,10 @@ jobs:
         run: |
           $trx = Get-ChildItem JSONColdStore.Tests/TestResults -Filter tests.trx -Recurse | Select-Object -First 1
           if (-not $trx) { throw 'The test run wrote no trx file.' }
-          Select-String -Path $trx.FullName -Pattern '^\s*(seed|round \d+:|rounds) ' | ForEach-Object { $_.Line.Trim() }
+          ([xml](Get-Content $trx.FullName -Raw)).GetElementsByTagName('StdOut') |
+            ForEach-Object { $_.InnerText -split '\r?\n' } |
+            Where-Object { $_ -match '^\s*(seed|round \d+:|rounds) ' } |
+            ForEach-Object { $_.Trim() }
 
       - name: Pack and publish the sample
         if: ${{ !cancelled() }}
