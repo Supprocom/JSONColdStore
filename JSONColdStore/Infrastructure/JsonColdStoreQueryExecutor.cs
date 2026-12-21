@@ -388,6 +388,7 @@ internal static class JsonColdStoreQueryExecutor
                 acquireWriterLock: true,
                 cancellationToken)
             .ConfigureAwait(false);
+        JsonColdStoreEncryptionLog.Report(session, queryContext.Context);
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context.Model);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,

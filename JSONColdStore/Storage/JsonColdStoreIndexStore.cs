@@ -202,8 +202,9 @@ internal sealed class JsonColdStoreIndexStore
             ? JsonColdStorePayloadCodec.Encode(json, _options)
             : json.ToArray();
 
+    /// <summary>The content decides: a store being encrypted holds plain and protected documents side by side.</summary>
     private byte[] DecodeDocument(ReadOnlySpan<byte> bytes) =>
-        _protectDocuments && JsonColdStorePayloadCodec.IsEnvelope(bytes)
+        JsonColdStorePayloadCodec.IsEnvelope(bytes)
             ? JsonColdStorePayloadCodec.Decode(bytes, _options)
             : bytes.ToArray();
 

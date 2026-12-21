@@ -1561,10 +1561,29 @@ internal sealed class JsonColdStoreEntityRecordStore
 
     private static object? DeserializeEntity(
         JsonColdStoreRecord record,
-        JsonColdStoreEntityDescriptor descriptor) =>
-        record.PlainFilePath is null
-            ? DeserializeEntity(record.Payload, descriptor)
-            : DeserializePlainEntity(record, descriptor);
+        JsonColdStoreEntityDescriptor descriptor)
+    {
+        if (record.PlainFilePath is not null)
+            return DeserializePlainEntity(record, descriptor);
+
+        try
+        {
+            return DeserializeEntity(record.Payload, descriptor);
+        }
+        catch (Exception ex) when (record.EnvelopeFilePath is not null
+            && ex is JsonException or InvalidDataException)
+        {
+            // A plain file is encrypted as it was, so hand-written text (a byte order mark, comments)
+            // or a mistake in it arrives here; the plain reader accepts the first and names the file for the second.
+            return DeserializePlainEntity(
+                record with
+                {
+                    Payload = JsonColdStorePlainRecord.ToUtf8Text(record.Payload),
+                    PlainFilePath = record.EnvelopeFilePath,
+                },
+                descriptor);
+        }
+    }
 
     /// <summary>
     /// Reads a record from a plain text file that may have been edited by hand. Every

@@ -1,6 +1,8 @@
 using System.Data;
 using System.Data.Common;
 using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -12,11 +14,15 @@ internal sealed class JsonColdStoreTransactionManager :
     IRelationalTransactionManager
 {
     private readonly JsonColdStoreOptions _options;
+    private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
     private JsonColdStoreTransaction? _currentTransaction;
 
-    public JsonColdStoreTransactionManager(IDbContextOptions contextOptions)
+    public JsonColdStoreTransactionManager(
+        IDbContextOptions contextOptions,
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
     {
         ArgumentNullException.ThrowIfNull(contextOptions);
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
     }
@@ -50,7 +56,8 @@ internal sealed class JsonColdStoreTransactionManager :
                 this,
                 _options,
                 writerLock,
-                isolationLevel);
+                isolationLevel,
+                _logger);
             _currentTransaction = transaction;
             return transaction;
         }
@@ -148,6 +155,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
     private readonly JsonColdStoreTransactionManager _manager;
     private readonly JsonColdStoreOptions _options;
     private readonly JsonColdStoreDatabaseLock _writerLock;
+    private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
     private readonly List<JsonColdStoreTransactionalSaveBatch> _batches = [];
     private JsonColdStoreModelDescriptor? _modelDescriptor;
     private IModel? _model;
@@ -158,8 +166,10 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         JsonColdStoreTransactionManager manager,
         JsonColdStoreOptions options,
         JsonColdStoreDatabaseLock writerLock,
-        IsolationLevel isolationLevel)
+        IsolationLevel isolationLevel,
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
     {
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _manager = manager ?? throw new ArgumentNullException(nameof(manager));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _writerLock = writerLock ?? throw new ArgumentNullException(nameof(writerLock));
@@ -209,6 +219,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                 await using var session = await JsonColdStoreDatabaseSession
                     .OpenWithExistingWriterLockAsync(_options, _writerLock, cancellationToken)
                     .ConfigureAwait(false);
+                JsonColdStoreEncryptionLog.Report(session, _logger);
                 var entityStore = new JsonColdStoreEntityRecordStore(
                     session,
                     _modelDescriptor,

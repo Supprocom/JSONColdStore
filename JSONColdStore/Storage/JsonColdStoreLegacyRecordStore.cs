@@ -453,6 +453,34 @@ internal sealed class JsonColdStoreLegacyRecordStore
         return StripUtf8Bom(plaintext);
     }
 
+    /// <summary>Whether the bytes are in the legacy encrypted layout: version byte, nonce, ciphertext, tag.</summary>
+    internal static bool IsEncrypted(ReadOnlySpan<byte> bytes) =>
+        bytes.Length >= MinimumEncryptedEnvelopeLength && bytes[0] == LegacyEnvelopeVersion;
+
+    /// <summary>The legacy encrypted layout of the bytes, which <see cref="Decode"/> reads back.</summary>
+    internal byte[] Encrypt(ReadOnlySpan<byte> plaintext)
+    {
+        var keyBytes = _options.Encryption!.Key.CopyBytes();
+        try
+        {
+            var output = new byte[1 + NonceLength + plaintext.Length + TagLength];
+            output[0] = LegacyEnvelopeVersion;
+            var nonce = output.AsSpan(1, NonceLength);
+            RandomNumberGenerator.Fill(nonce);
+            using var aes = new AesGcm(keyBytes, TagLength);
+            aes.Encrypt(
+                nonce,
+                plaintext,
+                output.AsSpan(1 + NonceLength, plaintext.Length),
+                output.AsSpan(output.Length - TagLength));
+            return output;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(keyBytes);
+        }
+    }
+
     private byte[] Decrypt(ReadOnlySpan<byte> envelope)
     {
         var keyBytes = _options.Encryption!.Key.CopyBytes();

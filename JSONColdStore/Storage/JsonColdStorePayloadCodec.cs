@@ -28,6 +28,19 @@ internal static class JsonColdStorePayloadCodec
     internal static bool IsEnvelope(ReadOnlySpan<byte> encoded) =>
         encoded.Length >= 4 && encoded[..4].SequenceEqual(Magic);
 
+    /// <summary>Whether the bytes are an envelope whose header says it carries a checksum.</summary>
+    internal static bool HasChecksum(ReadOnlySpan<byte> encoded) =>
+        encoded.Length >= HeaderLength
+        && IsEnvelope(encoded)
+        && (encoded[5] & ChecksumFlag) != 0;
+
+    /// <summary>Whether the bytes are an envelope whose header says the payload is encrypted.</summary>
+    internal static bool IsEncryptedEnvelope(ReadOnlySpan<byte> encoded) =>
+        encoded.Length >= HeaderLength
+        && IsEnvelope(encoded)
+        && encoded[4] == Version
+        && (encoded[5] & EncryptedFlag) != 0;
+
     internal static byte[] Encode(ReadOnlySpan<byte> plaintext, JsonColdStoreOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);

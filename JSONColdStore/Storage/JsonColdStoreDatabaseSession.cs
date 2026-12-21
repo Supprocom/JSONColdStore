@@ -13,6 +13,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         JsonColdStoreStartupValidationResult startupValidationResult,
         JsonColdStoreRecordStore records,
         JsonColdStoreLegacyRecordStore legacyRecords,
+        JsonColdStoreEncryptionConversionResult? encryptionConversion,
         JsonColdStoreDatabaseLock? writerLock,
         bool ownsWriterLock)
     {
@@ -22,6 +23,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         StartupValidationResult = startupValidationResult;
         Records = records;
         LegacyRecords = legacyRecords;
+        EncryptionConversion = encryptionConversion;
         _writerLock = writerLock;
         _ownsWriterLock = ownsWriterLock;
     }
@@ -38,23 +40,32 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
 
     internal JsonColdStoreLegacyRecordStore LegacyRecords { get; }
 
+    /// <summary>
+    /// What this open did to encrypt a plain store, or null when it did nothing. A caller that has
+    /// EF's logger reports it through JsonColdStoreEncryptionLog.
+    /// </summary>
+    internal JsonColdStoreEncryptionConversionResult? EncryptionConversion { get; }
+
     internal static async Task<JsonColdStoreDatabaseSession> OpenAsync(
         JsonColdStoreOptions options,
         bool acquireWriterLock = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        JsonColdStoreEncryptionConversionSettings? conversionSettings = null)
     {
         return await OpenCoreAsync(
             options,
             acquireWriterLock,
             existingWriterLock: null,
             ownsWriterLock: acquireWriterLock,
+            conversionSettings,
             cancellationToken);
     }
 
     internal static async Task<JsonColdStoreDatabaseSession> OpenWithExistingWriterLockAsync(
         JsonColdStoreOptions options,
         JsonColdStoreDatabaseLock writerLock,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        JsonColdStoreEncryptionConversionSettings? conversionSettings = null)
     {
         ArgumentNullException.ThrowIfNull(writerLock);
 
@@ -63,6 +74,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             acquireWriterLock: true,
             existingWriterLock: writerLock,
             ownsWriterLock: false,
+            conversionSettings,
             cancellationToken);
     }
 
@@ -71,6 +83,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         bool acquireWriterLock,
         JsonColdStoreDatabaseLock? existingWriterLock,
         bool ownsWriterLock,
+        JsonColdStoreEncryptionConversionSettings? conversionSettings,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -101,6 +114,23 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             {
                 DeletedTemporaryFiles = deletedTemporaryFiles,
             };
+
+            // A key on a plain store (or a conversion a crash left half done) is finished by a writer, never a reader.
+            JsonColdStoreEncryptionConversionResult? conversion = null;
+            if (acquireWriterLock)
+            {
+                var encrypted = await JsonColdStoreEncryptionConversion.EnsureEncryptedAsync(
+                    options,
+                    catalog,
+                    metadata,
+                    records,
+                    conversionSettings,
+                    cancellationToken);
+                metadata = encrypted.Metadata;
+                records = encrypted.Records;
+                conversion = encrypted.Conversion;
+            }
+
             var startupValidationResult = options.StartupMode == JsonColdStoreStartupMode.FullHydration
                 ? await records.VerifyAllRecordsAsync(cancellationToken)
                 : new JsonColdStoreStartupValidationResult(0);
@@ -112,6 +142,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
                 startupValidationResult,
                 records,
                 legacyRecords,
+                conversion,
                 writerLock,
                 ownsWriterLock);
         }

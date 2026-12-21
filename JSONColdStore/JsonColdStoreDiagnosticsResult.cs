@@ -62,6 +62,15 @@ public sealed record JsonColdStoreDiagnosticsResult
     /// <summary>Number of compatible legacy shared-row documents visible under mapped shared entity directories.</summary>
     public int LegacySharedRowsFileCount { get; init; }
 
+    /// <summary>Whether the store is still being encrypted: a key was added to a plain store and the conversion was interrupted.</summary>
+    public bool EncryptionPending { get; init; }
+
+    /// <summary>When a key added to a plain store finished encrypting it, or <see langword="null"/> when that never happened.</summary>
+    public DateTimeOffset? EncryptedExistingStoreAt { get; init; }
+
+    /// <summary>Number of files that were encrypted when a key was added to a plain store.</summary>
+    public int EncryptedExistingFileCount { get; init; }
+
     /// <summary>Number of current protected documents still stored as plaintext.</summary>
     public int PlaintextProtectedDocumentCount { get; init; }
 

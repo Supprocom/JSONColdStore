@@ -111,6 +111,9 @@ internal sealed class JsonColdStoreDiagnosticsStore
             LegacyChecksumSidecarFileCount =
                 entityDiagnostics.Sum(entity => entity.LegacyChecksumSidecarFileCount),
             LegacySharedRowsFileCount = entityDiagnostics.Sum(entity => entity.LegacySharedRowsFileCount),
+            EncryptionPending = metadata?.EncryptionPending ?? false,
+            EncryptedExistingStoreAt = metadata?.EncryptedExistingStoreAt,
+            EncryptedExistingFileCount = metadata?.EncryptedExistingFiles ?? 0,
             PlaintextProtectedDocumentCount = plaintextProtectedDocuments.Count,
             PendingManifestCount = pendingManifests.Count,
             FailedManifestCount = failedManifests.Count,

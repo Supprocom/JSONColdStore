@@ -93,7 +93,8 @@ internal sealed class JsonColdStoreRecordStore
         batch.Delete(Path.GetRelativePath(root, absolutePath).Split(Path.DirectorySeparatorChar));
     }
 
-    private void StageSiblingDeletes(JsonColdStoreJournalBatch batch, string[] recordPath)
+    /// <summary>Adds the removal of every other file that can hold the same record, where it exists.</summary>
+    internal void StageSiblingDeletes(JsonColdStoreJournalBatch batch, string[] recordPath)
     {
         var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
@@ -467,7 +468,10 @@ internal sealed class JsonColdStoreRecordStore
         {
             try
             {
-                return new JsonColdStoreRecord(recordId, JsonColdStorePayloadCodec.Decode(fileBytes, options));
+                return new JsonColdStoreRecord(
+                    recordId,
+                    JsonColdStorePayloadCodec.Decode(fileBytes, options),
+                    EnvelopeFilePath: recordPath);
             }
             catch (InvalidDataException)
             {
@@ -559,7 +563,8 @@ internal sealed class JsonColdStoreRecordStore
                 var manifestBytes = await ExecuteReplayAsync(
                     token => JsonColdStoreFileReader.ReadAllBytesAsync(_options, manifestPath, token),
                     cancellationToken);
-                var manifestJson = _protectManifests
+                // The content decides: a store whose key was just added still holds plain manifests.
+                var manifestJson = _protectManifests && JsonColdStorePayloadCodec.IsEnvelope(manifestBytes)
                     ? JsonColdStorePayloadCodec.Decode(manifestBytes, _options)
                     : manifestBytes;
                 journal = JsonColdStoreJournal.TryReadManifest(manifestJson);
@@ -1140,9 +1145,15 @@ internal sealed record JsonColdStoreRecoveryResult(
 
 /// <summary>
 /// A current record. <paramref name="PlainFilePath"/> is set when the record was read from
-/// a plain text file, so later conversion errors can name that file.
+/// a plain text file, so later conversion errors can name that file. <paramref name="EnvelopeFilePath"/>
+/// is set when it was read from an envelope: a plain file that was encrypted as it was can still
+/// hold hand-written or broken text, which the plain reader then reports by file name.
 /// </summary>
-internal sealed record JsonColdStoreRecord(string RecordId, byte[] Payload, string? PlainFilePath = null);
+internal sealed record JsonColdStoreRecord(
+    string RecordId,
+    byte[] Payload,
+    string? PlainFilePath = null,
+    string? EnvelopeFilePath = null);
 
 internal sealed record JsonColdStoreStartupValidationResult(int VerifiedRecords);
 
