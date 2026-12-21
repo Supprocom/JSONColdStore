@@ -116,7 +116,11 @@ internal static class JsonColdStoreCommitSequence
                     failure = ex;
                 }
 
-                if (ReadCount(options) == before && !HasPendingManifest(options))
+                // Pending first, then the count: a save increments the counter before it removes its
+                // manifest, so a manifest seen gone means the count is already higher. The other order
+                // can read the old count, lose the manifest to the end of the save, and accept a mixed read.
+                var pendingAfter = HasPendingManifest(options);
+                if (!pendingAfter && ReadCount(options) == before)
                 {
                     if (failure is not null)
                         ExceptionDispatchInfo.Capture(failure).Throw();
