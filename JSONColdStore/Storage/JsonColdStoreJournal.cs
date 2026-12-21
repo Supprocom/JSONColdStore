@@ -122,7 +122,10 @@ internal sealed class JsonColdStoreJournal
 
         var entry = await StageAsync(batch, cancellationToken).ConfigureAwait(false);
         batch.Clear();
-        await PublishAsync(entry, cancellationToken).ConfigureAwait(false);
+
+        // The manifest is the commit point: the save is decided, so a cancellation after it must not
+        // stop the publish and report a failure for a save that counts.
+        await PublishAsync(entry, CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>
