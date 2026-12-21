@@ -25,12 +25,22 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
 
     public void Dispose()
     {
-        try
+        // A killed process's handles are closed by the system, but a scanner may still hold a file for a moment.
+        for (var attempt = 1; ; attempt++)
         {
-            Directory.Delete(_root, recursive: true);
-        }
-        catch (DirectoryNotFoundException)
-        {
+            try
+            {
+                Directory.Delete(_root, recursive: true);
+                return;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return;
+            }
+            catch (Exception ex) when (attempt < 10 && ex is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(200);
+            }
         }
     }
 
