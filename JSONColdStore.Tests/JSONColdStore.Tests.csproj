@@ -17,5 +17,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\JSONColdStore\JSONColdStore.csproj" />
+    <ProjectReference Include="..\JSONColdStore.CrashApp\JSONColdStore.CrashApp.csproj" />
   </ItemGroup>
 </Project>
