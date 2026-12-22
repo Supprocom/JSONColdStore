@@ -200,6 +200,13 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             throw CannotFinish(exception);
         }
 
+        // A save that was finished here can have brought a new store file with it.
+        if (result.CompletedManifests > 0)
+        {
+            metadata = await new JsonColdStoreCatalog(options).LoadAndValidateAsync(cancellationToken);
+            options.Files!.Take(metadata);
+        }
+
         return (metadata, records, result with { DeletedTemporaryFiles = deletedTemporaryFiles });
     }
 

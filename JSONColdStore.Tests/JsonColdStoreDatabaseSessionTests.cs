@@ -78,12 +78,12 @@ public sealed class JsonColdStoreDatabaseSessionTests
     public async Task OpenAsyncDeletesOrphanedAtomicTempFilesAfterWriterLock()
     {
         var root = NewTempDirectory();
-        var outsideTemp = Path.Combine(Path.GetDirectoryName(root)!, "outside.jcs.tmp-orphan");
-        var rootTemp = Path.Combine(root, "_store.json.tmp-orphan");
+        var outsideTemp = Path.Combine(Path.GetDirectoryName(root)!, "outside.jcs.tmp-0123456789abcdef0123456789abcdef");
+        var rootTemp = Path.Combine(root, "_store.json.tmp-0123456789abcdef0123456789abcdef");
         var entityDirectory = Path.Combine(root, "entities", "Entity", "records");
-        var nestedTemp = Path.Combine(entityDirectory, "1.jcs.tmp-orphan");
+        var nestedTemp = Path.Combine(entityDirectory, "1.jcs.tmp-0123456789abcdef0123456789abcdef");
         var snapshotDirectory = Path.Combine(root, "_snapshots", "snapshot-1");
-        var snapshotTemp = Path.Combine(snapshotDirectory, "kept.jcs.tmp-orphan");
+        var snapshotTemp = Path.Combine(snapshotDirectory, "kept.jcs.tmp-0123456789abcdef0123456789abcdef");
         Directory.CreateDirectory(entityDirectory);
         Directory.CreateDirectory(snapshotDirectory);
         await File.WriteAllTextAsync(rootTemp, "root temp");
@@ -115,7 +115,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
     public async Task OpenAsyncWithoutWriterLockDoesNotDeleteOrphanedAtomicTempFiles()
     {
         var root = NewTempDirectory();
-        var rootTemp = Path.Combine(root, "_store.json.tmp-orphan");
+        var rootTemp = Path.Combine(root, "_store.json.tmp-0123456789abcdef0123456789abcdef");
         await File.WriteAllTextAsync(rootTemp, "root temp");
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)

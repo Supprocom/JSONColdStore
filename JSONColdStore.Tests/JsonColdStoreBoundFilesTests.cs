@@ -548,7 +548,7 @@ public sealed class JsonColdStoreBoundFilesTests
         var node = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllBytesAsync(storeFile))!.AsObject();
         node["fileFormat"] = 5;
         await File.WriteAllTextAsync(storeFile, node.ToJsonString());
-        var orphan = Path.Combine(store.Directory, "entities", "left.json.tmp-1");
+        var orphan = Path.Combine(store.Directory, "entities", "left.json.tmp-0123456789abcdef0123456789abcdef");
         await File.WriteAllTextAsync(orphan, "{}");
 
         await using var context = new StoreContext(store.Directory, Configure(Plain, key: null));
@@ -662,6 +662,47 @@ public sealed class JsonColdStoreBoundFilesTests
         Assert.Equal(4, (await context.Customers.ToListAsync()).Count);
         Assert.True(JsonColdStorePayloadCodec.IsBoundEnvelope(
             await File.ReadAllBytesAsync(Directory.GetFiles(Records(directory)).First())));
+    }
+
+    [Fact]
+    public async Task AStoreInTheFirstFormatIsNotConvertedUnderAnotherKeyId()
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        await RewriteInTheFirstFormatAsync(directory, key, storeFileEncrypted: true);
+        var options = Options(directory, key);
+        var first = options with { Encryption = options.Encryption! with { KeyId = "first" } };
+        foreach (var file in Directory.GetFiles(Records(directory)).Append(Path.Combine(directory, "_model.json")))
+        {
+            var json = JsonColdStorePayloadCodec.Decode(await File.ReadAllBytesAsync(file), options, default);
+            await File.WriteAllBytesAsync(file, JsonColdStorePayloadCodec.Encode(json, first, default));
+        }
+
+        StoreContext OpenAs(string? keyId) => new(directory, builder =>
+        {
+            Configure(Plain, key).Apply(builder);
+            builder.UseEncryption(new JsonColdStoreEncryptionOptions { Key = key, KeyId = keyId });
+        });
+        var before = Snapshot(directory);
+
+        await using (var context = OpenAs("second"))
+        {
+            context.Customers.Add(NewCustomer(20));
+            var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+            Assert.Contains("another key id", exception.ToString());
+        }
+
+        Assert.Equal(before, Snapshot(directory));
+
+        await using (var context = OpenAs("first"))
+        {
+            context.Customers.Add(NewCustomer(20));
+            await context.SaveChangesAsync();
+        }
+
+        await using var reopened = OpenAs(null);
+        Assert.Equal(4, (await reopened.Customers.ToListAsync()).Count);
+        await reopened.Database.VerifyJsonColdStoreAsync();
     }
 
     private static StoreContext Open(string directory, JsonColdStoreEncryptionKey key) =>
