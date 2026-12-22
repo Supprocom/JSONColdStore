@@ -83,6 +83,22 @@ public sealed class JsonColdStoreByteArrayFilterTests
         Assert.Equal(2, context.Blobs.FirstOrDefault(blob => blob.Data == userTwo)!.Id);
     }
 
+    [Theory]
+    [MemberData(nameof(IndexModes))]
+    public void SequenceEqualAndEqualsCompareContent(bool indexed)
+    {
+        using var context = Seeded(indexed);
+        var wanted = new byte[] { 2 };
+        var missing = new byte[] { 9 };
+
+        Assert.Equal([2], context.Blobs.Where(blob => Enumerable.SequenceEqual(blob.Data!, wanted)).Select(blob => blob.Id).ToArray());
+        Assert.Equal(0, context.Blobs.Count(blob => Enumerable.SequenceEqual(blob.Data!, missing)));
+        Assert.Equal([2], context.Blobs.Where(blob => blob.Data!.SequenceEqual(wanted)).Select(blob => blob.Id).ToArray());
+        Assert.Equal(0, context.Blobs.Count(blob => blob.Data!.SequenceEqual(missing)));
+        Assert.Equal([2], context.Blobs.Where(blob => blob.Data!.Equals(wanted)).Select(blob => blob.Id).ToArray());
+        Assert.Equal([2], context.Blobs.Where(blob => Equals(blob.Data, wanted)).Select(blob => blob.Id).ToArray());
+    }
+
     private static BlobContext Seeded(bool indexed)
     {
         var directory = Path.Combine(
@@ -120,8 +136,9 @@ public sealed class JsonColdStoreByteArrayFilterTests
 
         public DbSet<Blob> Blobs => Set<Blob>();
 
+        // The model depends on "indexed", so each context builds its own.
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
-            options.UseJsonColdStoreDatabase(
+            options.EnableServiceProviderCaching(false).UseJsonColdStoreDatabase(
                 Directory,
                 builder => builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
 

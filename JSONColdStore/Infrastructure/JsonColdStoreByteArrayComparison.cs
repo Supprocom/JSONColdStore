@@ -12,6 +12,12 @@ internal static class JsonColdStoreByteArrayComparison
     private static readonly MethodInfo ContainsMethod =
         typeof(JsonColdStoreByteArrayComparison).GetMethod(nameof(ContainsContent), BindingFlags.NonPublic | BindingFlags.Static)!;
 
+    private static readonly MethodInfo SequenceMethod =
+        typeof(JsonColdStoreByteArrayComparison).GetMethod(nameof(SequenceEquals), BindingFlags.NonPublic | BindingFlags.Static)!;
+
+    internal static bool SequenceEquals(byte[]? left, byte[]? right) =>
+        left is not null && right is not null && left.AsSpan().SequenceEqual(right);
+
     internal static bool ContentEquals(byte[]? left, byte[]? right) =>
         ReferenceEquals(left, right)
         || (left is not null && right is not null && left.AsSpan().SequenceEqual(right));
@@ -50,6 +56,25 @@ internal static class JsonColdStoreByteArrayComparison
 
         protected override Expression VisitMethodCall(MethodCallExpression node)
         {
+            if (node.Method.Name == nameof(object.Equals) && node.Method.DeclaringType == typeof(object))
+            {
+                var left = UnwrapBytes(node.Object ?? node.Arguments[0]);
+                var right = UnwrapBytes(node.Arguments[^1]);
+                if (left is not null && right is not null)
+                    return Expression.Call(EqualsMethod, Visit(left), Visit(right));
+            }
+
+            // SequenceEqual, also in the span form that C# 14 binds to: a missing value equals nothing.
+            if (node.Method.Name == nameof(Enumerable.SequenceEqual)
+                && (node.Method.DeclaringType == typeof(Enumerable) || node.Method.DeclaringType == typeof(MemoryExtensions))
+                && (node.Arguments.Count == 2
+                    || (node.Arguments.Count == 3 && node.Arguments[2] is ConstantExpression { Value: null }))
+                && UnwrapBytes(node.Arguments[0]) is { } first
+                && UnwrapBytes(node.Arguments[1]) is { } second)
+            {
+                return Expression.Call(SequenceMethod, Visit(first), Visit(second));
+            }
+
             if (node.Method.Name == nameof(Enumerable.Contains))
             {
                 Expression? source = null;
@@ -92,6 +117,26 @@ internal static class JsonColdStoreByteArrayComparison
             }
 
             return base.VisitMethodCall(node);
+        }
+
+        // The array behind a conversion to object or to a span, or null when it isn't a byte[].
+        private static Expression? UnwrapBytes(Expression expression)
+        {
+            while (expression.Type != typeof(byte[]))
+            {
+                var inner = expression switch
+                {
+                    UnaryExpression { NodeType: ExpressionType.Convert } converted => converted.Operand,
+                    MethodCallExpression { Method.Name: "op_Implicit", Arguments.Count: 1 } converted => converted.Arguments[0],
+                    _ => null,
+                };
+                if (inner is null)
+                    return null;
+
+                expression = inner;
+            }
+
+            return expression;
         }
 
         private static Expression AsBytes(Expression expression) =>
