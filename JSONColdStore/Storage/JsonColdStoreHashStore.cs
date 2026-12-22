@@ -98,6 +98,7 @@ internal sealed class JsonColdStoreHashStore
 
             bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
                 .ConfigureAwait(false);
+            JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "hash", path);
         }
 
         // The content decides: a store being encrypted holds plain and protected documents side by side.
