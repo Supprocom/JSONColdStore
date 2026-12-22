@@ -239,3 +239,50 @@ public sealed class JsonColdStoreHalfCharacterDepthTests
             null));
     }
 }
+
+// A filter over a navigation that is only a field is refused: nothing is loaded into a field.
+public sealed class JsonColdStoreFieldNavigationTests
+{
+    [Fact]
+    public void AFilterOverAFieldNavigationIsRefused()
+    {
+        var directory = QueryFaultContext.NewDirectory();
+        using (var seed = new WareContext(directory))
+        {
+            seed.Add(new Ware { Id = 1, Maker = new WareMaker { Id = 1, Name = "a" } });
+            seed.SaveChanges();
+        }
+
+        using var db = new WareContext(directory);
+
+        Assert.Throws<NotSupportedException>(
+            () => db.Set<Ware>().Where(ware => ware.Maker!.Name == "a").ToList());
+    }
+
+    private sealed class WareContext(string path) : QueryFaultContext(path)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<WareMaker>().Property(maker => maker.Id).ValueGeneratedNever();
+            modelBuilder.Entity<Ware>(entity =>
+            {
+                entity.Property(ware => ware.Id).ValueGeneratedNever();
+                entity.HasOne<WareMaker>(nameof(Ware.Maker)).WithMany();
+            });
+        }
+    }
+
+    private sealed class Ware
+    {
+        public int Id { get; set; }
+
+        public WareMaker? Maker;
+    }
+
+    private sealed class WareMaker
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = "";
+    }
+}

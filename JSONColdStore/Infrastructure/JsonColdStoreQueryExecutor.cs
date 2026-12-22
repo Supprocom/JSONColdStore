@@ -736,7 +736,19 @@ internal static class JsonColdStoreQueryExecutor
                     ?? descriptor.FindCollectionNavigation(level.Key)?.PropertyInfo
                     ?? descriptor.FindSkipCollectionNavigation(level.Key)?.PropertyInfo;
                 if (property is null)
+                {
+                    // A navigation that is only a field is not loaded, so the query would read it empty.
+                    var type = queryContext.Context.Model.FindEntityType(group.Key);
+                    if (type?.FindNavigation(level.Key) is { PropertyInfo: null, ForeignKey.IsOwnership: false }
+                        || type?.FindSkipNavigation(level.Key) is { PropertyInfo: null })
+                    {
+                        throw Unsupported(
+                            $"The navigation '{level.Key}' of '{descriptor.EntityName}' is a field. Related records "
+                            + "are only loaded into a property.");
+                    }
+
                     continue;
+                }
 
                 var loaded = new List<JsonColdStoreMaterializedEntity>();
                 await LoadIncludePathAsync(
