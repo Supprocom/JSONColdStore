@@ -29,7 +29,8 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
         {
             foreach (var navigation in entityType.GetNavigations())
             {
-                if (!navigation.IsCollection && !navigation.IsOnDependent && navigation.ForeignKey.IsOwnership)
+                // An owned object, or a related record (loaded for the filter): either may be missing.
+                if (!navigation.IsCollection && (!navigation.IsOnDependent || !navigation.ForeignKey.IsOwnership))
                     references.Add((entityType.ClrType, navigation.Name));
             }
         }
@@ -88,11 +89,11 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
     {
         if (node.Expression is UnaryExpression cast && IsDowncast(cast))
         {
-            var operand = Visit(cast.Operand)!;
             // A member the uncast type has too is the record's own value, whatever the record's type.
             if (node.Member.DeclaringType!.IsAssignableFrom(cast.Operand.Type))
-                return node.Update(operand);
+                return Visit(Expression.MakeMemberAccess(cast.Operand, node.Member));
 
+            var operand = Visit(cast.Operand)!;
             var typed = Expression.TypeAs(operand, cast.Type);
             _guarded.Add(typed);
             return Guard(typed, variable => Expression.MakeMemberAccess(variable, node.Member));
@@ -146,12 +147,41 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
         if (target is not null)
             target = Restore(target, node.Object!.Type);
 
+        // Any, Count, Sum, ... over the collection of a record that is missing.
+        if (target is null
+            && node.Method.DeclaringType == typeof(Enumerable)
+            && arguments.Length > 0
+            && !arguments[0]!.Type.IsValueType
+            && MayBeMissing(arguments[0]!))
+        {
+            return Guard(
+                arguments[0]!,
+                variable => Expression.Call(node.Method, arguments.Skip(1).Select(a => a!).Prepend(variable).ToArray()));
+        }
+
         if (target is not null && !target.Type.IsValueType && MayBeMissing(target))
             return Guard(target, variable => Expression.Call(variable, node.Method, arguments!));
 
         return target is null && arguments.SequenceEqual(node.Arguments)
             ? node
             : Expression.Call(target, node.Method, arguments!);
+    }
+
+    // A lambda inside the filter (Any, Sum, ...) keeps the type its method expects.
+    protected override Expression VisitLambda<T>(Expression<T> node)
+    {
+        var body = Visit(node.Body)!;
+        if (ReferenceEquals(body, node.Body))
+            return node;
+
+        if (body.Type != node.ReturnType)
+        {
+            body = body.Type == typeof(bool?) && node.ReturnType == typeof(bool)
+                ? Expression.Coalesce(body, Expression.Constant(false))
+                : Expression.Convert(body, node.ReturnType);
+        }
+
+        return Expression.Lambda<T>(body, node.Parameters);
     }
 
     protected override Expression VisitNew(NewExpression node) =>

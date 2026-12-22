@@ -38,29 +38,66 @@ internal static class JsonColdStoreQueryGuard
 
     // `what` names the part of the query ("The filter", "The ordering", ...). `root` is the node
     // that stands for the entity in `body`; it is null for an expression that may not use the entity
-    // at all (an ExecuteUpdate constant). `loadedPaths` holds the navigation paths ("Orders",
-    // "Orders.Lines") that this query really loads, unfiltered, BEFORE the expression runs; null when
-    // none is. Returns true when the expression used a loaded navigation.
-    internal static bool Check(
+    // at all (an ExecuteUpdate constant). `related` collects the navigation paths ("Orders",
+    // "Orders.Lines") that the expression reads and that the caller loads before running it; when it
+    // is null, navigations are refused.
+    internal static void Check(
         IModel model,
         string what,
         Expression body,
         Expression? root,
-        IReadOnlySet<string>? loadedPaths = null,
+        ICollection<string>? related = null,
         WalkMode mode = WalkMode.Strict)
     {
-        var walker = new Walker(model, what, root, body, loadedPaths, mode);
+        var walker = new Walker(model, what, root, body, related, mode);
         walker.Visit(body);
-        return walker.UsedNavigation;
     }
 
-    internal static bool CheckLambda(
+    internal static void CheckLambda(
         IModel model,
         string what,
         LambdaExpression lambda,
-        IReadOnlySet<string>? loadedPaths = null,
+        ICollection<string>? related = null,
         WalkMode mode = WalkMode.Strict) =>
-        Check(model, what, lambda.Body, lambda.Parameters.Count == 1 ? lambda.Parameters[0] : null, loadedPaths, mode);
+        Check(model, what, lambda.Body, lambda.Parameters.Count == 1 ? lambda.Parameters[0] : null, related, mode);
+
+    // A projection that reads related records runs on the instances they were loaded into, which are
+    // neither tracked nor what was asked for: it may return values, not records.
+    internal static void CheckProjection(IModel model, LambdaExpression projection, ICollection<string>? related)
+    {
+        CheckLambda(model, "The projection", projection, related, WalkMode.Projection);
+        if (related is { Count: > 0 } && ReturnsRecords(model, projection.Body))
+        {
+            throw Refuse(
+                "The projection",
+                "returns records together with values of related records, which is not supported. "
+                + "Return values, or load the records with Include and project in memory.",
+                projection.Body);
+        }
+    }
+
+    private static bool ReturnsRecords(IModel model, Expression result) => result switch
+    {
+        NewExpression create => create.Arguments.Any(argument => ReturnsRecords(model, argument)),
+        MemberInitExpression init => ReturnsRecords(model, init.NewExpression)
+            || init.Bindings.Any(binding => binding is not MemberAssignment assignment
+                || ReturnsRecords(model, assignment.Expression)),
+        NewArrayExpression array => array.Expressions.Any(item => ReturnsRecords(model, item)),
+        ConditionalExpression choice => ReturnsRecords(model, choice.IfTrue) || ReturnsRecords(model, choice.IfFalse),
+        UnaryExpression unary => ReturnsRecords(model, unary.Operand) || IsRecords(model, unary.Type),
+        _ => IsRecords(model, result.Type),
+    };
+
+    private static bool IsRecords(IModel model, Type type)
+    {
+        bool IsRecord(Type candidate) => model.FindEntityType(candidate) is { } entity && !entity.IsOwned();
+        return IsRecord(type)
+            || type != typeof(string)
+            && type.GetInterfaces().Append(type).Any(face =>
+                face.IsGenericType
+                && face.GetGenericTypeDefinition() == typeof(IEnumerable<>)
+                && IsRecord(face.GetGenericArguments()[0]));
+    }
 
     // Strict: only mapped scalars and loaded navigations are read from the record.
     // Lenient (filters and orderings on an entity type WITHOUT navigations): everything the record
@@ -77,19 +114,6 @@ internal static class JsonColdStoreQueryGuard
             ? WalkMode.Lenient
             : WalkMode.Strict;
 
-    // The navigation paths that a plan's Include and ThenInclude calls load, with every prefix.
-    internal static IReadOnlySet<string> PathsOf(IEnumerable<JsonColdStoreQueryInclude> includes)
-    {
-        var paths = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var include in includes)
-        {
-            for (var length = 1; length <= include.NavigationPath.Count; length++)
-                paths.Add(string.Join('.', include.NavigationPath.Take(length)));
-        }
-
-        return paths;
-    }
-
     private static NotSupportedException Refuse(string what, string reason, Expression whole) =>
         new(
             "JSONColdStore EF provider support is incomplete: "
@@ -103,14 +127,12 @@ internal static class JsonColdStoreQueryGuard
         string what,
         Expression? root,
         Expression whole,
-        IReadOnlySet<string>? loadedPaths,
+        ICollection<string>? related,
         WalkMode mode)
         : ExpressionVisitor
     {
         private readonly HashSet<ParameterExpression> nestedParameters = [];
         private readonly Dictionary<ParameterExpression, Ref> bound = [];
-
-        internal bool UsedNavigation { get; private set; }
 
         [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(node))]
         public override Expression? Visit(Expression? node)
@@ -218,9 +240,9 @@ internal static class JsonColdStoreQueryGuard
                 && node.Method is null)
             {
                 if (IsNullConstant(node.Right) && IsNullComparable(Resolve(node.Left)))
-                    return Seen(node);
+                    return node;
                 if (IsNullConstant(node.Left) && IsNullComparable(Resolve(node.Right)))
-                    return Seen(node);
+                    return node;
 
                 // `(record as Derived) != null` is a type test.
                 if (IsNullConstant(node.Right) && IsSafeCast(node.Left)
@@ -277,12 +299,6 @@ internal static class JsonColdStoreQueryGuard
             reference is { } found
             && (found.ViaNavigation
                 || IsEmbedded(found.Type) && IsLoadedKind(found.Type));
-
-        private Expression Seen(Expression node)
-        {
-            UsedNavigation = true;
-            return node;
-        }
 
         private static bool IsNullConstant(Expression node) =>
             node is ConstantExpression { Value: null }
@@ -364,12 +380,14 @@ internal static class JsonColdStoreQueryGuard
             if (owner.Type is IEntityType entity)
             {
                 var navigation = entity.FindNavigation(name);
-                if (navigation is { IsCollection: true }
-                    && (navigation.TargetEntityType.IsOwned()
-                        ? IsLoadedKind(navigation.TargetEntityType)
-                        : IsLoaded(owner.Path, name)))
+                if (navigation is { IsCollection: true } && navigation.TargetEntityType.IsOwned())
                 {
-                    return Seen(node);
+                    if (IsLoadedKind(navigation.TargetEntityType))
+                        return node;
+                }
+                else if (RelatedCollection(entity, name) is not null && Use(owner, name))
+                {
+                    return node;
                 }
 
                 if (navigation is not null || entity.FindSkipNavigation(name) is not null)
@@ -379,11 +397,9 @@ internal static class JsonColdStoreQueryGuard
                         what,
                         $"uses the navigation '{entity.DisplayName()}.{name}' "
                         + (many ? "(a collection of related records)" : "(a related record)")
-                        + ", which is not loaded when it runs, so it would answer from nothing. "
-                        + "It is only available in a Where or OrderBy of a query that includes it "
-                        + "(Include, unfiltered) and returns the records themselves, not in Count, Any, "
-                        + "ExecuteUpdate or a projection. Otherwise filter on the foreign key instead, "
-                        + "or load it with Include and filter afterwards in memory.",
+                        + ", which is not loaded here: related records can be read in filters, orderings, "
+                        + "projections and query filters, not in ExecuteUpdate values or through an owned "
+                        + "object. Load the entities with Include and work on them in memory.",
                         whole);
                 }
             }
@@ -509,13 +525,9 @@ internal static class JsonColdStoreQueryGuard
                     "<" + property.Name + ">k__BackingField",
                     BindingFlags.Instance | BindingFlags.NonPublic) is not null;
 
-        private bool IsLoaded(string ownerPath, string name) =>
-            loadedPaths is not null
-            && loadedPaths.Contains(ownerPath.Length == 0 ? name : ownerPath + "." + name);
-
         // The model part that an expression denotes when it is the entity, an owned or complex member
-        // chain from it, a related record of a loaded reference navigation, or a lambda parameter bound
-        // to the elements of a loaded collection navigation; null when it is anything else.
+        // chain from it, a related record of a reference navigation that is loaded for it, or a lambda
+        // parameter bound to the elements of a loaded collection navigation; null when it is anything else.
         private Ref? Resolve(Expression? expression)
         {
             if (expression is null)
@@ -540,9 +552,8 @@ internal static class JsonColdStoreQueryGuard
                 if (owner.Type is IEntityType entityType
                     && entityType.FindNavigation(name) is { IsCollection: false } navigation
                     && !navigation.TargetEntityType.IsOwned()
-                    && IsLoaded(owner.Path, name))
+                    && Use(owner, name))
                 {
-                    UsedNavigation = true;
                     return new Ref(
                         navigation.TargetEntityType,
                         owner.Path.Length == 0 ? name : owner.Path + "." + name,
@@ -561,19 +572,41 @@ internal static class JsonColdStoreQueryGuard
         // The loaded collection navigation (and its element type) that an expression denotes.
         private (IEntityType Type, string Path)? CollectionOf(Expression expression)
         {
-            if (expression is MemberExpression { Expression: { } inner } member
-                && Resolve(inner) is { Type: IEntityType entityType } owner
-                && entityType.FindNavigation(member.Member.Name) is { IsCollection: true } navigation
-                && (navigation.TargetEntityType.IsOwned()
-                    ? IsLoadedKind(navigation.TargetEntityType)
-                    : IsLoaded(owner.Path, member.Member.Name)))
+            if (expression is not MemberExpression { Expression: { } inner } member
+                || Resolve(inner) is not { Type: IEntityType entityType } owner)
             {
-                return (
-                    navigation.TargetEntityType,
-                    owner.Path.Length == 0 ? member.Member.Name : owner.Path + "." + member.Member.Name);
+                return null;
             }
 
-            return null;
+            var name = member.Member.Name;
+            var path = owner.Path.Length == 0 ? name : owner.Path + "." + name;
+            if (entityType.FindNavigation(name) is { IsCollection: true } owned && owned.TargetEntityType.IsOwned())
+                return IsLoadedKind(owned.TargetEntityType) ? (owned.TargetEntityType, path) : null;
+
+            return RelatedCollection(entityType, name) is { } target && Use(owner, name) ? (target, path) : null;
+        }
+
+        // The element type of a collection navigation to related records (skip navigations included).
+        private static IEntityType? RelatedCollection(IEntityType entity, string name)
+        {
+            if (entity.FindNavigation(name) is { } navigation)
+            {
+                return navigation.IsCollection && !navigation.TargetEntityType.IsOwned()
+                    ? navigation.TargetEntityType
+                    : null;
+            }
+
+            return entity.FindSkipNavigation(name) is { IsCollection: true } skip ? skip.TargetEntityType : null;
+        }
+
+        // Notes a navigation for loading. An owned object's own navigations are not loaded.
+        private bool Use(Ref owner, string name)
+        {
+            if (related is null || IsEmbedded(owner.Type))
+                return false;
+
+            related.Add(owner.Path.Length == 0 ? name : owner.Path + "." + name);
+            return true;
         }
 
         private static ITypeBase? OwnedTarget(ITypeBase owner, string name)

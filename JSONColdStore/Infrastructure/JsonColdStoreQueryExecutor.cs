@@ -309,26 +309,52 @@ internal static class JsonColdStoreQueryExecutor
             .ConfigureAwait(false);
         var trackEntityResults = ShouldTrackEntityResults(queryContext, entityDescriptor, plan);
         var loadIncludes = ShouldLoadIncludes(entityDescriptor, plan);
-        if (loadIncludes && plan.NavigationsUsed)
+
+        var countsOnly = plan.Terminal is JsonColdStoreQueryTerminal.Count
+            or JsonColdStoreQueryTerminal.LongCount
+            or JsonColdStoreQueryTerminal.Any;
+        IReadOnlyCollection<string> projectionPaths = countsOnly ? [] : plan.ProjectionPaths;
+        var paths = plan.FilterPaths.Union(projectionPaths, StringComparer.Ordinal).ToArray();
+
+        List<TEntity> filtered;
+        var alreadyOrdered = false;
+        if (paths.Length == 0)
         {
-            _ = await LoadIncludesAsync(
+            filtered = Filter(queryContext, plan, candidates, dropped: null);
+        }
+        else
+        {
+            // The related records are loaded into these instances, which filter and order. The caller gets
+            // records without navigations it did not ask for, so they are read once more below.
+            var dropped = await LoadRelatedForQueryAsync(
                     entityStore,
                     modelDescriptor,
-                    entityDescriptor,
                     queryContext,
                     plan,
+                    typeof(TEntity),
+                    paths,
                     candidates,
-                    resolveTrackedEntities: false,
                     cancellationToken)
                 .ConfigureAwait(false);
-        }
+            filtered = Filter(queryContext, plan, candidates, dropped);
+            ApplyOrdering(filtered, queryContext, plan);
+            alreadyOrdered = true;
 
-        var predicates = plan.Filters
-            .Select(filter => CreatePredicate<TEntity>(queryContext, filter))
-            .ToArray();
-        var filtered = candidates
-            .Where(entity => predicates.All(predicate => predicate(entity)))
-            .ToList();
+            // A projection over related records reads them; it never returns the record itself (guard).
+            if (!countsOnly && projectionPaths.Count == 0)
+            {
+                filtered = await ReadAgainAsync(
+                        options,
+                        queryContext,
+                        entityStore,
+                        modelDescriptor,
+                        entityDescriptor,
+                        plan,
+                        filtered,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
 
         // A required reference is an inner join in EF: an entity whose required principal is rejected
         // by a filter (or missing) leaves the results. The drops are found by a trial include load
@@ -353,7 +379,8 @@ internal static class JsonColdStoreQueryExecutor
                 filtered = filtered.Where(entity => !droppedRoots.Contains(entity)).ToList();
         }
 
-        ApplyOrdering(filtered, queryContext, plan);
+        if (!alreadyOrdered)
+            ApplyOrdering(filtered, queryContext, plan);
         ApplyPaging(filtered, queryContext, plan);
         if (loadIncludes && trackEntityResults)
             filtered = ResolveTrackedEntityReferences(queryContext, entityDescriptor, filtered);
@@ -501,12 +528,34 @@ internal static class JsonColdStoreQueryExecutor
             .ConfigureAwait(false);
         await LoadOwnedForQueryAsync(entityStore, modelDescriptor, entityDescriptor, plan, candidates, cancellationToken)
             .ConfigureAwait(false);
-        var predicates = plan.Filters
-            .Select(filter => CreatePredicate<TEntity>(queryContext, filter))
-            .ToArray();
-        var matched = candidates
-            .Where(entity => predicates.All(predicate => predicate(entity)))
-            .ToList();
+        List<TEntity> matched;
+        if (plan.FilterPaths.Count == 0)
+        {
+            matched = Filter(queryContext, plan, candidates, dropped: null);
+        }
+        else
+        {
+            var dropped = await LoadRelatedForQueryAsync(
+                    entityStore,
+                    modelDescriptor,
+                    queryContext,
+                    plan,
+                    typeof(TEntity),
+                    plan.FilterPaths,
+                    candidates,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            matched = await ReadAgainAsync(
+                    options,
+                    queryContext,
+                    entityStore,
+                    modelDescriptor,
+                    entityDescriptor,
+                    plan,
+                    Filter(queryContext, plan, candidates, dropped),
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         if (matched.Count == 0)
             return 0;
@@ -567,6 +616,168 @@ internal static class JsonColdStoreQueryExecutor
         await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
         JsonColdStoreRecoveryLog.ReportUnfinished(session, queryContext.Context);
         return matched.Count;
+    }
+
+    private static List<TEntity> Filter<TEntity>(
+        QueryContext queryContext,
+        JsonColdStoreQueryPlan plan,
+        List<TEntity> candidates,
+        HashSet<object>? dropped)
+        where TEntity : class
+    {
+        var predicates = plan.Filters
+            .Select(filter => CreatePredicate<TEntity>(queryContext, filter))
+            .ToArray();
+        return candidates
+            .Where(entity => dropped?.Contains(entity) != true && predicates.All(predicate => predicate(entity)))
+            .ToList();
+    }
+
+    // Loads the navigations that filters, orderings or a projection read. Returns the records that a
+    // required reference to a missing or filtered-out record removes, as EF Core's inner join does.
+    private static async Task<HashSet<object>> LoadRelatedForQueryAsync<TEntity>(
+        JsonColdStoreEntityRecordStore entityStore,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        QueryContext queryContext,
+        JsonColdStoreQueryPlan plan,
+        Type rootType,
+        IReadOnlyCollection<string> paths,
+        List<TEntity> records,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        var split = paths.Select(path => path.Split('.')).ToArray();
+        var filterResolver = new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters);
+        _ = filterResolver.EnableDrops(rootType, split.Select(path => new JsonColdStoreQueryInclude(path)));
+        var dropped = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        await LoadRelatedAsync(
+                entityStore,
+                modelDescriptor,
+                queryContext,
+                filterResolver,
+                records.Cast<object>().ToArray(),
+                split,
+                dropped,
+                cancellationToken)
+            .ConfigureAwait(false);
+        return dropped;
+    }
+
+    // One level of every path at a time, so that two paths with a common start load it once.
+    internal static async Task LoadRelatedAsync(
+        JsonColdStoreEntityRecordStore entityStore,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        QueryContext queryContext,
+        JsonColdStoreIncludeFilterResolver filterResolver,
+        IReadOnlyList<object> sources,
+        IReadOnlyList<string[]> paths,
+        HashSet<object> dropped,
+        CancellationToken cancellationToken)
+    {
+        // A source of a derived type may have navigations of its own.
+        foreach (var group in sources.GroupBy(source => source.GetType()).ToList())
+        {
+            var descriptor = modelDescriptor.FindEntity(group.Key);
+            var ofType = group.ToArray();
+            foreach (var level in paths.GroupBy(path => path[0], StringComparer.Ordinal))
+            {
+                var reference = descriptor.FindReferenceNavigation(level.Key);
+                var property = reference?.PropertyInfo
+                    ?? descriptor.FindCollectionNavigation(level.Key)?.PropertyInfo
+                    ?? descriptor.FindSkipCollectionNavigation(level.Key)?.PropertyInfo;
+                if (property is null)
+                    continue;
+
+                var loaded = new List<JsonColdStoreMaterializedEntity>();
+                await LoadIncludePathAsync(
+                        entityStore,
+                        modelDescriptor,
+                        descriptor,
+                        queryContext,
+                        filterResolver,
+                        ofType,
+                        [level.Key],
+                        depth: 0,
+                        loaded,
+                        resolveTrackedEntities: false,
+                        dropped,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                var deeper = level.Where(path => path.Length > 1).Select(path => path[1..]).ToArray();
+                if (deeper.Length == 0)
+                    continue;
+
+                var deeperDropped = new HashSet<object>(ReferenceEqualityComparer.Instance);
+                await LoadRelatedAsync(
+                        entityStore,
+                        modelDescriptor,
+                        queryContext,
+                        filterResolver,
+                        loaded.Select(item => item.Entity).Distinct(ReferenceEqualityComparer.Instance).ToArray(),
+                        deeper,
+                        deeperDropped,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (deeperDropped.Count == 0)
+                    continue;
+
+                if (reference is null)
+                {
+                    RemoveDroppedFromCollections(ofType, property, deeperDropped);
+                    continue;
+                }
+
+                var required = filterResolver.IsRequiredReference(descriptor.ClrType, level.Key);
+                foreach (var source in ofType)
+                {
+                    if (property.GetValue(source) is not { } value || !deeperDropped.Contains(value))
+                        continue;
+
+                    if (required)
+                        dropped.Add(source);
+                    else
+                        reference.SetValue(source, null);
+                }
+            }
+        }
+    }
+
+    // The same records as `chosen`, in its order, read once more: without the navigations.
+    private static async Task<List<TEntity>> ReadAgainAsync<TEntity>(
+        JsonColdStoreOptions options,
+        QueryContext queryContext,
+        JsonColdStoreEntityRecordStore entityStore,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        JsonColdStoreEntityDescriptor entityDescriptor,
+        JsonColdStoreQueryPlan plan,
+        List<TEntity> chosen,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        if (chosen.Count == 0)
+            return chosen;
+
+        var candidates = await ReadCandidatesAsync<TEntity>(
+                options,
+                queryContext,
+                entityStore,
+                entityDescriptor,
+                plan,
+                cancellationToken)
+            .ConfigureAwait(false);
+        await LoadOwnedForQueryAsync(entityStore, modelDescriptor, entityDescriptor, plan, candidates, cancellationToken)
+            .ConfigureAwait(false);
+
+        // A record name can be shared by different keys, so the key values decide.
+        var byName = candidates.ToLookup(entity => entityDescriptor.CreateRecordIdFromEntity(entity), StringComparer.Ordinal);
+        object?[] KeyOf(TEntity entity) =>
+            entityDescriptor.Key.Properties.Select(property => property.GetValue(entity)).ToArray();
+        return chosen
+            .Select(wanted => byName[entityDescriptor.CreateRecordIdFromEntity(wanted)].First(candidate =>
+                candidate.GetType() == wanted.GetType()
+                && entityDescriptor.Key.KeysEqual(KeyOf(candidate), KeyOf(wanted))))
+            .ToList();
     }
 
     private static object? CreateSequenceResult<TEntity, TResult>(
@@ -765,6 +976,15 @@ internal static class JsonColdStoreQueryExecutor
         if (modelDescriptor.TypesToRead(sourceDescriptor)
             .Any(descriptor => descriptor.FindOwnedNavigation(navigationName) is not null))
             return;
+
+        var targetClrType = sourceDescriptor.FindReferenceNavigation(navigationName)?.TargetClrType
+            ?? sourceDescriptor.FindCollectionNavigation(navigationName)?.TargetClrType
+            ?? sourceDescriptor.FindSkipCollectionNavigation(navigationName)?.TargetClrType;
+        if (targetClrType is not null)
+        {
+            await filterResolver.PrepareAsync(entityStore, modelDescriptor, targetClrType, cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         var referenceNavigation = sourceDescriptor.FindReferenceNavigation(navigationName);
         if (referenceNavigation is not null)
@@ -1689,7 +1909,8 @@ internal static class JsonColdStoreQueryExecutor
         JsonColdStoreQuerySeek seek,
         JsonColdStoreLookup lookup)
     {
-        if (plan.Orderings.Count > 0 || plan.Skip is not null)
+        // A projection over related records can still drop a row (required reference), so no early stop.
+        if (plan.Orderings.Count > 0 || plan.Skip is not null || plan.ProjectionPaths.Count > 0)
             return null;
 
         // Stopping early is only right where every record the text finds is a record the filter accepts.
@@ -1717,7 +1938,7 @@ internal static class JsonColdStoreQueryExecutor
         QueryContext queryContext,
         JsonColdStoreQueryPlan plan)
     {
-        if (plan.Filters.Count > 0 || plan.Orderings.Count > 0 || plan.Skip is not null)
+        if (plan.Filters.Count > 0 || plan.Orderings.Count > 0 || plan.Skip is not null || plan.ProjectionPaths.Count > 0)
             return null;
 
         var take = plan.Take is null
@@ -2333,8 +2554,11 @@ internal sealed record JsonColdStoreQueryPlan(
     bool ExplicitScan,
     JsonColdStoreIgnoredFilters IgnoredFilters)
 {
-    // A filter or ordering reads a loaded navigation, so Include runs before the filters.
-    internal bool NavigationsUsed { get; init; }
+    // Navigation paths ("Orders", "Orders.Lines") that the filters and orderings read.
+    internal IReadOnlyCollection<string> FilterPaths { get; init; } = [];
+
+    // Navigation paths that the projection reads.
+    internal IReadOnlyCollection<string> ProjectionPaths { get; init; } = [];
 
     private static readonly MethodInfo ExplicitScanMethod =
         typeof(JsonColdStoreQueryableExtensions)
@@ -2345,18 +2569,19 @@ internal sealed record JsonColdStoreQueryPlan(
     {
         var builder = Parse(query);
         var model = queryContext.Context.Model;
-        var navigationsUsed = CheckUserExpressions(builder, model);
+        var filterPaths = new HashSet<string>(StringComparer.Ordinal);
+        var projectionPaths = new HashSet<string>(StringComparer.Ordinal);
+        CheckUserExpressions(builder, model, filterPaths, projectionPaths);
         var ignoredFilters = ResolveIgnoredFilters(queryContext, builder);
         var userFilterCount = builder.Filters.Count;
         AddModelQueryFilters(builder, queryContext, ignoredFilters);
-        var loadedPaths = LoadedPathsBeforeFilters(builder, model);
         foreach (var modelFilter in builder.Filters.Skip(userFilterCount))
         {
-            navigationsUsed |= JsonColdStoreQueryGuard.CheckLambda(
+            JsonColdStoreQueryGuard.CheckLambda(
                 model,
                 $"The query filter of '{builder.EntityType.Name}'",
                 modelFilter,
-                loadedPaths,
+                RelatedTarget(builder, model, filterPaths),
                 JsonColdStoreQueryGuard.ModeFor(model, builder.EntityType));
         }
 
@@ -2376,50 +2601,38 @@ internal sealed record JsonColdStoreQueryPlan(
             builder.ExplicitScan,
             ignoredFilters)
         {
-            NavigationsUsed = navigationsUsed,
+            FilterPaths = filterPaths,
+            ProjectionPaths = projectionPaths,
         };
     }
 
-    // The navigation paths that are loaded, unfiltered, before the filters and orderings run: only
-    // for a query that returns the records themselves (ReadSequenceAsync loads Include before the
-    // filter when NavigationsUsed is set). Count, Any, projections and ExecuteUpdate never load them.
-    private static IReadOnlySet<string>? LoadedPathsBeforeFilters(
+    // Where the guard notes the navigations to load; null (they are refused) for a shared-type root,
+    // whose records are not loaded by type.
+    private static HashSet<string>? RelatedTarget(
         JsonColdStoreQueryPlanBuilder builder,
-        IModel model)
-    {
-        if (builder.Includes.Count == 0
-            || builder.Projection is not null
-            || builder.UpdateAssignments.Count > 0
-            || builder.Terminal is JsonColdStoreQueryTerminal.Count
-                or JsonColdStoreQueryTerminal.LongCount
-                or JsonColdStoreQueryTerminal.Any
-            || model.FindEntityType(builder.EntityType) is not { HasSharedClrType: false })
-        {
-            return null;
-        }
-
-        return JsonColdStoreQueryGuard.PathsOf(builder.Includes);
-    }
+        IModel model,
+        HashSet<string> paths) =>
+        model.FindEntityType(builder.EntityType) is { HasSharedClrType: false } ? paths : null;
 
     // The one check every query passes before anything is read (see JsonColdStoreQueryGuard).
-    // Returns true when a filter or ordering uses a loaded navigation.
-    private static bool CheckUserExpressions(JsonColdStoreQueryPlanBuilder builder, IModel model)
+    private static void CheckUserExpressions(
+        JsonColdStoreQueryPlanBuilder builder,
+        IModel model,
+        HashSet<string> filterPaths,
+        HashSet<string> projectionPaths)
     {
-        var loaded = LoadedPathsBeforeFilters(builder, model);
         var mode = JsonColdStoreQueryGuard.ModeFor(model, builder.EntityType);
-        var used = false;
+        var related = RelatedTarget(builder, model, filterPaths);
         foreach (var filter in builder.Filters)
-            used |= JsonColdStoreQueryGuard.CheckLambda(model, "The filter", filter, loaded, mode);
+            JsonColdStoreQueryGuard.CheckLambda(model, "The filter", filter, related, mode);
         foreach (var ordering in builder.Orderings)
-            used |= JsonColdStoreQueryGuard.CheckLambda(model, "The ordering", ordering.KeySelector, loaded, mode);
+            JsonColdStoreQueryGuard.CheckLambda(model, "The ordering", ordering.KeySelector, related, mode);
         if (builder.Projection is not null)
         {
-            JsonColdStoreQueryGuard.CheckLambda(
+            JsonColdStoreQueryGuard.CheckProjection(
                 model,
-                "The projection",
                 builder.Projection,
-                null,
-                JsonColdStoreQueryGuard.WalkMode.Projection);
+                RelatedTarget(builder, model, projectionPaths));
         }
         foreach (var assignment in builder.UpdateAssignments)
         {
@@ -2428,8 +2641,6 @@ internal sealed record JsonColdStoreQueryPlan(
             else if (assignment.ValueExpression is not null)
                 JsonColdStoreQueryGuard.Check(model, "The ExecuteUpdate value", assignment.ValueExpression, null);
         }
-
-        return used;
     }
 
     private static JsonColdStoreIgnoredFilters ResolveIgnoredFilters(
@@ -3103,6 +3314,11 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
 {
     private readonly Dictionary<Type, Func<object, bool>?> cache = [];
 
+    // Of the targets whose query filter reads related records: the paths; which are being or were answered.
+    private readonly Dictionary<Type, IReadOnlyList<string[]>> relatedPaths = [];
+    private readonly HashSet<Type> prepared = [];
+    private readonly HashSet<Type> preparing = [];
+
     private bool dropsEnabled;
 
     // Turns on inner-join drops when an include path crosses a required reference whose target has a
@@ -3152,6 +3368,7 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
 
         var input = Expression.Parameter(typeof(object), "o");
         var typed = Expression.Convert(input, entityClrType);
+        var paths = new HashSet<string>(StringComparer.Ordinal);
         Expression? combined = null;
         foreach (var body in JsonColdStoreQueryFilterBinder.CreateBodies(
                      queryContext,
@@ -3159,12 +3376,12 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
                      ignoredFilters,
                      typed))
         {
-            _ = JsonColdStoreQueryGuard.Check(
+            JsonColdStoreQueryGuard.Check(
                 queryContext.Context.Model,
                 $"The query filter of '{entityClrType.Name}'",
                 body,
                 typed,
-                null,
+                paths,
                 JsonColdStoreQueryGuard.ModeFor(queryContext.Context.Model, entityClrType));
             combined = combined is null ? body : Expression.AndAlso(combined, body);
         }
@@ -3175,12 +3392,77 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
             var bound = new JsonColdStoreQueryExecutor.QueryParameterBindingVisitor(queryContext)
                 .Visit(combined);
             bound = JsonColdStoreByteArrayComparison.Rewrite(bound);
+            bound = JsonColdStoreOwnedNullPropagation.Rewrite(bound, queryContext.Context.Model);
+            if (bound.Type == typeof(bool?))
+                bound = Expression.Coalesce(bound, Expression.Constant(false));
             predicate = Expression.Lambda<Func<object, bool>>(bound, input).Compile();
         }
+
+        if (paths.Count > 0)
+            relatedPaths[entityClrType] = paths.Select(path => path.Split('.')).ToArray();
 
         cache[entityClrType] = predicate;
         return predicate;
     }
+
+    // A query filter that reads related records can't be asked about a record that was just read. For such
+    // a target every record is read, its related records are loaded, and the keys that pass are kept.
+    internal async Task PrepareAsync(
+        JsonColdStoreEntityRecordStore entityStore,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        Type entityClrType,
+        CancellationToken cancellationToken)
+    {
+        var filter = Find(entityClrType);
+        if (filter is null
+            || !relatedPaths.TryGetValue(entityClrType, out var paths)
+            || prepared.Contains(entityClrType))
+        {
+            return;
+        }
+
+        if (!preparing.Add(entityClrType))
+        {
+            throw new NotSupportedException(
+                "JSONColdStore EF provider support is incomplete: the query filter of "
+                + $"'{entityClrType.Name}' reads related records whose query filter reads it again.");
+        }
+
+        var descriptor = modelDescriptor.FindEntity(entityClrType);
+        var records = new List<object>();
+        await foreach (var record in entityStore.ScanEntitiesAsync(descriptor, cancellationToken).ConfigureAwait(false))
+            records.Add(record);
+        await JsonColdStoreOwnedLoader.LoadAsync(entityStore, modelDescriptor, descriptor, records, cancellationToken)
+            .ConfigureAwait(false);
+        _ = EnableDrops(entityClrType, paths.Select(path => new JsonColdStoreQueryInclude(path)));
+        var dropped = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        await JsonColdStoreQueryExecutor.LoadRelatedAsync(
+                entityStore,
+                modelDescriptor,
+                queryContext,
+                this,
+                records,
+                paths,
+                dropped,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        object?[] KeyOf(object record) =>
+            descriptor.Key.Properties.Select(property => property.GetValue(record)).ToArray();
+        var keys = new HashSet<object?[]>(new JsonColdStoreKeyValuesComparer(descriptor.Key));
+        foreach (var record in records.Where(record => !dropped.Contains(record) && filter(record)))
+            keys.Add(KeyOf(record));
+        cache[entityClrType] = related => keys.Contains(KeyOf(related));
+        prepared.Add(entityClrType);
+    }
+}
+
+internal sealed class JsonColdStoreKeyValuesComparer(JsonColdStoreKeyDescriptor key) : IEqualityComparer<object?[]>
+{
+    public bool Equals(object?[]? left, object?[]? right) =>
+        left is not null && right is not null && key.KeysEqual(left, right);
+
+    public int GetHashCode(object?[] values) => key.CreateRecordIdFromValues(values).GetHashCode(StringComparison.Ordinal);
 }
 
 internal sealed record JsonColdStoreQueryOrdering(LambdaExpression KeySelector, bool Descending);
