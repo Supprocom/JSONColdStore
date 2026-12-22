@@ -48,7 +48,7 @@ public sealed class JsonColdStoreReadDefaultsTests
     {
         RdDb<T>.Configure = _ => { };
         var directory = Path.Combine(Path.GetTempPath(), "jcs-read-" + Guid.NewGuid().ToString("N"));
-        return (new DbContextOptionsBuilder<RdDb<T>>().UseJsonColdStoreDatabase(directory).Options, directory);
+        return (new DbContextOptionsBuilder<RdDb<T>>().UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans)).Options, directory);
     }
 
     [Fact]
