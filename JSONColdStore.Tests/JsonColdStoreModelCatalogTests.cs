@@ -119,7 +119,7 @@ public sealed class JsonColdStoreModelCatalogTests
             entity.HasIndex(value => value.Value);
         });
 
-        return JsonColdStoreModelDescriptor.Create(modelBuilder.FinalizeModel());
+        return JsonColdStoreTestModels.Descriptor(modelBuilder.FinalizeModel());
     }
 
     private static string TestDirectory(string name) =>

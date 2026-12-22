@@ -289,13 +289,13 @@ public sealed class JsonColdStoreRecoveryTests
         {
             await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
             var first = new JsonColdStoreJournalBatch();
-            var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context.Model), first);
+            var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context), first);
             await store.WriteEntityAsync(new JournalAccount { Id = 1, Name = "first", Version = 1 }, typeof(JournalAccount));
             blocker.Block();
             await session.Records.Journal.CommitAsync(first);
 
             var second = new JsonColdStoreJournalBatch();
-            var secondStore = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context.Model), second);
+            var secondStore = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context), second);
             await secondStore.WriteEntityAsync(new JournalAccount { Id = 2, Name = "second", Version = 1 }, typeof(JournalAccount));
             var exception = await Assert.ThrowsAsync<IOException>(() => session.Records.Journal.CommitAsync(second));
 
@@ -720,7 +720,7 @@ public sealed class JsonColdStoreRecoveryTests
     {
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var batch = new JsonColdStoreJournalBatch();
-        var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(model), batch);
+        var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreTestModels.Descriptor(model), batch);
         await changes(store);
         return await session.Records.Journal.StageAsync(batch);
     }
@@ -830,7 +830,7 @@ public sealed class JsonColdStoreRecoveryTests
     private static string EntityName(string entity)
     {
         using var context = NewContext(NewDirectory());
-        return JsonColdStoreModelDescriptor.Create(context.Model)
+        return JsonColdStoreModelDescriptor.Create(context)
             .FindEntity(entity == "JournalAccount" ? typeof(JournalAccount) : typeof(JournalNote)).EntityName;
     }
 
