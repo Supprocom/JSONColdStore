@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using Microsoft.EntityFrameworkCore.Metadata.Conventions.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 namespace JSONColdStore.Tests;
@@ -215,6 +216,43 @@ public sealed class JsonColdStoreModelSettingsTests
         Assert.True(await context.Database.EnsureCreatedAsync());
         context.Add(new Note { Id = 1, Text = "t", Color = Hue.Green, Shade = Hue.Green });
         await context.SaveChangesAsync();
+    }
+
+    [Fact]
+    public void AModelThatIsOnlyFinalizedIsCheckedByTheConvertersOnItsProperties()
+    {
+        var directory = TestDirectory("model-only-finalized");
+
+        var refused = Assert.Throws<InvalidOperationException>(() =>
+            JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(
+                BuildUnvalidatedModel(directory, EncryptingSecret)));
+        Assert.Contains("Secret.Value", refused.Message);
+
+        var elements = Assert.Throws<InvalidOperationException>(() =>
+            JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(
+                BuildUnvalidatedModel(directory, Ways["element"](null))));
+        Assert.Contains("Tagged.Tags, elements", elements.Message);
+
+        JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(
+            BuildUnvalidatedModel(directory, modelBuilder => SecretValue(modelBuilder)));
+    }
+
+    [Fact]
+    public async Task AConverterOfTheTypeMappingAloneIsRefusedInAContextAlsoAfterTheModelWasCheckedWithoutMappings()
+    {
+        var directory = TestDirectory("model-mapping-converter");
+        var model = BuildUnvalidatedModel(directory, modelBuilder => SecretValue(modelBuilder));
+        Assert.Null(model.FindEntityType(typeof(Secret))!.FindProperty(nameof(Secret.Value))!.GetValueConverter());
+        JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(model);
+        var builder = new DbContextOptionsBuilder<DbContext>();
+        builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+        builder.UseModel(model);
+        builder.ReplaceService<ITypeMappingSource, RotMappingSource>();
+
+        await using var context = new DbContext(builder.Options);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => context.Database.CanConnectAsync());
+        Assert.Contains("Secret.Value", exception.Message);
     }
 
     [Fact]
@@ -476,6 +514,39 @@ public sealed class JsonColdStoreModelSettingsTests
         public RotConverter() : base(v => new string(v.Reverse().ToArray()), v => new string(v.Reverse().ToArray()))
         {
         }
+    }
+
+    // Only the mapping of a text has the converter: no property of the model names it.
+    private sealed class RotMappingSource(TypeMappingSourceDependencies dependencies) : TypeMappingSource(dependencies)
+    {
+        protected override CoreTypeMapping? FindMapping(in TypeMappingInfo mappingInfo) =>
+            mappingInfo.ClrType is { } type
+                ? new RotMapping(type, type == typeof(string) ? new RotConverter() : null)
+                : null;
+    }
+
+    private sealed class RotMapping : CoreTypeMapping
+    {
+        public RotMapping(Type type, ValueConverter? converter)
+            : base(new CoreTypeMappingParameters(type, converter))
+        {
+        }
+
+        private RotMapping(CoreTypeMappingParameters parameters)
+            : base(parameters)
+        {
+        }
+
+        public override CoreTypeMapping WithComposedConverter(
+            ValueConverter? converter,
+            ValueComparer? comparer = null,
+            ValueComparer? keyComparer = null,
+            CoreTypeMapping? elementMapping = null,
+            Microsoft.EntityFrameworkCore.Storage.Json.JsonValueReaderWriter? jsonValueReaderWriter = null) =>
+            new RotMapping(Parameters.WithComposedConverter(
+                converter, comparer, keyComparer, elementMapping, jsonValueReaderWriter));
+
+        protected override CoreTypeMapping Clone(CoreTypeMappingParameters parameters) => new RotMapping(parameters);
     }
 
     private sealed class DerivedFromBuiltIn : EnumToStringConverter<Hue>

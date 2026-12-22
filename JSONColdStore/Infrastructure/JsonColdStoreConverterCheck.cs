@@ -40,6 +40,10 @@ internal static class JsonColdStoreConverterCheck
 
         Check(model);
 
+        // Not prepared for use yet: its type mappings are still to be looked at.
+        if (!HasTypeMappings(model))
+            return;
+
         // Two contexts may use one model for the first time together: the second to finish has nothing to add.
         Checked.TryAdd(model, new object());
     }
@@ -49,8 +53,9 @@ internal static class JsonColdStoreConverterCheck
         ArgumentNullException.ThrowIfNull(model);
 
         var found = new List<string>();
+        var hasTypeMappings = HasTypeMappings(model);
         foreach (var entityType in model.GetEntityTypes().OrderBy(t => t.DisplayName(), StringComparer.Ordinal))
-            CheckType(entityType, entityType.DisplayName(), found);
+            CheckType(entityType, entityType.DisplayName(), hasTypeMappings, found);
 
         if (found.Count > 0)
             throw new InvalidOperationException(BuildMessage(found));
@@ -73,7 +78,7 @@ internal static class JsonColdStoreConverterCheck
         return text.ToString();
     }
 
-    private static void CheckType(ITypeBase typeBase, string path, List<string> found)
+    private static void CheckType(ITypeBase typeBase, string path, bool hasTypeMappings, List<string> found)
     {
         foreach (var property in typeBase.GetDeclaredProperties().OrderBy(p => p.Name, StringComparer.Ordinal))
         {
@@ -81,15 +86,15 @@ internal static class JsonColdStoreConverterCheck
                 continue;
 
             var propertyPath = path + "." + property.Name;
-            var converter = FindConverter(property);
+            var converter = FindConverter(property, hasTypeMappings);
             if (converter is not null && !IsAllowedType(converter.GetType()))
                 found.Add(propertyPath + " (" + Describe(converter) + ")");
 
             var elementConverters = new List<Microsoft.EntityFrameworkCore.Storage.ValueConversion.ValueConverter?>();
             if (property.GetElementType() is { } element)
-                elementConverters.Add(FindConverter(element));
+                elementConverters.Add(FindConverter(element, hasTypeMappings));
 
-            for (var mapping = property.FindTypeMapping()?.ElementTypeMapping;
+            for (var mapping = hasTypeMappings ? property.FindTypeMapping()?.ElementTypeMapping : null;
                  mapping is not null;
                  mapping = mapping.ElementTypeMapping)
             {
@@ -107,17 +112,36 @@ internal static class JsonColdStoreConverterCheck
         }
 
         foreach (var complex in typeBase.GetDeclaredComplexProperties().OrderBy(c => c.Name, StringComparer.Ordinal))
-            CheckType(complex.ComplexType, path + "." + complex.Name, found);
+            CheckType(complex.ComplexType, path + "." + complex.Name, hasTypeMappings, found);
     }
 
     private static bool IsPermitted(IReadOnlyPropertyBase property) =>
         property.FindAnnotation(AnnotationName)?.Value is true;
 
-    private static Microsoft.EntityFrameworkCore.Storage.ValueConversion.ValueConverter? FindConverter(IReadOnlyProperty property) =>
-        property.GetValueConverter() ?? property.FindTypeMapping()?.Converter;
+    // The model of a context always has its type mappings here. One built by hand and only finalized has nothing to
+    // make them with: its converters are those set on the properties.
+    private static bool HasTypeMappings(IModel model)
+    {
+        try
+        {
+            _ = model.GetModelDependencies();
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
 
-    private static Microsoft.EntityFrameworkCore.Storage.ValueConversion.ValueConverter? FindConverter(IReadOnlyElementType element) =>
-        element.GetValueConverter() ?? element.FindTypeMapping()?.Converter;
+    private static Microsoft.EntityFrameworkCore.Storage.ValueConversion.ValueConverter? FindConverter(
+        IReadOnlyProperty property,
+        bool hasTypeMappings) =>
+        property.GetValueConverter() ?? (hasTypeMappings ? property.FindTypeMapping()?.Converter : null);
+
+    private static Microsoft.EntityFrameworkCore.Storage.ValueConversion.ValueConverter? FindConverter(
+        IReadOnlyElementType element,
+        bool hasTypeMappings) =>
+        element.GetValueConverter() ?? (hasTypeMappings ? element.FindTypeMapping()?.Converter : null);
 
     private static string Describe(Microsoft.EntityFrameworkCore.Storage.ValueConversion.ValueConverter converter)
     {
