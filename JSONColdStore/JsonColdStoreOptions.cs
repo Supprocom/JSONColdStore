@@ -8,6 +8,17 @@ public sealed record JsonColdStoreOptions
     /// <summary>Normalized root directory for the JSONColdStore database.</summary>
     public required string DatabaseDirectory { get; init; }
 
+    /// <summary>
+    /// The lowest file format a store may have. A store with a key, for encryption or integrity, is converted to
+    /// format 2 by its next save: every file is bound to the store and its place. Set 2 once a store is converted:
+    /// a store file of format 1, of a conversion that isn't finished, or without the mark of a configured integrity
+    /// key is then refused, so an old store file can't bring the old rules back.
+    /// </summary>
+    public int MinimumFileFormat { get; init; } = 1;
+
+    /// <summary>Set for each open store from its store file.</summary>
+    internal Storage.JsonColdStoreFileBinding? Files { get; init; }
+
     /// <summary>Default compression policy for eligible payloads.</summary>
     public JsonColdStoreCompression Compression { get; init; } = JsonColdStoreCompression.Auto;
 

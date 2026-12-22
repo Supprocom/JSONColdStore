@@ -84,6 +84,9 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
     {
         ArgumentNullException.ThrowIfNull(options);
 
+        // What the store file says about the files, for everything this session reads and writes.
+        var files = new JsonColdStoreFileBinding();
+        options = options with { Files = files };
         JsonColdStoreDatabaseLock? writerLock = existingWriterLock;
         try
         {
@@ -94,13 +97,18 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             if (acquireWriterLock)
                 await JsonColdStoreEncryptionConversion.RefuseWrongIntegrityKeyAsync(options, cancellationToken);
 
+            // A store file that is refused (a later format, a missing key) is refused before anything changes.
+            var catalog = new JsonColdStoreCatalog(options);
+            if (acquireWriterLock)
+                _ = await catalog.LoadIfExistsOrCreateTransientAsync(cancellationToken);
+
             var deletedTemporaryFiles = acquireWriterLock
                 ? JsonColdStoreTemporaryFileCleaner.DeleteOrphanedAtomicTempFiles(options.DatabaseDirectory)
                 : 0;
-            var catalog = new JsonColdStoreCatalog(options);
             var metadata = acquireWriterLock
                 ? await catalog.EnsureInitializedAsync(cancellationToken)
                 : await catalog.LoadIfExistsOrCreateTransientAsync(cancellationToken);
+            files.Take(metadata);
             var records = new JsonColdStoreRecordStore(
                 options,
                 metadata.Policy.EncryptionEnabled,

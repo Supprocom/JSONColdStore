@@ -153,7 +153,7 @@ internal sealed class JsonColdStoreIndexStore
                 + "It was not used. Rebuild the JSONColdStore indexes to replace it.");
         }
 
-        var json = DecodeDocument(bytes);
+        var json = DecodeDocument(bytes, JsonColdStoreFilePath.Of([.. GetIndexPathSegments(entityName, indexName)]));
         var document = JsonSerializer.Deserialize<JsonColdStoreIndexDocument>(
             json,
             IndexJsonOptions);
@@ -168,7 +168,7 @@ internal sealed class JsonColdStoreIndexStore
         CancellationToken cancellationToken)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(document, IndexJsonOptions);
-        var bytes = EncodeDocument(json);
+        var bytes = EncodeDocument(json, JsonColdStoreFilePath.Of([.. GetIndexPathSegments(entityName, indexName)]));
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             _options,
             GetIndexPathSegments(entityName, indexName),
@@ -176,17 +176,27 @@ internal sealed class JsonColdStoreIndexStore
             cancellationToken);
     }
 
-    private byte[] EncodeDocument(ReadOnlySpan<byte> json) =>
-        _protectDocuments
-            ? JsonColdStorePayloadCodec.Encode(json, _options)
+    // In a store whose files are bound, a document is an envelope with either key.
+    private byte[] EncodeDocument(ReadOnlySpan<byte> json, JsonColdStoreFilePath place) =>
+        _protectDocuments || _options.Files is { Format: >= JsonColdStoreFileBinding.BoundFormat }
+            ? JsonColdStorePayloadCodec.Encode(json, _options, place)
             : json.ToArray();
 
-    private byte[] DecodeDocument(ReadOnlySpan<byte> bytes) =>
-        // An encrypted envelope is also read by a reader that opened before the store was switched.
-        (_protectDocuments && JsonColdStorePayloadCodec.IsEnvelope(bytes))
-        || JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes)
-            ? JsonColdStorePayloadCodec.Decode(bytes, _options)
-            : bytes.ToArray();
+    private byte[] DecodeDocument(ReadOnlySpan<byte> bytes, JsonColdStoreFilePath place)
+    {
+        // An encrypted or bound envelope is also read by a reader that opened before the store was switched.
+        if ((_protectDocuments && JsonColdStorePayloadCodec.IsEnvelope(bytes))
+            || JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes)
+            || JsonColdStorePayloadCodec.IsBoundEnvelope(bytes))
+        {
+            return JsonColdStorePayloadCodec.Decode(bytes, _options, place);
+        }
+
+        if (_options.Files is { Strict: true })
+            throw new InvalidDataException($"The JSONColdStore index file '{place.Value}' is plain, and the store's files are not.");
+
+        return bytes.ToArray();
+    }
 
     private static void RemoveRecordId(JsonColdStoreIndexDocument document, string recordId)
     {

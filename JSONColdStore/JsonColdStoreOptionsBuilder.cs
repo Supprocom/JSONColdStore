@@ -19,6 +19,7 @@ public sealed class JsonColdStoreOptionsBuilder
     private JsonColdStoreQuarantineOptions _quarantine = new();
     private JsonColdStoreIndexMaintenanceOptions _indexMaintenance = new();
     private JsonColdStoreEventLogOptions _eventLog = new();
+    private int _minimumFileFormat = 1;
     private JsonColdStoreSnapshotOptions _snapshots = new();
     private JsonColdStoreScanPolicy _fullScanPolicy = JsonColdStoreScanPolicy.FailUnlessExplicit;
 
@@ -50,6 +51,15 @@ public sealed class JsonColdStoreOptionsBuilder
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(options.Key);
         _encryption = options;
+        return this;
+    }
+
+    /// <summary>Refuses stores below a file format; see <see cref="JsonColdStoreOptions.MinimumFileFormat"/>.</summary>
+    public JsonColdStoreOptionsBuilder UseMinimumFileFormat(int format)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(format, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(format, 2);
+        _minimumFileFormat = format;
         return this;
     }
 
@@ -218,6 +228,7 @@ public sealed class JsonColdStoreOptionsBuilder
     public JsonColdStoreOptions Build() => new()
     {
         DatabaseDirectory = _databaseDirectory,
+        MinimumFileFormat = _minimumFileFormat,
         Compression = _compression,
         Encryption = _encryption,
         StartupMode = _startupMode,

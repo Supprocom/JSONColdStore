@@ -44,7 +44,10 @@ internal sealed class JsonColdStoreRecordStore
         ThrowIfRecordNameTooLong(entityName, recordId);
 
         var recordPath = GetRecordPathSegments(entityName, recordId);
-        var payload = JsonColdStorePayloadCodec.Encode(utf8Json.Span, _writeOptions);
+        var payload = JsonColdStorePayloadCodec.Encode(
+            utf8Json.Span,
+            _writeOptions,
+            JsonColdStoreFilePath.Of(recordPath));
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(recordPath, payload.Length);
         var manifestPath = GetPendingManifestPathSegments(manifest.ManifestId);
         var manifestBytes = EncodeManifest(manifest);
@@ -129,7 +132,7 @@ internal sealed class JsonColdStoreRecordStore
 
         try
         {
-            return JsonColdStorePayloadCodec.Decode(payload, _options);
+            return JsonColdStorePayloadCodec.Decode(payload, _options, PlaceOf(activeRecordPath));
         }
         catch (InvalidDataException)
         {
@@ -192,7 +195,7 @@ internal sealed class JsonColdStoreRecordStore
             byte[] decoded;
             try
             {
-                decoded = JsonColdStorePayloadCodec.Decode(payload, _options);
+                decoded = JsonColdStorePayloadCodec.Decode(payload, _options, PlaceOf(recordPath));
             }
             catch (InvalidDataException)
             {
@@ -203,6 +206,9 @@ internal sealed class JsonColdStoreRecordStore
             yield return new JsonColdStoreRecord(recordId, decoded);
         }
     }
+
+    private JsonColdStoreFilePath PlaceOf(string fullPath) =>
+        JsonColdStoreFilePath.In(_options.DatabaseDirectory, fullPath);
 
     private static bool CurrentRecordsDirectoryExistsAndIsSafe(string recordsDirectory)
     {
@@ -246,7 +252,7 @@ internal sealed class JsonColdStoreRecordStore
             var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
             try
             {
-                _ = JsonColdStorePayloadCodec.Decode(payload, verificationOptions);
+                _ = JsonColdStorePayloadCodec.Decode(payload, verificationOptions, PlaceOf(recordPath));
             }
             catch (InvalidDataException)
             {
@@ -299,7 +305,7 @@ internal sealed class JsonColdStoreRecordStore
             var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
             try
             {
-                _ = JsonColdStorePayloadCodec.Decode(payload, repairOptions);
+                _ = JsonColdStorePayloadCodec.Decode(payload, repairOptions, PlaceOf(recordPath));
                 verifiedRecords++;
             }
             catch (InvalidDataException)
@@ -424,7 +430,7 @@ internal sealed class JsonColdStoreRecordStore
                 var manifestBytes = await ExecuteReplayAsync(
                     token => JsonColdStoreFileReader.ReadAllBytesAsync(_options, manifestPath, token),
                     cancellationToken);
-                manifest = DecodeManifest(manifestBytes);
+                manifest = DecodeManifest(manifestBytes, PlaceOf(manifestPath));
             }
             catch (CryptographicException)
             {
@@ -691,16 +697,31 @@ internal sealed class JsonColdStoreRecordStore
     private byte[] EncodeManifest(JsonColdStoreWriteManifest manifest)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(manifest, ManifestJsonOptions);
-        return _protectManifests
-            ? JsonColdStorePayloadCodec.Encode(json, _options)
+        // In a store whose files are bound, a manifest is an envelope with either key.
+        return _protectManifests || _options.Files is { Format: >= JsonColdStoreFileBinding.BoundFormat }
+            ? JsonColdStorePayloadCodec.Encode(
+                json,
+                _options,
+                JsonColdStoreFilePath.Of(GetPendingManifestPathSegments(manifest.ManifestId)))
             : json;
     }
 
-    private JsonColdStoreWriteManifest? DecodeManifest(ReadOnlySpan<byte> bytes)
+    private JsonColdStoreWriteManifest? DecodeManifest(ReadOnlySpan<byte> bytes, JsonColdStoreFilePath place)
     {
-        var json = _protectManifests
-            ? JsonColdStorePayloadCodec.Decode(bytes, _options)
-            : bytes.ToArray();
+        byte[] json;
+        if (_protectManifests
+            || JsonColdStorePayloadCodec.IsBoundEnvelope(bytes)
+            || JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
+        {
+            json = JsonColdStorePayloadCodec.Decode(bytes, _options, place);
+        }
+        else
+        {
+            if (_options.Files is { Strict: true })
+                throw new InvalidDataException("The JSONColdStore manifest is plain, and the store's files are not.");
+
+            json = bytes.ToArray();
+        }
 
         return JsonSerializer.Deserialize<JsonColdStoreWriteManifest>(
             json,
