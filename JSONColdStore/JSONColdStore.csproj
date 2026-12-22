@@ -34,7 +34,7 @@ Fixed: no other process saves into a store that EnsureDeleted is deleting, and a
 Fixed: a store isn't converted while another key id than the one of its files is configured.
 Fixed: loading a record again with Include overwrote relationships that were changed and not saved yet, and could empty a reference.
 Fixed: Contains over a collection with its own comparer, and an Include whose filter reads an owned object, gave wrong rows. Records dropped by a filtered relationship stayed in HashSet navigations.
-Fixed: a filter that compares two properties of a record failed when one of them was the key or indexed.
+Fixed: a filter that compares two properties of a record with == failed.
 Fixed: records of the old layout could be left out or lost when an index file lacked them, when a file's name wasn't the key it holds, or when two files held one key. Two that differ now stop the import with an error that names both.
 Fixed: a repair that also had to write the counter file anew could give a key number twice.
 Fixed: ReadJsonColdStoreIndexAsync missed records after an index changed in the model, until the next save.
