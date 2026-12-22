@@ -118,10 +118,12 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
             Thread.Sleep(delay);
 
             // The victim's save is told from the survivor's by the rows it holds: a manifest lists its targets
-            // and a staged file holds its rows, and each set has its own ids. Kill as soon as the victim's traces are there.
-            var seen = WaitForTracesOf(store, victim, TraceWait);
+            // and a staged file holds its rows, and each set has its own ids. Kill shortly after the victim's traces are seen; only what is on disk after the kill counts.
+            if (WaitForTracesOf(store, victim, TraceWait))
+                Thread.Sleep(random.Next(0, 16));
+
             loops[victim].Kill();
-            var hit = seen || TracesOf(store, victim);
+            var hit = TracesOf(store, victim);
 
             var before = loops[survivor].LastReturned(0);
             var advanced = loops[survivor].WaitForReturnedAfter(before, SurvivorTimeout);
@@ -197,7 +199,7 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
             {
                 foreach (var manifest in Directory.GetFiles(pending, "*.json"))
                 {
-                    using var document = JsonDocument.Parse(File.ReadAllBytes(manifest));
+                    using var document = JsonDocument.Parse(ReadShared(manifest));
                     foreach (var operation in document.RootElement.GetProperty("operations").EnumerateArray())
                     {
                         var target = operation.GetProperty("target").EnumerateArray().Select(e => e.GetString()).ToArray();
@@ -211,7 +213,7 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
             {
                 foreach (var file in Directory.GetFiles(staged, "*.json", SearchOption.AllDirectories))
                 {
-                    using var document = JsonDocument.Parse(File.ReadAllBytes(file));
+                    using var document = JsonDocument.Parse(ReadShared(file));
                     if (document.RootElement.ValueKind == JsonValueKind.Object
                         && document.RootElement.TryGetProperty("Kind", out _)
                         && document.RootElement.TryGetProperty("Id", out var id)
@@ -226,6 +228,14 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
         }
 
         return false;
+    }
+
+    private static byte[] ReadShared(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var memory = new MemoryStream();
+        stream.CopyTo(memory);
+        return memory.ToArray();
     }
 
     private static int SetOfRecordFile(string? name) =>
