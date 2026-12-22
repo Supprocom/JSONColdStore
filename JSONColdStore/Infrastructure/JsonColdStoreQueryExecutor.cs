@@ -1459,7 +1459,7 @@ internal static class JsonColdStoreQueryExecutor
         JsonColdStoreQuerySeek seek,
         JsonColdStoreLookup lookup)
     {
-        if (plan.Orderings.Count > 0 || plan.Skip is not null)
+        if (plan.Orderings.Count > 0 || plan.Skip is not null || IncludeMayDropRoots(queryContext, plan))
             return null;
 
         // Stopping early is only right where every record the text finds is a record the filter accepts.
@@ -1487,8 +1487,13 @@ internal static class JsonColdStoreQueryExecutor
         QueryContext queryContext,
         JsonColdStoreQueryPlan plan)
     {
-        if (plan.Filters.Count > 0 || plan.Orderings.Count > 0 || plan.Skip is not null)
+        if (plan.Filters.Count > 0
+            || plan.Orderings.Count > 0
+            || plan.Skip is not null
+            || IncludeMayDropRoots(queryContext, plan))
+        {
             return null;
+        }
 
         var take = plan.Take is null
             ? (int?)null
@@ -1503,6 +1508,15 @@ internal static class JsonColdStoreQueryExecutor
             _ => null,
         };
     }
+
+    // An Include of a required reference is an inner join: a record whose related one is missing or
+    // rejected by its query filter leaves the results after it was read, so reading must not stop early.
+    // Only the first step of a path can remove the record itself further down.
+    private static bool IncludeMayDropRoots(QueryContext queryContext, JsonColdStoreQueryPlan plan) =>
+        plan.Projection is null
+        && queryContext.Context.Model.FindEntityType(plan.EntityType) is { } root
+        && plan.Includes.Any(include =>
+            root.FindNavigation(include.NavigationPath[0]) is { IsOnDependent: true, ForeignKey.IsRequired: true });
 
     private static bool HasOnlyEquivalentSeekFilter(
         QueryContext queryContext,
