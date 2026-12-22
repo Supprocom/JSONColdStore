@@ -58,7 +58,8 @@ public sealed class JsonColdStorePlainDocumentTests
         Assert.Equal(before, Snapshot(directory));
     }
 
-    // Recovery reads a hash file too: to check the records of the steps a stopped save had already applied.
+    // Recovery reads a hash file too: to check the records of the steps a stopped save had already applied. It does so
+    // for a manifest of 0.2.0, which has no sha256; one with sha256 is checked against that, not against the hash file.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -77,6 +78,9 @@ public sealed class JsonColdStorePlainDocumentTests
             await store.WriteEntityAsync(new Note { Id = "b" }, typeof(Note));
             entry = await session.Records.Journal.StageAsync(batch);
         }
+
+        // The manifest as 0.2.0 wrote it.
+        await JsonColdStoreManifestTestHelper.StripSha256Async(directory, entry, options, encrypted: true);
 
         // Every step is applied, the manifest is still pending, and then hashes.json is replaced by its plain form.
         foreach (var step in entry.Manifest.Operations.Where(o => o.Action == JsonColdStoreJournal.PublishAction))

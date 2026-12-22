@@ -1,10 +1,9 @@
 using System.Security.Cryptography;
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using JSONColdStore.Infrastructure;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
+using static JSONColdStore.Tests.JsonColdStoreManifestTestHelper;
 
 namespace JSONColdStore.Tests;
 
@@ -450,19 +449,6 @@ public sealed class JsonColdStoreMissingStagedFileTests
 
     private static void ApplyStep(string root, JsonColdStoreJournalEntry entry, int step) =>
         File.Move(StagedFile(root, entry, step), TargetOf(root, entry, step), overwrite: true);
-
-    private static async Task StripSha256Async(string root, JsonColdStoreJournalEntry entry, JsonColdStoreOptions options, bool encrypted)
-    {
-        var path = Path.Combine(root, "_transactions", "pending", entry.JournalId.ToString("N") + ".json");
-        var bytes = await File.ReadAllBytesAsync(path);
-        var json = JsonColdStorePayloadCodec.IsEnvelope(bytes) ? JsonColdStorePayloadCodec.Decode(bytes, options) : bytes;
-        var node = JsonNode.Parse(json)!;
-        foreach (var operation in node["operations"]!.AsArray())
-            operation!.AsObject().Remove("sha256");
-
-        var stripped = JsonSerializer.SerializeToUtf8Bytes(node, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllBytesAsync(path, encrypted ? JsonColdStorePayloadCodec.Encode(stripped, options) : stripped);
-    }
 
     private static void Seed(string root, bool encrypted)
     {
