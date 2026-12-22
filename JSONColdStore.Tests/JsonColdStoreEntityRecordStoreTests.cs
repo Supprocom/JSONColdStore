@@ -35,6 +35,8 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         };
 
         await entityStore.WriteEntityAsync(entity);
+        // A store with a key stages the files of a save and applies them together.
+        await entityStore.CommitAsync();
 
         var descriptor = JsonColdStoreModelDescriptor.Create(model).FindEntity(typeof(ConsumerEvent));
         Assert.True(session.Records.RecordExists(descriptor.EntityName, entity.Id.ToString()));
