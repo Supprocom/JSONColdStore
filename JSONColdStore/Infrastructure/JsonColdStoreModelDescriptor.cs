@@ -388,8 +388,10 @@ internal sealed record JsonColdStorePropertyDescriptor(
         ArgumentNullException.ThrowIfNull(entity);
         if (PropertyInfo is not null)
         {
-            // A new row version is on the entry until the save is accepted.
-            return updateEntry is not null && Metadata is not null && JsonColdStoreConcurrencyTokens.IsGenerated(Metadata)
+            // A new row version, a generated key and a foreign key that refers to one are on the entry until the
+            // save is accepted.
+            return updateEntry is not null && Metadata is not null
+                && (JsonColdStoreConcurrencyTokens.IsGenerated(Metadata) || Metadata.IsKey() || Metadata.IsForeignKey())
                 ? updateEntry.GetCurrentValue(Metadata)
                 : PropertyInfo.GetValue(entity);
         }
@@ -702,7 +704,7 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
             keyValues.Select((value, index) => CreateRecordIdPart(Properties[index].Name, value)));
     }
 
-    private static string CreateRecordIdPart(string propertyName, object? keyValue)
+    internal static string CreateRecordIdPart(string propertyName, object? keyValue)
     {
         if (keyValue is null)
             throw new InvalidOperationException(

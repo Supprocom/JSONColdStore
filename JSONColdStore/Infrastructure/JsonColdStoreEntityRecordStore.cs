@@ -888,6 +888,42 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
     }
 
+    // The text of each key part of every stored record of this one type, from the record names. A record is
+    // opened when its name is an exact one, when it cannot be split (a key text with U+001F) or it is in the old layout.
+    internal async IAsyncEnumerable<string[]> ReadKeyTextsAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+        var count = descriptor.Key.PropertyNames.Count;
+        string[] Texts(object entity) => descriptor.Key.GetKeyValues(entity)
+            .Select((value, index) => JsonColdStoreKeyDescriptor.CreateRecordIdPart(descriptor.Key.PropertyNames[index], value))
+            .ToArray();
+
+        foreach (var recordId in _session.Records.ListRecordIds(descriptor.EntityName).ToArray())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // An exact name is not the text of the key: such a record is opened.
+            if (!JsonColdStoreNameEncoder.IsExactId(recordId)
+                && (count == 1 ? [recordId] : recordId.Split('\u001F')) is var parts
+                && parts.Length == count)
+            {
+                yield return parts;
+                continue;
+            }
+
+            var record = await _session.Records.ReadNamedRecordAsync(descriptor.EntityName, recordId, cancellationToken);
+            if (DeserializeEntity(record, descriptor) is { } entity)
+                yield return Texts(entity);
+        }
+
+        await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(descriptor, cancellationToken))
+        {
+            if (DeserializeEntity(legacyRecord.Payload, descriptor) is { } entity)
+                yield return Texts(entity);
+        }
+    }
+
     internal async IAsyncEnumerable<object> ScanEntitiesAsync(
         JsonColdStoreEntityDescriptor descriptor,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)

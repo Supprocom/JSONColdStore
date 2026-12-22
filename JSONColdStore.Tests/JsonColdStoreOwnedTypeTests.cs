@@ -438,56 +438,6 @@ public sealed class JsonColdStoreOwnedTypeTests
         Assert.Equal("t1,t2,t3", Tags(jcs));
     }
 
-    public class KItem { public string Sku { get; set; } = ""; }
-    public class KOwner { public string Id { get; set; } = ""; public List<KItem> Items { get; set; } = new(); }
-    public sealed class KCtx(DbContextOptions options) : DbContext(options)
-    {
-        protected override void OnModelCreating(ModelBuilder b) =>
-            b.Entity<KOwner>(x => { x.HasKey(y => y.Id); x.OwnsMany(y => y.Items); });
-    }
-
-    [Fact]
-    public void ItemsWithoutAKeyOfTheirOwnAreRefusedWithAMessageThatSaysWhatToDo()
-    {
-        var path = Directory.CreateTempSubdirectory("jcs-keyless-").FullName;
-        try
-        {
-            KCtx Open() => new(new DbContextOptionsBuilder().UseJsonColdStoreDatabase(path, o => o.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans)).Options);
-            using (var c = Open())
-            {
-                c.Add(new KOwner { Id = "o1", Items = { new KItem { Sku = "a" } } });
-                c.SaveChanges();
-            }
-
-            using (var c = Open())
-                Assert.Equal("a", Assert.Single(c.Set<KOwner>().Single().Items).Sku);
-
-            using (var c = Open())
-            {
-                var owner = c.Set<KOwner>().Single();
-                owner.Items.Add(new KItem { Sku = "b" });
-                var error = Assert.Throws<InvalidOperationException>(() => c.SaveChanges());
-                Assert.DoesNotContain("0.2.2", error.Message);
-                Assert.Contains("HasKey", error.Message);
-                Assert.Contains("Items", error.Message);
-            }
-
-            using (var c = Open())
-            {
-                var error = Assert.Throws<InvalidOperationException>(() =>
-                    c.Add(new KOwner { Id = "o2", Items = { new KItem { Sku = "a" }, new KItem { Sku = "b" } } }));
-                Assert.Contains("HasKey", error.Message);
-            }
-
-            using (var c = Open())
-                Assert.Equal("a", Assert.Single(c.Set<KOwner>().Single().Items).Sku);
-        }
-        finally
-        {
-            Directory.Delete(path, true);
-        }
-    }
-
     [Fact]
     public void AnOwnerRemovedByAStubTakesItsOwnedRecordsWithIt()
     {

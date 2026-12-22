@@ -132,6 +132,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
         var journalBatch = transaction is not null ? transaction.Batch.Clone() : new JsonColdStoreJournalBatch();
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, journalBatch);
+        // Before anything reads a key of an added entry.
+        await JsonColdStoreKeyGeneration.AssignAsync(entries, modelDescriptor, entityStore, cancellationToken);
         if (deleteWithSave is not null)
         {
             // A seed row whose key is already stored, under any type of its hierarchy (the app saved it itself
