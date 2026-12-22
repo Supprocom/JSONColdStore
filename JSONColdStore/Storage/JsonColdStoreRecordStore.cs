@@ -752,8 +752,9 @@ internal sealed class JsonColdStoreRecordStore
             JsonColdStoreJournalManifest? journal;
             try
             {
-                // The content decides: a store whose key was just added still holds plain manifests.
-                var manifestJson = _protectManifests && JsonColdStorePayloadCodec.IsEnvelope(manifestBytes)
+                // A plain manifest counts only while the store is plain. Recovery runs before the switch to encrypted,
+                // so every save of the plain store is finished by then.
+                var manifestJson = _protectManifests
                     ? JsonColdStorePayloadCodec.Decode(manifestBytes, _options)
                     : manifestBytes;
                 journal = JsonColdStoreJournal.TryReadManifest(manifestJson);
@@ -777,6 +778,14 @@ internal sealed class JsonColdStoreRecordStore
             catch
             {
                 await SetAsideAsync(manifestPath, cancellationToken);
+                if (_protectManifests && !JsonColdStorePayloadCodec.IsEnvelope(manifestBytes))
+                {
+                    await _eventLog.AppendAsync(
+                        "manifest.failed",
+                        detail: "not-encrypted",
+                        cancellationToken: cancellationToken);
+                }
+
                 failed++;
                 continue;
             }

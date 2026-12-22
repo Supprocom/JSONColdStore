@@ -531,4 +531,76 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         Assert.Empty(T.FindMarkers(store.Directory, [.. store.Markers, leftover]));
         Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
+
+    // ----- 7. a plain manifest in a store that is fully encrypted -----------------------------
+
+    [Theory]
+    [InlineData("delete", false)]
+    [InlineData("delete", true)]
+    [InlineData("write", false)]
+    [InlineData("write", true)]
+    [InlineData("per-record delete", false)]
+    [InlineData("per-record delete", true)]
+    [InlineData("per-record write", false)]
+    [InlineData("per-record write", true)]
+    public async Task APlainManifestInAnEncryptedStoreChangesNothing(string kind, bool requireEncryptedStore)
+    {
+        var directory = T.NewDirectory();
+        using var key = T.NewKey();
+        Action<JsonColdStoreOptionsBuilder> configure = builder => builder
+            .UseFsyncOnWrite(false)
+            .UseEncryption(new JsonColdStoreEncryptionOptions { Key = key, RequireEncryptedStore = requireEncryptedStore });
+        await using (var context = new T.StoreContext(directory, configure))
+        {
+            context.Customers.Add(T.NewCustomer(1));
+            context.Customers.Add(T.NewCustomer(2));
+            await context.SaveChangesAsync();
+        }
+
+        var recordsDirectory = CustomerRecordsDirectory(directory);
+        var entitySegment = Path.GetFileName(Path.GetDirectoryName(recordsDirectory)!);
+        var targetFile = Path.GetFileName(Directory.GetFiles(recordsDirectory).Order(StringComparer.Ordinal).First());
+        var before = FolderBytes(recordsDirectory);
+
+        // A pending save written as plain JSON.
+        var id = "fedcba9876543210fedcba9876543210";
+        var guid = Guid.ParseExact(id, "N");
+        const string Changed = "{\"Id\":\"c1\",\"Name\":\"changed\",\"City\":\"x\",\"Code\":\"x\"}";
+        var target = new[] { "entities", entitySegment, "records", targetFile };
+        object manifest;
+        if (kind.EndsWith("delete", StringComparison.Ordinal))
+        {
+            manifest = kind == "delete"
+                ? new { journalId = guid, createdAt = DateTimeOffset.UtcNow, operations = new[] { new { action = "delete", target } } }
+                : new { manifestId = guid, createdAt = DateTimeOffset.UtcNow, targetPathSegments = target, payloadLength = 0, operation = 1 };
+        }
+        else if (kind == "write")
+        {
+            var staged = new[] { "_transactions", "staged", id, "0.json" };
+            WriteFile(directory, string.Join('/', staged), Changed);
+            manifest = new { journalId = guid, createdAt = DateTimeOffset.UtcNow, operations = new[] { new { action = "publish", target, staged } } };
+        }
+        else
+        {
+            var staged = new[] { "_transactions", "staged", id + ".jcs" };
+            WriteFile(directory, string.Join('/', staged), Changed);
+            manifest = new { manifestId = guid, createdAt = DateTimeOffset.UtcNow, targetPathSegments = target, payloadLength = Changed.Length, stagedPathSegments = staged, operation = 0 };
+        }
+
+        WriteFile(directory, $"_transactions/pending/{id}.json", JsonSerializer.Serialize(manifest));
+
+        await using (var context = new T.StoreContext(directory, configure))
+        {
+            context.Customers.Add(T.NewCustomer(3));
+            await context.SaveChangesAsync();
+        }
+
+        var after = FolderBytes(recordsDirectory);
+        foreach (var (file, hash) in before)
+            Assert.Equal(hash, after[file]);
+        Assert.False(File.Exists(Path.Combine(directory, "_transactions", "pending", id + ".json")));
+        Assert.True(File.Exists(Path.Combine(directory, "_transactions", "failed", id + ".json")));
+        await using var reader = new T.StoreContext(directory, configure);
+        Assert.Equal(3, (await reader.Database.ScanJsonColdStoreAsync<T.Customer>()).Count);
+    }
 }
