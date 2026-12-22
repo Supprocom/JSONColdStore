@@ -50,6 +50,22 @@ internal static class JsonColdStoreOwnedLoader
         IReadOnlyList<object> owners,
         CancellationToken cancellationToken)
     {
+        if (owners.Count == 0)
+            return;
+
+        // An owner read through its base type may be of a derived type with owned objects of its own.
+        foreach (var group in owners.GroupBy(owner => owner.GetType()).ToList())
+        {
+            var own = group.Key == descriptor.ClrType
+                ? descriptor
+                : model.Entities.FirstOrDefault(entity => !entity.IsSharedType && entity.ClrType == group.Key);
+            if (own is not null && !ReferenceEquals(own, descriptor))
+            {
+                await LoadAsync(store, model, own, group.ToList(), cancellationToken).ConfigureAwait(false);
+                owners = owners.Where(owner => owner.GetType() != group.Key).ToList();
+            }
+        }
+
         if (owners.Count == 0 || descriptor.OwnedNavigations.Count == 0)
             return;
 

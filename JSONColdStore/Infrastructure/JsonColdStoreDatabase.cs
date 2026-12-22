@@ -145,6 +145,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         }
 
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
+        entityStore.PendingDeletedRecordIds = pendingChanges.DeletedRecordIdsByEntity;
         await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
         // Keys that may share a record name: refused before anything is written.
         var keyedOperations = JsonColdStoreKeyCheck.Collect(entries, modelDescriptor);
@@ -308,14 +309,18 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             if (!IsInsert(write.Entry))
                 continue;
 
-            if (pendingChanges.DeletedRecordIdsByEntity.TryGetValue(write.Descriptor.EntityName, out var deleted)
-                && deleted.Contains(write.RecordId))
+            // The keys of all types of a hierarchy are one key space.
+            foreach (var type in entityStore.TypesOfHierarchy(write.Descriptor))
             {
-                continue;
-            }
+                if (pendingChanges.DeletedRecordIdsByEntity.TryGetValue(type.EntityName, out var deleted)
+                    && deleted.Contains(write.RecordId))
+                {
+                    continue;
+                }
 
-            if (entityStore.RecordExists(write.Descriptor, write.RecordId))
-                throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, write.Entry);
+                if (entityStore.RecordExists(type, write.RecordId))
+                    throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, write.Entry);
+            }
         }
     }
 
@@ -336,7 +341,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 var indexKey = index.CreateIndexKeyFromEntity(write.Entity, write.Entry);
                 var pendingKey = string.Join(
                     '\u001F',
-                    write.Descriptor.EntityName,
+                    index.DeclaringEntityName,
                     index.StorageName,
                     indexKey);
 

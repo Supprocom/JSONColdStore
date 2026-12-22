@@ -731,4 +731,71 @@ public sealed class JsonColdStoreOwnedTypeTests
             Directory.Delete(path, true);
         }
     }
+
+    public class HPart { public string? V { get; set; } }
+    public class HBase { public string Id { get; set; } = ""; public HPart? Own { get; set; } public List<HPart> Many { get; set; } = new(); }
+    public class HDerived : HBase { public HPart? Extra { get; set; } }
+    public sealed class HCtx(DbContextOptions options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder b)
+        {
+            b.Entity<HBase>(x =>
+            {
+                x.HasKey(y => y.Id);
+                x.OwnsOne(y => y.Own);
+                x.OwnsMany(y => y.Many, m => { m.WithOwner().HasForeignKey("OwnerId"); m.HasKey("OwnerId", "V"); });
+            });
+            b.Entity<HDerived>(x => x.OwnsOne(y => y.Extra));
+        }
+    }
+
+    [Fact]
+    public void OwnedObjectsOfABaseAndOfADerivedTypeAreLoadedThroughTheBaseType()
+    {
+        var memName = "h-" + Guid.NewGuid().ToString("N");
+        var path = Directory.CreateTempSubdirectory("jcs-h-").FullName;
+        try
+        {
+            HCtx OpenMem() => new(new DbContextOptionsBuilder().UseInMemoryDatabase(memName).Options);
+            HCtx OpenJcs() => new(new DbContextOptionsBuilder().UseJsonColdStoreDatabase(path, o => o.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans)).Options);
+            foreach (var open in new Func<HCtx>[] { OpenMem, OpenJcs })
+            {
+                using var c = open();
+                c.AddRange(
+                    new HBase { Id = "b1", Own = new HPart { V = "bo" }, Many = { new HPart { V = "m1" } } },
+                    new HDerived { Id = "d1", Own = new HPart { V = "do" }, Many = { new HPart { V = "m2" }, new HPart { V = "m3" } }, Extra = new HPart { V = "dx" } });
+                c.SaveChanges();
+            }
+
+            string ReadBase(Func<HCtx> open) { using var c = open(); return Render(c.Set<HBase>().AsNoTracking().OrderBy(x => x.Id).Select(x => new { x.Id, Own = x.Own!.V, Many = x.Many.Count }).ToList()); }
+            string ReadAll(Func<HCtx> open) { using var c = open(); return Render(c.Set<HBase>().OrderBy(x => x.Id).ToList()); }
+            Assert.Equal(ReadBase(OpenMem), ReadBase(OpenJcs));
+            Assert.Equal(ReadAll(OpenMem), ReadAll(OpenJcs));
+            foreach (var open in new Func<HCtx>[] { OpenMem, OpenJcs })
+            {
+                using var c = open();
+                var derived = (HDerived)c.Set<HBase>().Single(x => x.Id == "d1");
+                derived.Extra!.V = "dx2";
+                derived.Own!.V = "do2";
+                c.SaveChanges();
+            }
+
+            Assert.Equal(ReadAll(OpenMem), ReadAll(OpenJcs));
+            using (var c = OpenJcs())
+            {
+                c.Remove(c.Set<HBase>().Single(x => x.Id == "d1"));
+                c.SaveChanges();
+            }
+
+            using var check = OpenJcs();
+            Assert.Equal(new[] { "b1" }, check.Set<HBase>().AsNoTracking().Select(x => x.Id).ToArray());
+            Assert.DoesNotContain(
+                Directory.EnumerateFiles(path, "*.json", SearchOption.AllDirectories).Where(f => f.Contains("records")),
+                f => File.ReadAllText(f).Contains("d1"));
+        }
+        finally
+        {
+            Directory.Delete(path, true);
+        }
+    }
 }
