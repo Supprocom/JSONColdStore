@@ -9,36 +9,25 @@
     <Authors>mkn8rn</Authors>
     <PackageLicenseFile>PACKAGE-LICENSE.txt</PackageLicenseFile>
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
-    <PackageReleaseNotes>Make a copy of your store first: the first save with 0.2.2 converts it, and there's no way back.
-Update all programs that use a store together: 0.2.1 and earlier can't open it afterwards.
-Security: a store with an encryption key or an integrity key is converted to file format 3 by its first save, which binds each file to the store and its place and writes down what was saved.
+    <PackageReleaseNotes>0.2.2 is a security update. Please update. Make a copy of your store first: a store with an encryption or integrity key, or with value converters, is converted by its first save, and there's no way back.
+Update all programs that use a store together: 0.2.1 and earlier can't open a converted store, or one that holds a key under a new kind of name. Other plain stores stay readable by them.
+Security: a store with an encryption or integrity key moves to file format 3, which binds each file to the store and its place and writes down what was saved.
 Security: once a store is converted, set UseMinimumFileFormat(3): a store that is not fully in that format is then refused.
-Security: with RequireEncryptedStore, a model catalog or hash file that is not encrypted is refused.
-Security: EF Core value converters are now applied to stored values; values stored before are converted at the first save (which needs memory for all affected records), and the conversion stays even if that save's transaction is rolled back. Snapshots, quarantine and backups keep the old values readable.
-New: int, long and short keys are generated on add, a number is not given again, and items of OwnsMany no longer need a key of their own.
-New: concurrency tokens refuse a save over a record that changed since it was read, and row versions are generated.
-New: filters, orderings, projections and query filters that read related records are answered.
+Security: concurrency tokens and row versions had no effect. Now a save over a record that changed since it was read is refused.
+New: EF Core value converters (HasConversion) are applied, also to values stored before.
+New: int, long and short keys are generated on add, and items of OwnsMany no longer need a key of their own.
+New: queries that read related records, ExecuteUpdate over derived types, and OfType, is and casts that stopped before are answered.
+New: keys that have the same text or are too long for a file name are stored, where they were refused before.
 Changed: Update and Remove of a record that is not stored throw DbUpdateConcurrencyException.
-Changed: a save stops for a null in a required property, and for a value that would not come back from its record.
-Changed: a value that loses only private members is saved with a warning.
-Fixed: OfType, is, casts and ExecuteUpdate over derived types.
-Fixed: changes inside own classes and lists of them were not saved.
-Fixed: members of own classes without a public setter came back empty.
-Fixed: in queries, what is missing reads as null, as in EF Core.
-Fixed: Where, OrderBy, Distinct and paging after Skip or Take work on that page.
-Fixed: First and Take with an Include of a required reference could return too few rows.
+Changed: a save stops for a null in a required property and for a value that would not come back from its record; losing only private members is a warning.
+Fixed: changes inside own classes were not saved, and their members without a public setter came back empty.
+Fixed: queries with missing related values, and paging followed by further steps, now answer as EF Core does.
 Fixed: a unique value freed by a change can be taken by another record in the same save.
 Fixed: records changed by hand are found by queries and not overwritten by saves.
-Changed: keys that have the same text (a DateTime or TimeOnly that differs only in the part the text leaves out, byte[] keys, composite keys whose parts join alike, value types without a text of their own) are each stored and found. Before, the second one was refused, and in 0.2.0 it replaced the first.
-Changed: a key of any length is stored. Before, a key whose file name would be too long was refused.
-Stored records keep their file names, and a key whose text is exact keeps the name it had.
-A store that holds a new key name has format version 2, which 0.2.0 and 0.2.1 refuse.
-Verify lists record files whose names differ only in case (FileNamesDifferingOnlyInCase); Windows and macOS keep only one of each pair.
-A store that already holds one decimal, double, float or own-comparer key under two spellings stops with an error that names both files; move one of them out and rebuild the indexes.
-A decimal, double, float or own-comparer key that is not found under its own name is searched among the entity's record names; the list is read once per commit.
-RepairJsonColdStoreAsync(takeFilesAsTheyAre: true), off by default, keeps the files as they are when hashes.json or _heads.json is damaged or lost, or a single file was restored, and names what differed.
-Known limit: a record file added by hand under a name the library would not give it is found by queries and scans, but not by looking up its key.
-Known limit: when a program changes part of a list or object whose stored values its type can't read back, or changes one item of a complex collection in the same save that adds or removes another, the whole value is written anew, and what only the file held for the unchanged parts is lost. A type whose public properties can all be set doesn't have this.
+Changed: if one decimal, double, float or own-comparer key is stored under two spellings, an error names both files; move one out and rebuild the indexes.
+Repair: takeFilesAsTheyAre: true keeps the files as they are after hashes.json or _heads.json is lost or damaged, or a single file was restored.
+Known limit: a record file added by hand under another name than the library's is not found by its key.
+Known limit: changing part of a value whose type can't read it all back rewrites the whole value.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/Supprocom/JSONColdStore</RepositoryUrl>
