@@ -20,6 +20,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
     // them. While it exists the store was created but its seed rows were not written (a kill in between).
     private static readonly string[] SeedMarkerPath = ["_seed-pending.json"];
 
+    /// <summary>For tests: called after the creator decided whether the store is new, before it writes the marker.</summary>
+    internal static readonly AsyncLocal<Action?> AfterTheLookForTests = new();
+
     public JsonColdStoreDatabaseCreator(
         IDbContextOptions contextOptions,
         ICurrentDbContext currentDbContext,
@@ -146,8 +149,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
 
     /// <summary>
     /// Creates the store's files and, when this call is the one that creates the store, writes the model's
-    /// <c>HasData</c> rows in one save. <c>Created</c> is also true when an earlier call created the store but was
-    /// stopped before that save, so the rows are written now.
+    /// <c>HasData</c> rows in one save. Everything happens under one writer lock, so a second process either
+    /// finds the store complete or waits. <c>Created</c> is true for a store that was new to this call, and
+    /// for one whose creation was stopped before the seed save (the marker is still there).
     /// </summary>
     private async Task<(bool Existed, bool Created)> CreateAsync(CancellationToken cancellationToken)
     {
@@ -163,7 +167,13 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         var designModel = _currentDbContext.Context.GetService<IDesignTimeModel>().Model;
         var hasSeedData = designModel.GetEntityTypes().Any(entityType => entityType.GetSeedData().Any());
         var markerFilePath = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. SeedMarkerPath]);
-        if (!existed && hasSeedData)
+
+        using var writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(_options, cancellationToken).ConfigureAwait(false);
+
+        // New means the folder held no store at all: no store or model file, no record in either layout.
+        var brandNew = !File.Exists(markerFilePath) && HoldsNoStore();
+        AfterTheLookForTests.Value?.Invoke();
+        if (brandNew && hasSeedData)
         {
             await JsonColdStoreAtomicFileWriter.WriteAsync(
                 _options,
@@ -172,20 +182,48 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
                 cancellationToken).ConfigureAwait(false);
         }
 
-        await EnsureStoreFilesAsync(cancellationToken).ConfigureAwait(false);
+        // Opening the session finishes a seed save that was committed but not yet published, so the marker is
+        // looked at afterwards.
+        await EnsureStoreFilesAsync(writerLock, cancellationToken).ConfigureAwait(false);
 
-        var seedPending = hasSeedData && File.Exists(markerFilePath);
-        if (seedPending)
-            await SaveSeedDataAsync(designModel, cancellationToken).ConfigureAwait(false);
+        var markerPending = File.Exists(markerFilePath);
+        if (markerPending && hasSeedData)
+            await SaveSeedDataAsync(designModel, writerLock, cancellationToken).ConfigureAwait(false);
+        else if (markerPending)
+            File.Delete(markerFilePath);
 
-        return (existed, !existed || seedPending);
+        return (existed, brandNew || markerPending);
     }
 
-    private async Task EnsureStoreFilesAsync(CancellationToken cancellationToken)
+    private bool HoldsNoStore()
     {
-        await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+        var root = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory);
+        if (!Directory.Exists(root))
+            return true;
+
+        foreach (var name in new[] { JsonColdStoreCatalog.StoreFileName, JsonColdStoreModelCatalog.ModelFileName })
+        {
+            if (File.Exists(JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, name)))
+                return false;
+        }
+
+        foreach (var name in new[] { "entities", "_transactions", "_snapshots", "_quarantine" })
+        {
+            var directory = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, name);
+            if (Directory.Exists(directory) && Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).Any())
+                return false;
+        }
+
+        var legacyRecords = new JsonColdStoreLegacyRecordStore(_options);
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model);
+        return !modelDescriptor.Entities.Any(legacyRecords.HasAnyRecordFile);
+    }
+
+    private async Task EnsureStoreFilesAsync(JsonColdStoreDatabaseLock writerLock, CancellationToken cancellationToken)
+    {
+        await using var session = await JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(
             _options,
-            acquireWriterLock: true,
+            writerLock,
             cancellationToken).ConfigureAwait(false);
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
@@ -195,7 +233,10 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
 
     // As EF's in-memory provider does it: the rows come from the design-time model, go through a standalone
     // update adapter, and are saved by the provider's own save. That save also removes the marker.
-    private async Task SaveSeedDataAsync(IModel designModel, CancellationToken cancellationToken)
+    private async Task SaveSeedDataAsync(
+        IModel designModel,
+        JsonColdStoreDatabaseLock writerLock,
+        CancellationToken cancellationToken)
     {
         var adapter = _updateAdapterFactory.CreateStandalone(designModel);
         var entries = new List<IUpdateEntry>();
@@ -210,7 +251,7 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         }
 
         await ((JsonColdStoreDatabase)_database)
-            .SaveSeedAsync(entries, designModel, SeedMarkerPath, cancellationToken)
+            .SaveSeedAsync(entries, designModel, SeedMarkerPath, writerLock, cancellationToken)
             .ConfigureAwait(false);
     }
 

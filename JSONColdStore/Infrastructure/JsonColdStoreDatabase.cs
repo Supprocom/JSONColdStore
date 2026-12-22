@@ -82,14 +82,16 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         IList<IUpdateEntry> entries,
         IModel model,
         string[] markerPath,
+        JsonColdStoreDatabaseLock writerLock,
         CancellationToken cancellationToken) =>
-        SaveChangesInternalAsync(entries, cancellationToken, model, markerPath);
+        SaveChangesInternalAsync(entries, cancellationToken, model, markerPath, writerLock);
 
     private async Task<int> SaveChangesInternalAsync(
         IList<IUpdateEntry> entries,
         CancellationToken cancellationToken,
         IModel? model = null,
-        string[]? deleteWithSave = null)
+        string[]? deleteWithSave = null,
+        JsonColdStoreDatabaseLock? heldWriterLock = null)
     {
         if (entries.Count == 0 && deleteWithSave is null)
             return 0;
@@ -102,19 +104,24 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             return batch.Operations.Count;
         }
 
-        await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
-            _options,
-            acquireWriterLock: true,
-            cancellationToken);
-        if (deleteWithSave is not null
-            && !File.Exists(JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. deleteWithSave])))
-        {
-            // Another process wrote the seed rows between the creator's check and the writer lock.
-            return 0;
-        }
-
+        await using var session = heldWriterLock is null
+            ? await JsonColdStoreDatabaseSession.OpenAsync(_options, acquireWriterLock: true, cancellationToken)
+            : await JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(_options, heldWriterLock, cancellationToken);
         var journalBatch = new JsonColdStoreJournalBatch();
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, journalBatch);
+        if (deleteWithSave is not null)
+        {
+            // A seed row whose key is already stored (the app saved it itself after a stopped creation) stays
+            // as it is; only the missing rows are written.
+            entries = [.. entries.Where(entry =>
+            {
+                var descriptor = modelDescriptor.FindEntity(entry.EntityType);
+                return !entityStore.RecordExists(
+                    descriptor,
+                    descriptor.CreateRecordIdFromEntity(entry.ToEntityEntry().Entity, entry));
+            })];
+        }
+
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
         EnsureInsertedKeysAreNew(pendingChanges, entityStore);
         await ValidatePendingUniqueIndexesAsync(
