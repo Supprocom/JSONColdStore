@@ -137,12 +137,18 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             storeOptions,
             acquireWriterLock: true,
-            cancellationToken);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+                JsonColdStoreModelDescriptor.Create(context.Model)),
+            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
+        JsonColdStoreWriterOpenLog.Report(session, database);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context.Model));
 
-        return await entityStore.RebuildIndexesAsync<TEntity>(cancellationToken);
+        var rebuilt = await entityStore.RebuildIndexesAsync<TEntity>(cancellationToken);
+        session.Records.Journal.ThrowIfUnfinished();
+        return rebuilt;
     }
 
     /// <summary>
@@ -162,12 +168,18 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             storeOptions,
             acquireWriterLock: true,
-            cancellationToken);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+                JsonColdStoreModelDescriptor.Create(context.Model)),
+            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
+        JsonColdStoreWriterOpenLog.Report(session, database);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context.Model));
 
-        return await entityStore.RebuildIndexesAsync(cancellationToken);
+        var rebuilt = await entityStore.RebuildIndexesAsync(cancellationToken);
+        session.Records.Journal.ThrowIfUnfinished();
+        return rebuilt;
     }
 
     /// <summary>
@@ -231,27 +243,35 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         {
             Integrity = storeOptions.Integrity with
             {
-                VerifyOnRead = storeOptions.Integrity.EnableChecksums,
+                // Repair checks the checksums itself; the index rebuild after it must read records that carry none.
+                VerifyOnRead = false,
             },
         };
 
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             repairOptions,
             acquireWriterLock: true,
-            cancellationToken);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+                JsonColdStoreModelDescriptor.Create(context.Model)),
+            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
+        JsonColdStoreWriterOpenLog.Report(session, database);
 
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context.Model));
         var result = await session.Records.RepairAllRecordsAsync(cancellationToken);
-        var rebuiltIndexRecordCount = result.QuarantinedRecords > 0
-            ? await entityStore.RebuildIndexesAsync(cancellationToken)
-            : 0;
+        var rebuiltIndexRecordCount = await entityStore.RebuildIndexesAsync(cancellationToken);
+        session.Records.Journal.ThrowIfUnfinished();
 
         return new JsonColdStoreRepairResult(
             result.VerifiedRecords,
             result.QuarantinedRecords,
-            rebuiltIndexRecordCount);
+            rebuiltIndexRecordCount)
+        {
+            QuarantinedFiles = result.MovedFiles,
+            RecordsWithoutChecksum = result.WithoutChecksum,
+        };
     }
 
     /// <summary>
@@ -263,6 +283,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
     {
         ArgumentNullException.ThrowIfNull(database);
 
+        var context = database.GetService<ICurrentDbContext>().Context;
         var storeOptions = database.GetService<IDbContextOptions>()
             .FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
@@ -270,7 +291,11 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             storeOptions,
             acquireWriterLock: true,
-            cancellationToken);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+                JsonColdStoreModelDescriptor.Create(context.Model)),
+            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
+        JsonColdStoreWriterOpenLog.Report(session, database);
         var snapshots = new JsonColdStoreSnapshotStore(session.Options);
         return await snapshots.CreateSnapshotAsync(cancellationToken);
     }

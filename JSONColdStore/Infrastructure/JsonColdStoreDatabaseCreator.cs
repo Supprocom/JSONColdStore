@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -23,12 +24,16 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
     /// <summary>For tests: called after the creator decided whether the store is new, before it writes the marker.</summary>
     internal static readonly AsyncLocal<Action?> AfterTheLookForTests = new();
 
+    private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
+
     public JsonColdStoreDatabaseCreator(
         IDbContextOptions contextOptions,
         ICurrentDbContext currentDbContext,
         IDatabase database,
-        IUpdateAdapterFactory updateAdapterFactory)
+        IUpdateAdapterFactory updateAdapterFactory,
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
     {
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         ArgumentNullException.ThrowIfNull(contextOptions);
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
@@ -221,14 +226,18 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
 
     private async Task EnsureStoreFilesAsync(JsonColdStoreDatabaseLock writerLock, CancellationToken cancellationToken)
     {
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model);
         await using var session = await JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(
             _options,
             writerLock,
-            cancellationToken).ConfigureAwait(false);
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor),
+            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger)).ConfigureAwait(false);
+        JsonColdStoreWriterOpenLog.Report(session, _logger);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.ImportLegacyRecordsAsync(cancellationToken).ConfigureAwait(false);
+        JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
     }
 
     // As EF's in-memory provider does it: the rows come from the design-time model, go through a standalone

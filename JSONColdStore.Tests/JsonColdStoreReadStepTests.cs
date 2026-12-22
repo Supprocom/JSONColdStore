@@ -1,3 +1,4 @@
+using System.Text.Json;
 using JSONColdStore.Storage;
 
 namespace JSONColdStore.Tests;
@@ -69,6 +70,30 @@ public sealed class JsonColdStoreReadStepTests
         File.WriteAllText(Path.Combine(data, "2.txt"), "old");
         var options = new JsonColdStoreOptionsBuilder(root).UseFsyncOnWrite(false).Build();
         var manifest = Path.Combine(root, "_transactions", "pending", "save.json");
+
+        // The save at work is a real writer's: it holds the writer lock until its manifest is gone, and its
+        // manifest is a complete one that a replay could apply (the staged files hold the new values).
+        JsonColdStoreDatabaseLock? writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(options, CancellationToken.None);
+        var journalId = Guid.NewGuid();
+        var stagedDirectory = Path.Combine(root, "_transactions", "staged", journalId.ToString("N"));
+        Directory.CreateDirectory(stagedDirectory);
+        File.WriteAllText(Path.Combine(stagedDirectory, "0.txt"), "new");
+        File.WriteAllText(Path.Combine(stagedDirectory, "1.txt"), "new");
+        var manifestJson = JsonSerializer.Serialize(
+            new JsonColdStoreJournalManifest(
+                journalId,
+                DateTimeOffset.UtcNow,
+                [
+                    new JsonColdStoreJournalOperation(
+                        JsonColdStoreJournal.PublishAction,
+                        ["data", "1.txt"],
+                        ["_transactions", "staged", journalId.ToString("N"), "0.txt"]),
+                    new JsonColdStoreJournalOperation(
+                        JsonColdStoreJournal.PublishAction,
+                        ["data", "2.txt"],
+                        ["_transactions", "staged", journalId.ToString("N"), "1.txt"]),
+                ]),
+            JsonSerializerOptions.Web);
         var log = new List<string>();
         var performed = 0;
 
@@ -81,7 +106,7 @@ public sealed class JsonColdStoreReadStepTests
                 {
                     case 0:
                         Directory.CreateDirectory(Path.GetDirectoryName(manifest)!);
-                        File.WriteAllText(manifest, "{}");
+                        File.WriteAllText(manifest, manifestJson);
                         break;
                     case 1:
                         File.WriteAllText(Path.Combine(data, "1.txt"), "new");
@@ -94,6 +119,8 @@ public sealed class JsonColdStoreReadStepTests
                         break;
                     default:
                         File.Delete(manifest);
+                        writerLock?.Dispose();
+                        writerLock = null;
                         break;
                 }
             }
@@ -120,6 +147,7 @@ public sealed class JsonColdStoreReadStepTests
             },
             step => ReachPlace(step.ToString()),
             CancellationToken.None);
+        writerLock?.Dispose();
         return (result.first, result.second, log);
     }
 }

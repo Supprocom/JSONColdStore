@@ -17,7 +17,7 @@ Fixed: adding an entity whose key is already stored replaced the stored record. 
 Fixed: DbSet.Find and FindAsync read every record instead of looking up the key, so they failed under the default scan policy.
 Fixed: on Linux and macOS, a second process could open the store for writing at the same time. The writer lock is now exclusive, and a second writer waits for it.
 Fixed: record names with characters that Windows doesn't allow were accepted on Linux and macOS. They are now rejected on every platform.
-Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 3.1 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
+Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/Supprocom/JSONColdStore</RepositoryUrl>
     <PackageProjectUrl>https://github.com/Supprocom/JSONColdStore</PackageProjectUrl>
@@ -54,7 +54,7 @@ Security support until December 2031</PackageReleaseNotes>
       <_SupprocomPackageLicenseText>Commercial or AGPL-3.0
 
 This package is available under your choice of two licenses:
-- the Supprocom Commercial License 3.1, for businesses with a subscription (https://supprocom.mkn8rn.com/)%3B or
+- the Supprocom Commercial License 4.0, for businesses with a subscription (https://supprocom.mkn8rn.com/)%3B or
 - the GNU Affero General Public License, version 3 (AGPL-3.0).
 
 Both texts follow. For each version, the COMMERCIAL-LICENSE file in the project's GitHub repository at the commit this package was built from prevails over this copy.

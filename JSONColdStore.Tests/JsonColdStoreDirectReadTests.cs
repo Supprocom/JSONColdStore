@@ -11,12 +11,12 @@ public sealed class JsonColdStoreDirectReadTests
     {
         var root = NewDirectory();
         SeedStore(root);
-        await StagePartlyAppliedSaveAsync(root);
+        var writerLock = await StagePartlyAppliedSaveAsync(root);
 
         using var context = NewContext(root);
         var read = context.Database.ReadJsonColdStoreAsync<DirectAccount>(2);
         var readNew = context.Database.ReadJsonColdStoreAsync<DirectAccount>(3);
-        await FinishTheSaveSoonAsync(root);
+        await FinishTheSaveSoonAsync(root, writerLock);
 
         Assert.Null(await read);
         Assert.Equal("new", (await readNew)!.Name);
@@ -27,11 +27,11 @@ public sealed class JsonColdStoreDirectReadTests
     {
         var root = NewDirectory();
         SeedStore(root);
-        await StagePartlyAppliedSaveAsync(root);
+        var writerLock = await StagePartlyAppliedSaveAsync(root);
 
         using var context = NewContext(root);
         var scan = context.Database.ScanJsonColdStoreAsync<DirectAccount>();
-        await FinishTheSaveSoonAsync(root);
+        await FinishTheSaveSoonAsync(root, writerLock);
 
         Assert.Equal(["1=overwritten", "3=new"], (await scan).OrderBy(a => a.Id).Select(a => $"{a.Id}={a.Name}"));
     }
@@ -41,12 +41,12 @@ public sealed class JsonColdStoreDirectReadTests
     {
         var root = NewDirectory();
         SeedStore(root);
-        await StagePartlyAppliedSaveAsync(root);
+        var writerLock = await StagePartlyAppliedSaveAsync(root);
 
         using var context = NewContext(root);
         var gone = context.Database.ReadJsonColdStoreIndexAsync<DirectAccount>(nameof(DirectAccount.Name), "b");
         var added = context.Database.ReadJsonColdStoreIndexAsync<DirectAccount>(nameof(DirectAccount.Name), "new");
-        await FinishTheSaveSoonAsync(root);
+        await FinishTheSaveSoonAsync(root, writerLock);
 
         Assert.Empty(await gone);
         Assert.Equal([3], (await added).Select(a => a.Id));
@@ -57,11 +57,11 @@ public sealed class JsonColdStoreDirectReadTests
     {
         var root = NewDirectory();
         SeedStore(root);
-        await StagePartlyAppliedSaveAsync(root);
+        var writerLock = await StagePartlyAppliedSaveAsync(root);
 
         using var context = NewContext(root);
         var verify = context.Database.VerifyJsonColdStoreAsync();
-        await FinishTheSaveSoonAsync(root);
+        await FinishTheSaveSoonAsync(root, writerLock);
 
         Assert.Equal(2, (await verify).VerifiedRecords);
     }
@@ -113,7 +113,14 @@ public sealed class JsonColdStoreDirectReadTests
     }
 
     // The entry is committed and its first operations are applied; a writer is "still publishing".
-    private static async Task StagePartlyAppliedSaveAsync(string root)
+    /// <summary>Leaves a save half applied and returns the writer lock of its writer, who is still alive.</summary>
+    private static async Task<JsonColdStoreDatabaseLock> StagePartlyAppliedSaveAsync(string root)
+    {
+        await StagePartlyAppliedSaveCoreAsync(root);
+        return await JsonColdStoreDatabaseLock.AcquireAsync(OptionsFor(root));
+    }
+
+    private static async Task StagePartlyAppliedSaveCoreAsync(string root)
     {
         var options = OptionsFor(root);
         using var context = NewContext(root);
@@ -147,13 +154,17 @@ public sealed class JsonColdStoreDirectReadTests
     }
 
     // Opening a session with the writer lock completes the pending manifest, as a restarted writer would.
-    private static async Task FinishTheSaveSoonAsync(string root)
+    private static async Task FinishTheSaveSoonAsync(string root, JsonColdStoreDatabaseLock writerLock)
     {
         await Task.Delay(300);
         await Task.Run(async () =>
         {
-            await using var session = await JsonColdStoreDatabaseSession.OpenAsync(OptionsFor(root));
-            Assert.Equal(1, session.RecoveryResult.CompletedManifests);
+            // The writer finishes its own save while it still holds the lock; a reader never takes it from a live writer.
+            using (writerLock)
+            {
+                await using var session = await JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(OptionsFor(root), writerLock);
+                Assert.Equal(1, session.RecoveryResult.CompletedManifests);
+            }
         });
     }
 

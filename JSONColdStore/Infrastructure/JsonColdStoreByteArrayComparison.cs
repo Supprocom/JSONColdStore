@@ -1,0 +1,86 @@
+using System.Linq.Expressions;
+using System.Reflection;
+
+namespace JSONColdStore.Infrastructure;
+
+// C# compares two byte[] by reference, and List<byte[]>.Contains does too. EF Core compares them by
+// content, as does the InMemory provider, so a compiled filter, ordering or projection uses these.
+internal static class JsonColdStoreByteArrayComparison
+{
+    private static readonly MethodInfo EqualsMethod =
+        typeof(JsonColdStoreByteArrayComparison).GetMethod(nameof(ContentEquals), BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo ContainsMethod =
+        typeof(JsonColdStoreByteArrayComparison).GetMethod(nameof(ContainsContent), BindingFlags.NonPublic | BindingFlags.Static)!;
+
+    internal static bool ContentEquals(byte[]? left, byte[]? right) =>
+        ReferenceEquals(left, right)
+        || (left is not null && right is not null && left.AsSpan().SequenceEqual(right));
+
+    internal static bool ContainsContent(IEnumerable<byte[]?> values, byte[]? value)
+    {
+        foreach (var candidate in values)
+        {
+            if (ContentEquals(candidate, value))
+                return true;
+        }
+
+        return false;
+    }
+
+    internal static Expression Rewrite(Expression expression) =>
+        new Visitor().Visit(expression);
+
+    private sealed class Visitor : ExpressionVisitor
+    {
+        protected override Expression VisitBinary(BinaryExpression node)
+        {
+            if (node.NodeType is ExpressionType.Equal or ExpressionType.NotEqual
+                && node.Method is null
+                && (node.Left.Type == typeof(byte[]) || node.Right.Type == typeof(byte[])))
+            {
+                Expression equal = Expression.Call(
+                    EqualsMethod,
+                    AsBytes(Visit(node.Left)),
+                    AsBytes(Visit(node.Right)));
+                return node.NodeType == ExpressionType.Equal ? equal : Expression.Not(equal);
+            }
+
+            return base.VisitBinary(node);
+        }
+
+        protected override Expression VisitMethodCall(MethodCallExpression node)
+        {
+            if (node.Method.Name == nameof(Enumerable.Contains))
+            {
+                Expression? source = null;
+                Expression? item = null;
+                if (node.Object is null && node.Arguments.Count == 2)
+                {
+                    source = node.Arguments[0];
+                    item = node.Arguments[1];
+                }
+                else if (node.Object is not null && node.Arguments.Count == 1)
+                {
+                    source = node.Object;
+                    item = node.Arguments[0];
+                }
+
+                if (source is not null
+                    && item is not null
+                    && item.Type == typeof(byte[])
+                    && typeof(IEnumerable<byte[]>).IsAssignableFrom(source.Type))
+                {
+                    return Expression.Call(
+                        ContainsMethod,
+                        Expression.Convert(Visit(source), typeof(IEnumerable<byte[]?>)),
+                        AsBytes(Visit(item)));
+                }
+            }
+
+            return base.VisitMethodCall(node);
+        }
+
+        private static Expression AsBytes(Expression expression) =>
+            expression.Type == typeof(byte[]) ? expression : Expression.Convert(expression, typeof(byte[]));
+    }
+}

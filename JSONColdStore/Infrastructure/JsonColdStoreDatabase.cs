@@ -2,6 +2,7 @@ using System.Linq.Expressions;
 using System.Text.Json;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
@@ -19,12 +20,15 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
     private readonly JsonColdStoreOptions _options;
     private readonly JsonColdStoreTransactionManager _transactionManager;
+    private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
 
     public JsonColdStoreDatabase(
         IDbContextOptions contextOptions,
-        IDbContextTransactionManager transactionManager)
+        IDbContextTransactionManager transactionManager,
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
     {
         ArgumentNullException.ThrowIfNull(contextOptions);
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
         _transactionManager = transactionManager as JsonColdStoreTransactionManager
@@ -104,9 +108,21 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             return batch.Operations.Count;
         }
 
+        var legacyFolders = JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor);
         await using var session = heldWriterLock is null
-            ? await JsonColdStoreDatabaseSession.OpenAsync(_options, acquireWriterLock: true, cancellationToken)
-            : await JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(_options, heldWriterLock, cancellationToken);
+            ? await JsonColdStoreDatabaseSession.OpenAsync(
+                _options,
+                acquireWriterLock: true,
+                cancellationToken,
+                legacyFolders: legacyFolders,
+                onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger))
+            : await JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(
+                _options,
+                heldWriterLock,
+                cancellationToken,
+                legacyFolders: legacyFolders,
+                onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger));
+        JsonColdStoreWriterOpenLog.Report(session, _logger);
         var journalBatch = new JsonColdStoreJournalBatch();
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, journalBatch);
         if (deleteWithSave is not null)
@@ -123,6 +139,11 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         }
 
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
+        // Keys that may share a record name: refused before anything is written.
+        var keyedOperations = JsonColdStoreKeyCheck.Collect(entries, modelDescriptor);
+        var checkedOperations = JsonColdStoreKeyCheck.Select(keyedOperations, () => entityStore.FolderIgnoresCase).ToList();
+        JsonColdStoreKeyCheck.ThrowIfNameIsShared(checkedOperations);
+        await JsonColdStoreKeyCheck.EnsureStoredKeysAsync(entityStore, checkedOperations, cancellationToken);
         EnsureInsertedKeysAreNew(pendingChanges, entityStore);
         await ValidatePendingUniqueIndexesAsync(
             pendingChanges,
@@ -171,6 +192,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             journalBatch.Delete(deleteWithSave);
 
         await entityStore.CommitAsync(cancellationToken);
+        JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
         return saved;
     }
 
@@ -192,7 +214,12 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
             if (entry.EntityState == EntityState.Deleted)
             {
-                operations.Add(new JsonColdStoreTransactionalDelete(descriptor, recordId));
+                var deleteKey = JsonColdStoreKeyCheck.Create(descriptor, entity, entry, JsonColdStoreKeyedKind.Delete);
+                operations.Add(new JsonColdStoreTransactionalDelete(descriptor, recordId)
+                {
+                    KeyValues = deleteKey?.KeyValues,
+                    Entry = entry,
+                });
                 continue;
             }
 
@@ -206,12 +233,21 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                     index.Properties.Select(property => property.GetValue(entity, entry)).ToArray()))
                 .ToArray();
 
+            var writeKey = JsonColdStoreKeyCheck.Create(
+                descriptor,
+                entity,
+                entry,
+                entry.EntityState == EntityState.Added ? JsonColdStoreKeyedKind.Insert : JsonColdStoreKeyedKind.Update);
             operations.Add(new JsonColdStoreTransactionalWrite(
                 descriptor,
                 recordId,
                 payload,
                 indexValues,
-                IsInsert: entry.EntityState == EntityState.Added));
+                IsInsert: entry.EntityState == EntityState.Added)
+            {
+                KeyValues = writeKey?.KeyValues,
+                Entry = entry,
+            });
         }
 
         return new JsonColdStoreTransactionalSaveBatch(model, modelDescriptor, operations);

@@ -93,7 +93,8 @@ internal sealed class JsonColdStoreRecordStore
         batch.Delete(Path.GetRelativePath(root, absolutePath).Split(Path.DirectorySeparatorChar));
     }
 
-    private void StageSiblingDeletes(JsonColdStoreJournalBatch batch, string[] recordPath)
+    /// <summary>Adds the removal of every other file that can hold the same record, where it exists.</summary>
+    internal void StageSiblingDeletes(JsonColdStoreJournalBatch batch, string[] recordPath)
     {
         var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
@@ -348,10 +349,24 @@ internal sealed class JsonColdStoreRecordStore
                 VerifyOnRead = _options.Integrity.EnableChecksums,
             },
         };
-        var verifiedRecords = 0;
-        var quarantinedRecords = 0;
+        var withoutChecksumOptions = repairOptions with
+        {
+            Integrity = repairOptions.Integrity with { VerifyOnRead = false },
+        };
         var recordPaths = EnumerateCurrentRecordPathsForMaintenance(entitiesDirectory)
             .ToArray();
+
+        // First decide, then move: nothing is moved until every record has been looked at.
+        var verifiedRecords = 0;
+        // Damaged envelopes go to _quarantine/records, which UseQuarantine may delete after a time; what may be a
+        // person's work or a setting's doing (plain JSON, names, keyed checksums) goes to _quarantine/kept, which nothing deletes.
+        var toRecords = new List<string>();
+        var toKept = new List<string>();
+        var keyedChecksumFailures = new List<string>();
+        var keyedChecksumPasses = 0;
+        var tagFailures = new List<string>();
+        var anyRecordDecrypted = false;
+        var withoutChecksum = new List<string>();
 
         foreach (var recordPath in recordPaths)
         {
@@ -361,29 +376,139 @@ internal sealed class JsonColdStoreRecordStore
 
             if (!TryDecodeCurrentRecordIdForRepair(recordPath))
             {
-                quarantinedRecords++;
+                toKept.Add(recordPath);
                 continue;
             }
 
             var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
+            var isEnvelope = JsonColdStorePayloadCodec.IsEnvelope(payload);
+            var noChecksum = isEnvelope
+                && repairOptions.Integrity.VerifyOnRead
+                && !JsonColdStorePayloadCodec.HasChecksum(payload);
             try
             {
-                _ = DecodeRecordFile(string.Empty, recordPath, payload, repairOptions, quarantine: false);
+                _ = isEnvelope
+                    ? JsonColdStorePayloadCodec.Decode(payload, noChecksum ? withoutChecksumOptions : repairOptions)
+                    : DecodeRecordFile(string.Empty, recordPath, payload, repairOptions).Payload;
                 verifiedRecords++;
+                if (noChecksum)
+                    withoutChecksum.Add(recordPath);
+                else if (isEnvelope && repairOptions.Integrity.VerifyOnRead
+                    && JsonColdStorePayloadCodec.HasKeyedChecksum(payload))
+                    keyedChecksumPasses++;
+
+                if (isEnvelope && JsonColdStorePayloadCodec.IsEncryptedEnvelope(payload))
+                    anyRecordDecrypted = true;
             }
-            catch (InvalidDataException) when (JsonColdStoreRecordFiles.IsPlainPath(recordPath)
-                && !JsonColdStorePayloadCodec.IsEnvelope(payload))
+            catch (InvalidDataException ex)
+                when (JsonColdStorePayloadCodec.IsChecksumMismatch(ex, out var keyed) && keyed)
             {
-                // A plain file that does not parse is left in place for its owner to fix.
+                // With a keyed checksum, damage and "another key" look the same until all records are seen.
+                keyedChecksumFailures.Add(recordPath);
+            }
+            catch (System.Security.Cryptography.AuthenticationTagMismatchException)
+            {
+                tagFailures.Add(recordPath);
             }
             catch (InvalidDataException)
             {
-                QuarantineRecordPath(recordPath);
-                quarantinedRecords++;
+                (isEnvelope || !JsonColdStoreRecordFiles.IsPlainPath(recordPath) ? toRecords : toKept).Add(recordPath);
             }
         }
 
-        return new JsonColdStoreRecordRepairResult(verifiedRecords, quarantinedRecords);
+        // A save with the wrong key succeeds and leaves records that pass, so "none passes" is not enough:
+        // when no more records pass than fail, the key is the likelier cause than the damage.
+        // No record passes: one failing record is as likely a wrong key as damage, unless a file of the store itself
+        // (_store.json, _model.json) carries a keyed checksum that matches this key.
+        var refuse = keyedChecksumFailures.Count >= 2 && keyedChecksumPasses <= keyedChecksumFailures.Count;
+        if (!refuse && keyedChecksumFailures.Count >= 1 && keyedChecksumPasses == 0)
+            refuse = !await StoreFileProvesIntegrityKeyAsync(cancellationToken);
+
+        if (refuse)
+        {
+            throw new InvalidOperationException(
+                $"{keyedChecksumFailures.Count} of {keyedChecksumFailures.Count + keyedChecksumPasses} records don't match the integrity key. "
+                + "The store was probably written with another key. Nothing was changed. "
+                + "If the key is right, these records are damaged: restore them from a backup, or delete their files, then repair again. "
+                + "First files: " + string.Join(", ", keyedChecksumFailures.Take(5).Select(path => $"'{path}'")) + ".");
+        }
+
+        toKept.AddRange(keyedChecksumFailures);
+        if (tagFailures.Count > 0)
+        {
+            if (!anyRecordDecrypted && !await StoreFileProvesEncryptionKeyAsync(cancellationToken))
+            {
+                throw new InvalidOperationException(
+                    "No record and not the store's own file can be decrypted with this encryption key. Nothing was changed.");
+            }
+
+            toRecords.AddRange(tagFailures);
+        }
+
+        var movedFiles = new List<JsonColdStoreQuarantinedFile>();
+        foreach (var (recordPath, folder) in toRecords.Select(path => (path, "records"))
+            .Concat(toKept.Select(path => (path, "kept")))
+            .OrderBy(item => item.path, StringComparer.Ordinal))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var movedTo = MoveRecordToQuarantine(entitiesDirectory, recordPath, folder);
+            if (movedTo is not null)
+                movedFiles.Add(new JsonColdStoreQuarantinedFile(recordPath, movedTo));
+        }
+
+        PruneExpiredQuarantineFiles(Path.Combine(_options.DatabaseDirectory, "_quarantine", "records"));
+        return new JsonColdStoreRecordRepairResult(verifiedRecords, movedFiles.Count)
+        {
+            MovedFiles = movedFiles,
+            WithoutChecksum = withoutChecksum,
+        };
+    }
+
+    private async Task<bool> StoreFileProvesIntegrityKeyAsync(CancellationToken cancellationToken)
+    {
+        if (_options.Integrity.Key is not { } key)
+            return false;
+
+        foreach (var name in new[] { JsonColdStoreCatalog.StoreFileName, "_model.json" })
+        {
+            var file = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, name);
+            if (!File.Exists(file))
+                continue;
+
+            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken);
+            if (JsonColdStorePayloadCodec.MatchesKeyedIntegrity(bytes, key) == true)
+                return true;
+        }
+
+        return false;
+    }
+
+    private async Task<bool> StoreFileProvesEncryptionKeyAsync(CancellationToken cancellationToken)
+    {
+        if (_options.Encryption is null)
+            return false;
+
+        var storeFile = JsonColdStorePathValidator.GetSafeChildPath(
+            _options.DatabaseDirectory,
+            JsonColdStoreCatalog.StoreFileName);
+        if (!JsonColdStoreCatalog.StoreFileExists(storeFile))
+            return false;
+
+        var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, storeFile, cancellationToken);
+        if (!JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
+            return false;
+
+        try
+        {
+            _ = JsonColdStorePayloadCodec.Decode(
+                bytes,
+                _options with { Encryption = _options.Encryption with { KeyId = null } });
+            return true;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or System.Security.Cryptography.CryptographicException)
+        {
+            return false;
+        }
     }
 
     private static IEnumerable<string> EnumerateCurrentRecordPathsForMaintenance(string entitiesDirectory)
@@ -446,34 +571,36 @@ internal sealed class JsonColdStoreRecordStore
                     ex);
             }
 
-            QuarantineRecordPath(recordPath);
             throw;
         }
     }
 
     /// <summary>
     /// Turns a record file's bytes into the entity JSON. The content decides the decoder:
-    /// an envelope is decoded and a corrupt one is quarantined, anything else is read as
-    /// plain JSON text and a file that does not parse stays where it is.
+    /// an envelope is decoded, anything else is read as plain JSON text. Reading never moves
+    /// or changes a file; a file that cannot be read is reported with its path.
     /// </summary>
     private JsonColdStoreRecord DecodeRecordFile(
         string recordId,
         string recordPath,
         byte[] fileBytes,
-        JsonColdStoreOptions options,
-        bool quarantine = true)
+        JsonColdStoreOptions options)
     {
         if (JsonColdStorePayloadCodec.IsEnvelope(fileBytes))
         {
             try
             {
-                return new JsonColdStoreRecord(recordId, JsonColdStorePayloadCodec.Decode(fileBytes, options));
+                return new JsonColdStoreRecord(
+                    recordId,
+                    JsonColdStorePayloadCodec.Decode(fileBytes, options),
+                    EnvelopeFilePath: recordPath);
             }
-            catch (InvalidDataException)
+            catch (InvalidDataException ex) when (JsonColdStorePayloadCodec.IsChecksumMismatch(ex, out _))
             {
-                if (quarantine)
-                    QuarantineRecordPath(recordPath);
-                throw;
+                throw new InvalidDataException(
+                    $"Record file '{recordPath}': the payload checksum is invalid. The file is damaged, "
+                    + "or the store was written with another integrity key. Nothing was changed.",
+                    ex);
             }
         }
 
@@ -490,8 +617,6 @@ internal sealed class JsonColdStoreRecordStore
         catch (InvalidDataException) when (!JsonColdStoreRecordFiles.IsPlainPath(recordPath))
         {
             // A .jcs file promises an envelope, so content that is neither one nor JSON is corrupt.
-            if (quarantine)
-                QuarantineRecordPath(recordPath);
             throw;
         }
     }
@@ -507,7 +632,6 @@ internal sealed class JsonColdStoreRecordStore
         }
         catch (InvalidDataException)
         {
-            QuarantineRecordPath(recordPath);
             return false;
         }
     }
@@ -552,20 +676,35 @@ internal sealed class JsonColdStoreRecordStore
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            byte[] manifestBytes;
+            try
+            {
+                manifestBytes = await ExecuteReplayAsync(
+                    token => JsonColdStoreFileReader.ReadAllBytesAsync(_options, manifestPath, token),
+                    cancellationToken);
+            }
+            catch (Exception exception) when (IsTransientReplayException(exception))
+            {
+                throw new IOException(
+                    $"A save that already counted is waiting in '{manifestPath}' and can't be read: {exception.Message} "
+                    + "Nothing was changed. Usually another program holds the file, or the app has no permission to read it. "
+                    + "Once that's gone, start again: the save is then finished.",
+                    exception);
+            }
+
             JsonColdStoreWriteManifest? manifest;
             JsonColdStoreJournalManifest? journal;
             try
             {
-                var manifestBytes = await ExecuteReplayAsync(
-                    token => JsonColdStoreFileReader.ReadAllBytesAsync(_options, manifestPath, token),
-                    cancellationToken);
-                var manifestJson = _protectManifests
+                // The content decides: a store whose key was just added still holds plain manifests.
+                var manifestJson = _protectManifests && JsonColdStorePayloadCodec.IsEnvelope(manifestBytes)
                     ? JsonColdStorePayloadCodec.Decode(manifestBytes, _options)
                     : manifestBytes;
                 journal = JsonColdStoreJournal.TryReadManifest(manifestJson);
                 manifest = journal is null
                     ? JsonSerializer.Deserialize<JsonColdStoreWriteManifest>(manifestJson, ManifestJsonOptions)
                     : null;
+                ThrowIfIncomplete(manifestPath, journal, manifest);
             }
             catch (CryptographicException)
             {
@@ -581,7 +720,7 @@ internal sealed class JsonColdStoreRecordStore
             }
             catch
             {
-                await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                await SetAsideAsync(manifestPath, cancellationToken);
                 failed++;
                 continue;
             }
@@ -594,7 +733,7 @@ internal sealed class JsonColdStoreRecordStore
                 }
                 catch (InvalidDataException)
                 {
-                    await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                    await SetAsideAsync(manifestPath, cancellationToken);
                     await _eventLog.AppendAsync(
                         "manifest.failed",
                         manifestId: journal.JournalId,
@@ -615,7 +754,7 @@ internal sealed class JsonColdStoreRecordStore
 
             if (manifest is null)
             {
-                await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                await SetAsideAsync(manifestPath, cancellationToken);
                 failed++;
                 continue;
             }
@@ -666,7 +805,7 @@ internal sealed class JsonColdStoreRecordStore
                     break;
 
                 case JsonColdStoreManifestOperation.Write:
-                    await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                    await SetAsideAsync(manifestPath, cancellationToken);
                     await _eventLog.AppendAsync(
                         "manifest.failed",
                         manifestId: manifest.ManifestId,
@@ -694,7 +833,7 @@ internal sealed class JsonColdStoreRecordStore
                     break;
 
                 default:
-                    await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                    await SetAsideAsync(manifestPath, cancellationToken);
                     await _eventLog.AppendAsync(
                         "manifest.failed",
                         manifestId: manifest.ManifestId,
@@ -706,8 +845,39 @@ internal sealed class JsonColdStoreRecordStore
         }
 
         var deletedOrphanedStagedWrites = DeleteOrphanedStagedWrites(ReadPendingManifestIds());
+        if (failed > 0)
+        {
+            throw new InvalidDataException(
+                $"{failed} save(s) that already counted can't be finished, because their description is damaged. "
+                + $"Their files were kept in '{Path.Combine(_options.DatabaseDirectory, "_transactions", "failed")}'. "
+                + "Records of such a save can be old or new. The next start works again; "
+                + "check the records, then delete that folder to end this warning.");
+        }
+
         return new JsonColdStoreRecoveryResult(completed, failed, deletedOrphanedStagedWrites);
     }
+
+    /// <summary>A manifest that parses but lacks what a replay needs is as damaged as one that doesn't parse.</summary>
+    private static void ThrowIfIncomplete(
+        string manifestPath,
+        JsonColdStoreJournalManifest? journal,
+        JsonColdStoreWriteManifest? manifest)
+    {
+        var incomplete = journal is not null
+            ? journal.Operations is null
+                || !string.Equals(journal.JournalId.ToString("N"), Path.GetFileNameWithoutExtension(manifestPath), StringComparison.OrdinalIgnoreCase)
+                || journal.Operations.Any(operation => operation is null
+                    || !IsPath(operation.Target)
+                    || (operation.Action == JsonColdStoreJournal.PublishAction && !IsPath(operation.Staged)))
+            : manifest is not null
+                && (!IsPath(manifest.TargetPathSegments)
+                    || (manifest.StagedPathSegments is not null && !IsPath(manifest.StagedPathSegments)));
+        if (incomplete)
+            throw new InvalidDataException("The manifest lacks a field a replay needs.");
+    }
+
+    private static bool IsPath(string[]? segments) =>
+        segments is { Length: > 0 } && segments.All(segment => !string.IsNullOrEmpty(segment));
 
     private HashSet<Guid> ReadPendingManifestIds()
     {
@@ -993,23 +1163,54 @@ internal sealed class JsonColdStoreRecordStore
         DeleteFileIfExists(path);
     }
 
-    private Task MoveManifestToFailedAsync(string manifestPath, CancellationToken cancellationToken)
+    /// <summary>
+    /// Keeps a save that can't be finished: its staged files first, then its manifest, so that a
+    /// kill in between loses nothing and the next run finishes the move.
+    /// </summary>
+    private Task SetAsideAsync(string manifestPath, CancellationToken cancellationToken)
     {
         return ExecuteReplayAsync(
             _ =>
             {
-                MoveManifestToFailed(manifestPath);
+                SetAside(manifestPath);
                 return Task.CompletedTask;
             },
             cancellationToken);
     }
 
-    private void MoveManifestToFailed(string manifestPath)
+    private void SetAside(string manifestPath)
     {
         var failedDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
             _options.DatabaseDirectory,
             "_transactions",
             "failed");
+        var id = Path.GetFileNameWithoutExtension(manifestPath);
+        var keptDirectory = Path.Combine(failedDirectory, id);
+        JsonColdStoreFileGuard.ThrowIfReparsePoint(
+            keptDirectory,
+            "The failed manifest target cannot be a reparse point.");
+
+        if (RecoveryDirectoryExistsAndIsSafe("_transactions", "staged"))
+        {
+            var stagedDirectory = JsonColdStorePathValidator.GetSafeChildPath(
+                _options.DatabaseDirectory,
+                "_transactions",
+                "staged");
+            var stagedForSave = Path.Combine(stagedDirectory, id);
+            if (Directory.Exists(stagedForSave) && !JsonColdStoreDirectoryWalker.IsReparsePoint(stagedForSave))
+            {
+                Directory.Move(stagedForSave, keptDirectory);
+            }
+
+            // An old per-record manifest has one staged file named after it.
+            foreach (var stagedFile in Directory.EnumerateFiles(stagedDirectory)
+                         .Where(file => string.Equals(Path.GetFileNameWithoutExtension(file), id, StringComparison.Ordinal))
+                         .Where(file => !JsonColdStoreDirectoryWalker.IsReparsePoint(file)))
+            {
+                _ = Directory.CreateDirectory(keptDirectory);
+                File.Move(stagedFile, Path.Combine(keptDirectory, Path.GetFileName(stagedFile)), overwrite: true);
+            }
+        }
 
         var failedPath = Path.Combine(failedDirectory, Path.GetFileName(manifestPath));
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
@@ -1018,42 +1219,60 @@ internal sealed class JsonColdStoreRecordStore
         File.Move(manifestPath, failedPath, overwrite: true);
     }
 
-    private void QuarantineRecordPath(string recordPath)
+    /// <summary>
+    /// Moves a file that a repair found damaged into <c>_quarantine/&lt;folder&gt;/&lt;entity folder&gt;</c>. Returns its new path.
+    /// </summary>
+    private string? MoveRecordToQuarantine(string entitiesDirectory, string recordPath, string folder)
     {
         if (!_allowStorageMutations)
-            return;
+            return null;
 
         if (!File.Exists(recordPath))
-            return;
+            return null;
 
-        var quarantineDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
+        // The entity's folder is the first part of the path below entities/: the file's name alone does not say whose it is.
+        var entityFolder = Path.GetRelativePath(entitiesDirectory, recordPath)
+            .Split(Path.DirectorySeparatorChar)[0];
+        if (string.IsNullOrEmpty(entityFolder) || entityFolder == Path.GetFileName(recordPath))
+            entityFolder = "_none";
+
+        var keptDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
             _options.DatabaseDirectory,
             "_quarantine",
-            "records");
+            folder,
+            entityFolder);
 
         var quarantinedAt = DateTimeOffset.UtcNow;
-        var quarantineFileName =
+        var keptFileName =
             quarantinedAt.ToString("yyyyMMddHHmmssfffffff", CultureInfo.InvariantCulture)
             + "-"
             + Guid.NewGuid().ToString("N")
             + "-"
             + Path.GetFileName(recordPath);
-        var quarantinePath = Path.Combine(quarantineDirectory, quarantineFileName);
+        var keptPath = Path.Combine(keptDirectory, keptFileName);
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            quarantinePath,
+            keptPath,
             "The quarantine target cannot be a reparse point.");
-        File.Move(recordPath, quarantinePath, overwrite: false);
-        File.SetLastWriteTimeUtc(quarantinePath, quarantinedAt.UtcDateTime);
-        PruneExpiredQuarantineFiles(quarantineDirectory);
+        File.Move(recordPath, keptPath, overwrite: false);
+        File.SetLastWriteTimeUtc(keptPath, quarantinedAt.UtcDateTime);
+        return keptPath;
     }
 
     private void PruneExpiredQuarantineFiles(string quarantineDirectory)
     {
-        if (_options.Quarantine.Retention < TimeSpan.Zero)
+        if (_options.Quarantine.Retention < TimeSpan.Zero
+            || !Directory.Exists(quarantineDirectory)
+            || JsonColdStoreDirectoryWalker.IsReparsePoint(quarantineDirectory)
+            || JsonColdStoreDirectoryWalker.IsReparsePoint(Path.GetDirectoryName(quarantineDirectory)!))
             return;
 
         var cutoff = DateTimeOffset.UtcNow.Subtract(_options.Quarantine.Retention).UtcDateTime;
-        foreach (var file in Directory.EnumerateFiles(quarantineDirectory).Where(JsonColdStoreRecordFiles.IsRecordFileName))
+        // 0.2.0 wrote the files flat; from 0.2.1 they are in one folder per entity.
+        var files = Directory.EnumerateFiles(quarantineDirectory)
+            .Concat(Directory.EnumerateDirectories(quarantineDirectory)
+                .Where(directory => !JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
+                .SelectMany(directory => Directory.EnumerateFiles(directory)));
+        foreach (var file in files.Where(JsonColdStoreRecordFiles.IsRecordFileName).ToArray())
         {
             try
             {
@@ -1140,15 +1359,26 @@ internal sealed record JsonColdStoreRecoveryResult(
 
 /// <summary>
 /// A current record. <paramref name="PlainFilePath"/> is set when the record was read from
-/// a plain text file, so later conversion errors can name that file.
+/// a plain text file, so later conversion errors can name that file. <paramref name="EnvelopeFilePath"/>
+/// is set when it was read from an envelope: a plain file that was encrypted as it was can still
+/// hold hand-written or broken text, which the plain reader then reports by file name.
 /// </summary>
-internal sealed record JsonColdStoreRecord(string RecordId, byte[] Payload, string? PlainFilePath = null);
+internal sealed record JsonColdStoreRecord(
+    string RecordId,
+    byte[] Payload,
+    string? PlainFilePath = null,
+    string? EnvelopeFilePath = null);
 
 internal sealed record JsonColdStoreStartupValidationResult(int VerifiedRecords);
 
 internal sealed record JsonColdStoreRecordRepairResult(
     int VerifiedRecords,
-    int QuarantinedRecords);
+    int QuarantinedRecords)
+{
+    internal IReadOnlyList<JsonColdStoreQuarantinedFile> MovedFiles { get; init; } = [];
+
+    internal IReadOnlyList<string> WithoutChecksum { get; init; } = [];
+}
 
 internal enum JsonColdStoreManifestOperation
 {

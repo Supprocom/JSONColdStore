@@ -383,12 +383,15 @@ internal static class JsonColdStoreQueryExecutor
         if (plan.UpdateAssignments.Count == 0)
             throw Unsupported("ExecuteUpdate requires at least one SetProperty assignment.");
 
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context.Model);
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
                 options,
                 acquireWriterLock: true,
-                cancellationToken)
+                cancellationToken,
+                legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor),
+                onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(queryContext.Context))
             .ConfigureAwait(false);
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context.Model);
+        JsonColdStoreWriterOpenLog.Report(session, queryContext.Context);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             modelDescriptor,
@@ -449,6 +452,7 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
+        JsonColdStoreRecoveryLog.ReportUnfinished(session, queryContext.Context);
         return matched.Count;
     }
 
@@ -849,7 +853,7 @@ internal static class JsonColdStoreQueryExecutor
                 continue;
             }
 
-            var targetRecordId = targetDescriptor.CreateRecordId(targetKeyValue);
+            var targetRecordId = targetDescriptor.Key.CreateLookupKey(targetKeyValue);
             if (!relatedByRecordId.TryGetValue(targetRecordId, out var related))
             {
                 related = await entityStore.ReadEntityAsync(
@@ -896,6 +900,7 @@ internal static class JsonColdStoreQueryExecutor
 
         var targetFilter = filterResolver.Find(navigation.TargetClrType);
         var relatedBySourceRecordId = new Dictionary<string, List<object>>(StringComparer.Ordinal);
+        var namedKeys = new Dictionary<object, IReadOnlyList<object?>>(ReferenceEqualityComparer.Instance);
         await foreach (var targetEntity in entityStore.ScanEntitiesAsync(
                            targetDescriptor,
                            cancellationToken))
@@ -912,6 +917,10 @@ internal static class JsonColdStoreQueryExecutor
             var related = targetEntity;
             if (resolveTrackedEntities)
                 related = FindTrackedEntity(queryContext, targetDescriptor, related) ?? related;
+            // A record name is shared by different keys: remember which key the child names.
+            var childKeyValues = sourceDescriptor.Key.ToKeyValues(sourceKeyValue);
+            if (sourceDescriptor.Key.NeedsCheck(childKeyValues))
+                namedKeys[related] = childKeyValues;
 
             if (!relatedBySourceRecordId.TryGetValue(sourceRecordId, out var sourceRelatedEntities))
             {
@@ -936,6 +945,14 @@ internal static class JsonColdStoreQueryExecutor
             var sourceRecordId = sourceDescriptor.CreateRecordId(sourceKeyValue);
             if (!relatedBySourceRecordId.TryGetValue(sourceRecordId, out var sourceRelatedEntities))
                 sourceRelatedEntities = [];
+            else if (namedKeys.Count > 0)
+            {
+                var principalKeyValues = sourceDescriptor.Key.ToKeyValues(sourceKeyValue);
+                sourceRelatedEntities = sourceRelatedEntities
+                    .Where(child => !namedKeys.TryGetValue(child, out var named)
+                        || sourceDescriptor.Key.KeysEqual(named, principalKeyValues))
+                    .ToList();
+            }
 
             navigation.SetCollection(sourceEntity, sourceRelatedEntities);
             allRelatedEntities.AddRange(sourceRelatedEntities);
@@ -997,7 +1014,7 @@ internal static class JsonColdStoreQueryExecutor
                 if (targetKeyValue is null)
                     continue;
 
-                var targetRecordId = targetDescriptor.CreateRecordId(targetKeyValue);
+                var targetRecordId = targetDescriptor.Key.CreateLookupKey(targetKeyValue);
                 if (!seenTargetRecordIds.Add(targetRecordId))
                     continue;
 
@@ -1225,6 +1242,7 @@ internal static class JsonColdStoreQueryExecutor
 
         var body = new QueryParameterBindingVisitor(queryContext).Visit(expression.Body)
             ?? throw Unsupported("The LINQ expression body is not supported.");
+        body = JsonColdStoreByteArrayComparison.Rewrite(body);
         if (body.Type != typeof(TResult))
             body = Expression.Convert(body, typeof(TResult));
 
@@ -1575,13 +1593,23 @@ internal static class JsonColdStoreQueryExecutor
         LambdaExpression filter)
         where TEntity : class
     {
-        var seek = TryCreateSeek(queryContext, filter);
-        if (seek is not null)
+        // A property of a type of one's own is compared the way EF Core compares it (the property's value
+        // comparer: the type's Equals), not by reference and not by text.
+        if (TryCreateSeek(queryContext, filter) is { Value: { } value } seek
+            && !JsonColdStoreKeyDescriptor.ReadsBackExactly(value.GetType())
+            && typeof(TEntity).GetProperty(seek.PropertyName) is { } clrProperty
+            && queryContext.Context.Model.FindEntityType(typeof(TEntity))?.FindProperty(seek.PropertyName) is { } property)
         {
-            var property = typeof(TEntity).GetProperty(seek.PropertyName)
-                ?? throw Unsupported($"The LINQ query property '{seek.PropertyName}' is not mapped to a CLR property.");
+            var comparer = property.GetValueComparer();
+            if (!comparer.Equals(value, JsonColdStoreEntityRecordStore.ReadBack(value)))
+            {
+                throw Unsupported(
+                    $"A record can't be found by a value of type {value.GetType().Name}: stored, it is not read back as a value "
+                    + "that equals the one given. The type needs Equals (value equality, as EF Core compares keys) "
+                    + "and a public constructor or settable properties that restore its value from JSON.");
+            }
 
-            return entity => ValuesEqual(property.GetValue(entity), seek.Value);
+            return entity => comparer.Equals(clrProperty.GetValue(entity), value);
         }
 
         return CompileLambda<TEntity, bool>(queryContext, filter);
@@ -1642,25 +1670,14 @@ internal static class JsonColdStoreQueryExecutor
         return results;
     }
 
-    private static bool ValuesEqual(object? left, object? right)
-    {
-        if (Equals(left, right))
-            return true;
-
-        if (left is null || right is null)
-            return false;
-
-        return string.Equals(
-            Convert.ToString(left, CultureInfo.InvariantCulture),
-            Convert.ToString(right, CultureInfo.InvariantCulture),
-            StringComparison.Ordinal);
-    }
+    private static bool ValuesEqual(object? left, object? right) =>
+        JsonColdStoreValueComparer.ValuesEqual(left, right);
 
     private static bool CanUseSeek(
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreQuerySeek? seek)
     {
-        if (seek is null || seek.Value is null)
+        if (seek is null || seek.Value is null || seek.Value is byte[])
             return false;
 
         if (IsSinglePropertyKeySeek(descriptor, seek))
@@ -1675,7 +1692,7 @@ internal static class JsonColdStoreQueryExecutor
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreQueryContains? contains)
     {
-        if (contains is null)
+        if (contains is null || contains.Values.Any(value => value is byte[]))
             return false;
 
         if (IsSinglePropertyKeyContains(descriptor, contains))

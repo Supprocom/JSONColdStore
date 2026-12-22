@@ -58,6 +58,19 @@ internal sealed class JsonColdStoreLegacyRecordStore
         return LegacyRecordFileExists(descriptor, recordId);
     }
 
+    /// <summary>Whether the old layout holds a record of the entity that has not been imported yet.</summary>
+    internal bool EntityHasRecords(JsonColdStoreEntityDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (descriptor.IsSharedType)
+            return SharedRowsDocumentExists(descriptor);
+
+        var entityDirectory = GetEntityDirectory(descriptor);
+        return LegacyDirectoryExistsAndIsSafe(entityDirectory)
+            && Directory.EnumerateFiles(entityDirectory, "*.json").Any(file =>
+                JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName(Path.GetFileName(file), out _));
+    }
+
     internal async Task<byte[]> ReadRecordAsync(
         JsonColdStoreEntityDescriptor descriptor,
         string recordId,
@@ -465,6 +478,34 @@ internal sealed class JsonColdStoreLegacyRecordStore
         return StripUtf8Bom(plaintext);
     }
 
+    /// <summary>Whether the bytes are in the legacy encrypted layout: version byte, nonce, ciphertext, tag.</summary>
+    internal static bool IsEncrypted(ReadOnlySpan<byte> bytes) =>
+        bytes.Length >= MinimumEncryptedEnvelopeLength && bytes[0] == LegacyEnvelopeVersion;
+
+    /// <summary>The legacy encrypted layout of the bytes, which <see cref="Decode"/> reads back.</summary>
+    internal byte[] Encrypt(ReadOnlySpan<byte> plaintext)
+    {
+        var keyBytes = _options.Encryption!.Key.CopyBytes();
+        try
+        {
+            var output = new byte[1 + NonceLength + plaintext.Length + TagLength];
+            output[0] = LegacyEnvelopeVersion;
+            var nonce = output.AsSpan(1, NonceLength);
+            RandomNumberGenerator.Fill(nonce);
+            using var aes = new AesGcm(keyBytes, TagLength);
+            aes.Encrypt(
+                nonce,
+                plaintext,
+                output.AsSpan(1 + NonceLength, plaintext.Length),
+                output.AsSpan(output.Length - TagLength));
+            return output;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(keyBytes);
+        }
+    }
+
     private byte[] Decrypt(ReadOnlySpan<byte> envelope)
     {
         var keyBytes = _options.Encryption!.Key.CopyBytes();
@@ -604,6 +645,10 @@ internal sealed class JsonColdStoreLegacyRecordStore
         descriptor.IsSharedType
             ? descriptor.EntityName
             : descriptor.ClrType.Name;
+
+    /// <summary>The old-layout folders this reader would read for the model; the only ones a conversion may touch.</summary>
+    internal static string[] GetLegacyFolderNames(JsonColdStoreModelDescriptor model) =>
+        [.. model.Entities.Select(GetLegacyEntityDirectoryName).Distinct(StringComparer.Ordinal)];
 }
 
 internal sealed record JsonColdStoreLegacyRecord(string RecordId, byte[] Payload);
