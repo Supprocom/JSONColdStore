@@ -24,6 +24,10 @@ internal sealed class JsonColdStoreJournalBatch
     // The same names without case, for folders that ignore it.
     private ImmutableDictionary<string, ImmutableHashSet<string>> _recordNamesIgnoringCase =
         ImmutableDictionary<string, ImmutableHashSet<string>>.Empty;
+    // Held documents that are written after every other change.
+    private ImmutableSortedDictionary<string, (string[] Target, IJsonColdStoreBatchDocument Document)> _trailing =
+        ImmutableSortedDictionary.Create<string, (string[] Target, IJsonColdStoreBatchDocument Document)>(
+            StringComparer.Ordinal);
 
     /// <summary>
     /// With <paramref name="keepsDocuments"/>, as for a transaction, the hash and index documents are held parsed
@@ -39,7 +43,7 @@ internal sealed class JsonColdStoreJournalBatch
     /// </summary>
     internal bool ModelCatalogInLine { get; set; }
 
-    internal bool IsEmpty => _files.Count == 0;
+    internal bool IsEmpty => _files.Count == 0 && _trailing.Count == 0;
 
     /// <summary>The changes in the order they were first made. A held document's content is empty until <see cref="Materialize"/>.</summary>
     internal IReadOnlyList<JsonColdStoreJournalPlannedFile> Files => _files;
@@ -50,8 +54,18 @@ internal sealed class JsonColdStoreJournalBatch
         _documents = _documents.SetItem(Key(target), document);
     }
 
-    internal IJsonColdStoreBatchDocument? FindDocument(IReadOnlyList<string> target) =>
-        _documents.IsEmpty ? null : _documents.GetValueOrDefault(Key(target));
+    /// <summary>A held document that is written after every other change.</summary>
+    internal void StageTrailingDocument(string[] target, IJsonColdStoreBatchDocument document) =>
+        _trailing = _trailing.SetItem(Key(target), (target, document));
+
+    internal IJsonColdStoreBatchDocument? FindDocument(IReadOnlyList<string> target)
+    {
+        if (_documents.IsEmpty && _trailing.IsEmpty)
+            return null;
+
+        var key = Key(target);
+        return _trailing.TryGetValue(key, out var trailing) ? trailing.Document : _documents.GetValueOrDefault(key);
+    }
 
     /// <summary>Writes every held document into its place in the batch.</summary>
     internal void Materialize()
@@ -63,9 +77,14 @@ internal sealed class JsonColdStoreJournalBatch
         }
 
         _documents = _documents.Clear();
+        foreach (var (target, document) in _trailing.Values.ToArray())
+            Set(target, document.ToFileBytes());
+
+        _trailing = _trailing.Clear();
     }
 
-    internal void Stage(string[] target, byte[] content) => Set(target, content);
+    internal void Stage(string[] target, byte[] content, DateTime? lastWriteTimeUtc = null) =>
+        Set(target, content, lastWriteTimeUtc);
 
     internal void Delete(string[] target) => Set(target, null);
 
@@ -77,6 +96,7 @@ internal sealed class JsonColdStoreJournalBatch
         _recordNames = _recordNames.Clear();
         _recordNamesIgnoringCase = _recordNamesIgnoringCase.Clear();
         ModelCatalogInLine = false;
+        _trailing = _trailing.Clear();
     }
 
     /// <summary>A batch with the same changes, to stage a save into: kept only if the whole save succeeds.</summary>
@@ -87,6 +107,7 @@ internal sealed class JsonColdStoreJournalBatch
             _positions = _positions,
             _files = _files,
             _documents = _documents,
+            _trailing = _trailing,
             _recordNames = _recordNames,
             _recordNamesIgnoringCase = _recordNamesIgnoringCase,
             ModelCatalogInLine = ModelCatalogInLine,
@@ -99,6 +120,12 @@ internal sealed class JsonColdStoreJournalBatch
     /// </summary>
     internal bool TryGet(IReadOnlyList<string> target, out byte[]? content)
     {
+        if (_trailing.Count > 0 && _trailing.TryGetValue(Key(target), out var trailing))
+        {
+            content = trailing.Document.ToFileBytes();
+            return true;
+        }
+
         if (_positions.TryGetValue(Key(target), out var position))
         {
             content = _documents.TryGetValue(Key(target), out var document)
@@ -117,7 +144,7 @@ internal sealed class JsonColdStoreJournalBatch
     internal bool HoldsRecordNameIgnoringCase(string entityFolder, string name) =>
         _recordNamesIgnoringCase.GetValueOrDefault(entityFolder)?.Contains(name) == true;
 
-    private void Set(string[] target, byte[]? content)
+    private void Set(string[] target, byte[]? content, DateTime? lastWriteTimeUtc = null)
     {
         // Every step of every save passes here before anything is written. A name the file system can't hold
         // would be found only after the save counted, and the save could then never be finished.
@@ -141,7 +168,8 @@ internal sealed class JsonColdStoreJournalBatch
 
         var key = Key(target);
         _documents = _documents.Remove(key);
-        var file = new JsonColdStoreJournalPlannedFile(target, content);
+        _trailing = _trailing.Remove(key);
+        var file = new JsonColdStoreJournalPlannedFile(target, content, lastWriteTimeUtc);
         if (_positions.TryGetValue(key, out var position))
         {
             _files = _files.SetItem(position, file);
@@ -155,7 +183,7 @@ internal sealed class JsonColdStoreJournalBatch
     private static string Key(IReadOnlyList<string> target) => string.Join('/', target);
 }
 
-internal sealed record JsonColdStoreJournalPlannedFile(string[] Target, byte[]? Content);
+internal sealed record JsonColdStoreJournalPlannedFile(string[] Target, byte[]? Content, DateTime? LastWriteTimeUtc = null);
 
 /// <summary>A journal entry whose manifest is on disk: the save is decided but not yet published.</summary>
 internal sealed record JsonColdStoreJournalEntry(
@@ -295,6 +323,7 @@ internal sealed class JsonColdStoreJournal
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(batch);
+        batch.Materialize();
 
         var journalId = Guid.NewGuid();
         var operations = new List<JsonColdStoreJournalOperation>(batch.Files.Count);
@@ -316,7 +345,8 @@ internal sealed class JsonColdStoreJournal
                     _options,
                     stagedPath,
                     file.Content,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    file.LastWriteTimeUtc).ConfigureAwait(false);
                 operations.Add(new JsonColdStoreJournalOperation(
                     PublishAction,
                     file.Target,

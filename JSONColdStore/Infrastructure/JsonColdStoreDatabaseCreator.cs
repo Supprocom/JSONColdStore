@@ -111,6 +111,7 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
                 cancellationToken);
 
             cancellationToken.ThrowIfCancellationRequested();
+            JsonColdStoreRecordWatch.Forget(databaseDirectory);
             Directory.Delete(databaseDirectory, recursive: true);
         }
         finally

@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
@@ -545,6 +546,10 @@ internal static class JsonColdStoreQueryExecutor
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
         await entityStore.ConvertStoredValuesAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
+        await entityStore.AbsorbHandEditsAsync(
+                queryContext.Context.GetService<IDiagnosticsLogger<DbLoggerCategory.Infrastructure>>(),
+                cancellationToken)
+            .ConfigureAwait(false);
         var candidates = await ReadCandidatesAsync<TEntity>(
                 options,
                 queryContext,
@@ -649,7 +654,7 @@ internal static class JsonColdStoreQueryExecutor
 
         if (transaction is not null)
         {
-            transaction.Publish(updateBatch);
+            transaction.Publish(updateBatch, entityStore.Written);
             return matched.Count;
         }
 

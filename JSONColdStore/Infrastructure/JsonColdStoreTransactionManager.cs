@@ -156,6 +156,9 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
     private readonly JsonColdStoreDatabaseLock _writerLock;
     private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
     private JsonColdStoreDatabaseSession? _session;
+    private readonly List<(object Instance, string Hash)> _written = [];
+    // Plain stores: what each record file the commit will change held when the transaction first staged it.
+    private readonly Dictionary<string, (string[] Target, string? Hash)> _filesAsStaged = new(StringComparer.Ordinal);
     private JsonColdStoreModelDescriptor? _modelDescriptor;
     private IModel? _model;
     private bool _completed;
@@ -231,14 +234,48 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         Batch = new JsonColdStoreJournalBatch();
     }
 
-    internal void Publish(JsonColdStoreJournalBatch batch)
+    internal void Publish(JsonColdStoreJournalBatch batch, IEnumerable<(object Instance, string Hash)> written)
     {
         ThrowIfCompleted();
+        _written.AddRange(written);
+        if (_session is not null && JsonColdStoreEntityRecordStore.TracksHandEditsOf(_session))
+        {
+            foreach (var file in batch.Files.Where(file => JsonColdStoreRecordFiles.IsRecordPathSegments(file.Target)))
+            {
+                var key = string.Join('/', file.Target);
+                if (!_filesAsStaged.ContainsKey(key))
+                    _filesAsStaged[key] = (file.Target, HashOnDisk(file.Target));
+            }
+        }
+
         Batch = batch;
         if (_session is not null)
         {
             _session.Records.Overlay = batch;
             _session.LegacyRecords.Overlay = batch;
+        }
+    }
+
+    private string? HashOnDisk(string[] target)
+    {
+        var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. target]);
+        return JsonColdStoreFileSystem.FileExists(path)
+            ? JsonColdStoreHashStore.ComputeHash(JsonColdStoreFileReader.ReadAllBytesShared(path))
+            : null;
+    }
+
+    // The writer lock doesn't stop a hand edit while the transaction is open: the commit must not erase one.
+    private void ThrowIfEditedSinceStaged()
+    {
+        var edited = _filesAsStaged.Values
+            .Where(file => HashOnDisk(file.Target) != file.Hash)
+            .Select(file => $"'{string.Join('/', file.Target)}'")
+            .ToArray();
+        if (edited.Length > 0)
+        {
+            throw new DbUpdateConcurrencyException(
+                "JSONColdStore record files were changed by hand while the transaction was open: "
+                + string.Join(", ", edited) + ". Nothing of the transaction was saved.");
         }
     }
 
@@ -263,8 +300,12 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         {
             if (_session is not null && !Batch.IsEmpty)
             {
+                ThrowIfEditedSinceStaged();
                 var entityStore = new JsonColdStoreEntityRecordStore(_session, _modelDescriptor!, Batch);
                 await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
+                foreach (var (instance, hash) in _written)
+                    JsonColdStoreReadState.Remember(instance, hash);
+
                 JsonColdStoreRecoveryLog.ReportUnfinished(_session, _logger);
             }
 

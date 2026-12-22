@@ -287,6 +287,14 @@ internal sealed class JsonColdStoreEncryptionConversion
             return 0;
         }
 
+        // The stamps of a plain store name its records by their keys, and an encrypted store has no use for them.
+        var stampsPath = Path.Combine(entityDirectory, "stamps.json");
+        if (JsonColdStoreFileSystem.FileExists(stampsPath))
+        {
+            JsonColdStoreFileGuard.ThrowIfReparsePoint(stampsPath, "The JSONColdStore stamp document cannot be a reparse point.");
+            File.Delete(stampsPath);
+        }
+
         // An interrupted conversion may be finished with RequireEncryptedStore on: the hash files still to be
         // converted are plain.
         var hashStore = new JsonColdStoreHashStore(

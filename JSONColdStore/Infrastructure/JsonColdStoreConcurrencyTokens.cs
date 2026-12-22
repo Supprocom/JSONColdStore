@@ -8,7 +8,8 @@ namespace JSONColdStore.Infrastructure;
 
 // A save that changes or deletes a record is refused when the record isn't stored, and, for a type with
 // concurrency tokens (IsConcurrencyToken, IsRowVersion), when the stored record no longer has the token values
-// that the context read.
+// that the context read. In a plain store a save is also refused, with or without tokens, when somebody changed the
+// record's file by hand since the context read it.
 internal static class JsonColdStoreConcurrencyTokens
 {
     // IsRowVersion: the provider gives the property a new value at every save.
@@ -42,8 +43,18 @@ internal static class JsonColdStoreConcurrencyTokens
 
             var tokens = read.EntityType.GetFlattenedProperties().Where(property => property.IsConcurrencyToken).ToArray();
             var descriptor = modelDescriptor.FindEntity(read.EntityType);
-            var key = descriptor.Key.GetKeyValues(read.ToEntityEntry().Entity, read);
-            if (tokens.Length == 0)
+            var instance = read.ToEntityEntry().Entity;
+            var key = descriptor.Key.GetKeyValues(instance, read);
+            var handEdited = entityStore.TracksHandEdits
+                && JsonColdStoreReadState.TryGet(instance, out var readHash)
+                && await entityStore.IsChangedByHandSinceAsync(
+                        descriptor,
+                        key,
+                        readHash!,
+                        entry.EntityState == EntityState.Deleted,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            if (tokens.Length == 0 && !handEdited)
             {
                 // Only that it is there: a record that can't be read can still be replaced or removed.
                 if (await entityStore.IsStoredAsync(descriptor, key, cancellationToken)
@@ -58,13 +69,26 @@ internal static class JsonColdStoreConcurrencyTokens
                 continue;
             }
 
-            var record = await entityStore.ReadOwnEntityAsync(
-                    descriptor,
-                    key.Length == 1 ? key[0]! : key,
-                    cancellationToken)
-                .ConfigureAwait(false);
+            object? record;
+            try
+            {
+                record = await entityStore.ReadOwnEntityAsync(
+                        descriptor,
+                        key.Length == 1 ? key[0]! : key,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (InvalidDataException) when (handEdited)
+            {
+                record = null;
+            }
+
+            // A hand edit that left every value as this context has it (only the layout changed, or the context
+            // read the values again) loses nothing.
             if (record is not null
-                && tokens.All(token => Unchanged(descriptor, record, token, read.GetOriginalValue(token))))
+                && tokens.All(token => Unchanged(descriptor, record, token, read.GetOriginalValue(token)))
+                && (!handEdited || read.EntityType.GetFlattenedProperties()
+                    .All(property => Unchanged(descriptor, record, property, read.GetOriginalValue(property)))))
             {
                 records[entry] = record;
                 continue;

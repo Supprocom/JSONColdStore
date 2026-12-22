@@ -164,6 +164,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         var checkedOperations = JsonColdStoreKeyCheck.Select(keyedOperations, () => entityStore.FolderIgnoresCase).ToList();
         foreach (var operation in checkedOperations)
             JsonColdStoreKeyCheck.ThrowIfRecordCannotTellTheKey(operation);
+        // Before anything of this save is staged: indexes, hashes and stamps of records changed by hand.
+        await entityStore.AbsorbHandEditsAsync(_logger, cancellationToken);
         var pendingChanges = await CreatePendingChangesAsync(entries, modelDescriptor, entityStore, cancellationToken);
         await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
         var replacedRecordIds = pendingChanges.ReplacedRecordIdsByEntity();
@@ -214,7 +216,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
         if (transaction is not null)
         {
-            transaction.Publish(journalBatch);
+            transaction.Publish(journalBatch, entityStore.Written);
             return saved;
         }
 
@@ -222,6 +224,9 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             journalBatch.Delete(deleteWithSave);
 
         await entityStore.CommitAsync(cancellationToken);
+        foreach (var (instance, hash) in entityStore.Written)
+            JsonColdStoreReadState.Remember(instance, hash);
+
         JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
         return saved;
     }
