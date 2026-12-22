@@ -104,7 +104,7 @@ internal static class JsonColdStoreConcurrencyTokens
         }
 
         var next = numbered
-            ? await JsonColdStoreRowVersions.IssueAsync(options, seen, cancellationToken).ConfigureAwait(false)
+            ? await JsonColdStoreCounters.IssueRowVersionAsync(options, seen, cancellationToken).ConfigureAwait(false)
             : 0UL;
         foreach (var (entry, property) in generated)
             entry.SetStoreGeneratedValue(property, Version(property.ClrType, next));
@@ -127,7 +127,7 @@ internal static class JsonColdStoreConcurrencyTokens
             ThrowIfNotSupported(property.ClrType);
 
         var seen = entities.Max(entity => versions.Max(property => NumberOf(property.GetValue(entity))));
-        var next = await JsonColdStoreRowVersions.IssueAsync(options, seen, cancellationToken).ConfigureAwait(false);
+        var next = await JsonColdStoreCounters.IssueRowVersionAsync(options, seen, cancellationToken).ConfigureAwait(false);
         foreach (var entity in entities)
         {
             foreach (var property in versions)

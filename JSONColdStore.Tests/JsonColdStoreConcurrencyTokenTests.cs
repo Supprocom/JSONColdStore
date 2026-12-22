@@ -1,3 +1,4 @@
+using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
@@ -305,6 +306,52 @@ public sealed class JsonColdStoreConcurrencyTokenTests
         Assert.Throws<DbUpdateConcurrencyException>(() => holder.SaveChanges());
     }
 
+    [Fact]
+    public async Task ARestoredSnapshotDoesNotGiveARowVersionASecondTime()
+    {
+        var directory = NewDirectory();
+        TokenTestContext Store(string folder) => new(folder, inMemory: false);
+        using var writer = Store(directory);
+        var row = new Versioned { Id = 10, Text = "before the snapshot" };
+        writer.Add(row);
+        writer.SaveChanges();
+        var snapshot = await writer.Database.CreateJsonColdStoreSnapshotAsync();
+        row.Text = "after the snapshot";
+        writer.SaveChanges();
+
+        // Restored: the snapshot's folder is the store.
+        var restored = NewDirectory();
+        foreach (var file in Directory.EnumerateFiles(snapshot.SnapshotDirectory, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(restored, Path.GetRelativePath(snapshot.SnapshotDirectory, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target);
+        }
+
+        using var after = Store(restored);
+        var again = after.Set<Versioned>().Find(10)!;
+        again.Text = "after the restore";
+        after.SaveChanges();
+
+        Assert.True(again.Unsigned > row.Unsigned);
+    }
+
+    [Fact]
+    public async Task ARowVersionKeepsTheOtherCountersOfTheFile()
+    {
+        var store = Seeded(inMemory: false);
+        using var context = store();
+        var options = new JsonColdStoreOptions { DatabaseDirectory = context.Folder };
+        await JsonColdStoreCounters.WriteAsync(options, new Dictionary<string, ulong> { ["key:Other"] = 7 }, default);
+
+        context.Add(new Versioned { Id = 10, Text = "new" });
+        context.SaveChanges();
+
+        var counters = await JsonColdStoreCounters.ReadAsync(options, default);
+        Assert.Equal(7UL, counters["key:Other"]);
+        Assert.True(counters["rowversion"] > 0);
+    }
+
     private static string NewDirectory() =>
         Path.Combine(Path.GetTempPath(), "jsoncoldstore-tests", "tokens-" + Guid.NewGuid().ToString("N"));
 
@@ -389,6 +436,8 @@ public sealed class JsonColdStoreConcurrencyTokenTests
     private sealed class TokenTestContext(string directory, bool inMemory, bool ownServices = false) : DbContext
     {
         public DbSet<Note> Notes => Set<Note>();
+
+        public string Folder => directory;
 
         protected override void OnConfiguring(DbContextOptionsBuilder options)
         {

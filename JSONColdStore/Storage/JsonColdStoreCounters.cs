@@ -1,0 +1,61 @@
+using System.Text.Json;
+
+namespace JSONColdStore.Storage;
+
+/// <summary>
+/// The numbers of the store that may not be given twice, by name, in <c>_transactions/counters.json</c>: the row
+/// versions under <c>rowversion</c> (one rising sequence for the whole store), and whatever else needs the highest
+/// number ever given, whose entries are kept as they are. A number is written before the save that uses it and is
+/// never rolled back. The file is not part of the journal, so recovery leaves it alone; a snapshot holds a copy of
+/// it; it is not encrypted, as it holds numbers and type names that the folder names show anyway. The writer lock
+/// must be held from the read to the write.
+/// </summary>
+internal static class JsonColdStoreCounters
+{
+    private const string FileName = "counters.json";
+    private const string RowVersion = "rowversion";
+
+    /// <summary>All counters; empty without a file. A file that can't be read is an error, never a start from 0.</summary>
+    internal static async Task<Dictionary<string, ulong>> ReadAsync(
+        JsonColdStoreOptions options,
+        CancellationToken cancellationToken)
+    {
+        var path = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, "_transactions", FileName);
+        if (!File.Exists(path))
+            return new Dictionary<string, ulong>(StringComparer.Ordinal);
+
+        var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(options, path, cancellationToken)
+            .ConfigureAwait(false);
+        return JsonSerializer.Deserialize<Dictionary<string, ulong>>(bytes)
+            ?? throw new InvalidDataException($"The JSONColdStore counter file '{path}' holds no counters.");
+    }
+
+    /// <summary>Replaces the file, so <paramref name="counters"/> must be all of them, as read and then raised.</summary>
+    internal static Task WriteAsync(
+        JsonColdStoreOptions options,
+        IReadOnlyDictionary<string, ulong> counters,
+        CancellationToken cancellationToken) =>
+        JsonColdStoreAtomicFileWriter.WriteAsync(
+            options,
+            ["_transactions", FileName],
+            JsonSerializer.SerializeToUtf8Bytes(counters),
+            cancellationToken);
+
+    /// <summary>
+    /// A row version number above every number issued before and above <paramref name="seen"/>. It is also at least
+    /// the present time in ticks: a restored snapshot brings back an older counter, and the records that got a
+    /// number since then may be gone with it.
+    /// </summary>
+    internal static async Task<ulong> IssueRowVersionAsync(
+        JsonColdStoreOptions options,
+        ulong seen,
+        CancellationToken cancellationToken)
+    {
+        var counters = await ReadAsync(options, cancellationToken).ConfigureAwait(false);
+        var above = checked(Math.Max(counters.GetValueOrDefault(RowVersion), seen) + 1);
+        var next = Math.Max(above, (ulong)DateTime.UtcNow.Ticks);
+        counters[RowVersion] = next;
+        await WriteAsync(options, counters, cancellationToken).ConfigureAwait(false);
+        return next;
+    }
+}
