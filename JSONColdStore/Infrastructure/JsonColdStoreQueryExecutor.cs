@@ -249,6 +249,12 @@ internal static class JsonColdStoreQueryExecutor
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
+        if (ShouldLoadIncludes(entityDescriptor, plan))
+        {
+            new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters)
+                .CheckJoinFilters(typeof(TEntity), plan.Includes);
+        }
+
         var candidates = await ReadCandidatesAsync<TEntity>(
                 options,
                 queryContext,
@@ -2723,7 +2729,9 @@ internal static class JsonColdStoreQueryFilterBinder
                 var lambda = filter.Expression
                     ?? throw new InvalidOperationException("The query filter has no expression.");
                 // A shared-type join record is a dictionary without navigations: all it holds is stored.
-                if (!type.IsPropertyBag)
+                if (type.IsPropertyBag)
+                    new SharedJoinCheck(lambda.Parameters[0], type).Visit(lambda.Body);
+                else
                     new StoredPropertyCheck(lambda.Parameters[0], type).Visit(lambda.Body);
                 var body = new Binder(lambda.Parameters[0], entity, queryContext.Context).Visit(lambda.Body)!;
                 yield return JsonColdStoreQueryNormalizer.Normalize(body, queryContext.Context.Model);
@@ -2804,6 +2812,30 @@ internal static class JsonColdStoreQueryFilterBinder
                 + "A query filter can only read stored properties of its own entity.");
     }
 
+    // EF.Property has no member to read on a dictionary, so it would fail when the filter runs.
+    private sealed class SharedJoinCheck(ParameterExpression parameter, IEntityType entityType)
+        : ExpressionVisitor
+    {
+        protected override Expression VisitMethodCall(MethodCallExpression node)
+        {
+            if (!JsonColdStoreQueryNormalizer.IsEfProperty(node))
+                return base.VisitMethodCall(node);
+
+            var record = node.Arguments[0];
+            while (record is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.TypeAs } converted)
+                record = converted.Operand;
+
+            if (record != parameter)
+                return base.VisitMethodCall(node);
+
+            var name = node.Arguments[1] is ConstantExpression { Value: string written } ? written : "Name";
+            throw new NotSupportedException(
+                "JSONColdStore EF provider support is incomplete: "
+                + $"The query filter of '{entityType.DisplayName()}' reads '{name}' with EF.Property, which is "
+                + $"not supported for a Dictionary join. Write j[\"{name}\"] instead.");
+        }
+    }
+
     private sealed class Binder(ParameterExpression parameter, Expression entity, DbContext context)
         : ExpressionVisitor
     {
@@ -2873,6 +2905,39 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
         }
 
         return false;
+    }
+
+    // A Dictionary join's filter that can't be evaluated is refused before anything is read.
+    internal void CheckJoinFilters(Type rootClrType, IEnumerable<JsonColdStoreQueryInclude> includes)
+    {
+        foreach (var include in includes)
+        {
+            var type = queryContext.Context.Model.FindEntityType(rootClrType);
+            foreach (var name in include.NavigationPath)
+            {
+                if (type is null)
+                    break;
+
+                if (type.FindNavigation(name) is { } navigation)
+                {
+                    type = navigation.TargetEntityType;
+                    continue;
+                }
+
+                var skip = type.FindSkipNavigation(name);
+                if (skip?.JoinEntityType is { IsPropertyBag: true } join)
+                {
+                    _ = JsonColdStoreQueryFilterBinder.CreateBodies(
+                            queryContext,
+                            join,
+                            ignoredFilters,
+                            Expression.Parameter(join.ClrType))
+                        .Count();
+                }
+
+                type = skip?.TargetEntityType;
+            }
+        }
     }
 
     internal bool IsRequiredReference(Type sourceClrType, string navigationName) =>
