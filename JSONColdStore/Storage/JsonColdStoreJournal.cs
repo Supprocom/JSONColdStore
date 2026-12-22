@@ -477,6 +477,9 @@ internal sealed class JsonColdStoreJournal
             try
             {
                 var bytes = JsonColdStoreFileReader.ReadAllBytesShared(hashesPath);
+                // A hashes.json step that is gone leaves the old file, which a conversion under way may still have plain.
+                if (hashesLook.State != PublishState.Missing)
+                    JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "hash", hashesPath);
                 var json = JsonColdStorePayloadCodec.IsEnvelope(bytes) ? JsonColdStorePayloadCodec.Decode(bytes, _options) : bytes;
                 var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
                 var recordId = JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(look.TargetPath));

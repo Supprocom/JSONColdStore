@@ -108,6 +108,7 @@ internal sealed class JsonColdStoreModelCatalog
             _options,
             [ModelFileName],
             cancellationToken);
+        JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "model catalog", GetModelFilePath());
         var json = DecodeDocument(bytes);
         var document = JsonSerializer.Deserialize<JsonColdStoreModelDocument>(
             json,
