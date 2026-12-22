@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Collections;
+using System.Collections.Immutable;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Globalization;
@@ -735,7 +736,19 @@ internal static class JsonColdStoreQueryExecutor
                     ?? descriptor.FindCollectionNavigation(level.Key)?.PropertyInfo
                     ?? descriptor.FindSkipCollectionNavigation(level.Key)?.PropertyInfo;
                 if (property is null)
+                {
+                    // A navigation that is only a field is not loaded, so the query would read it empty.
+                    var type = queryContext.Context.Model.FindEntityType(group.Key);
+                    if (type?.FindNavigation(level.Key) is { PropertyInfo: null, ForeignKey.IsOwnership: false }
+                        || type?.FindSkipNavigation(level.Key) is { PropertyInfo: null })
+                    {
+                        throw Unsupported(
+                            $"The navigation '{level.Key}' of '{descriptor.EntityName}' is a field. Related records "
+                            + "are only loaded into a property.");
+                    }
+
                     continue;
+                }
 
                 var loaded = new List<JsonColdStoreMaterializedEntity>();
                 await LoadIncludePathAsync(
@@ -1270,16 +1283,31 @@ internal static class JsonColdStoreQueryExecutor
 
         foreach (var source in sourceEntities)
         {
-            if (KeepsNavigations(queryContext, source, resolveTrackedEntities)
-                || collectionProperty.GetValue(source) is not IList list)
-            {
+            if (KeepsNavigations(queryContext, source, resolveTrackedEntities))
                 continue;
-            }
 
-            for (var index = list.Count - 1; index >= 0; index--)
+            var collection = collectionProperty.GetValue(source);
+            if (collection is IList list)
             {
-                if (list[index] is { } item && deeperDropped.Contains(item))
-                    list.RemoveAt(index);
+                for (var index = list.Count - 1; index >= 0; index--)
+                {
+                    if (list[index] is { } item && deeperDropped.Contains(item))
+                        list.RemoveAt(index);
+                }
+            }
+            else if (collection is IEnumerable items)
+            {
+                var gone = items.Cast<object>().Where(deeperDropped.Contains).ToList();
+                if (gone.Count == 0)
+                    continue;
+
+                // EF Core only maps a collection navigation that is an ICollection<T>.
+                var remove = collection.GetType()
+                    .GetInterfaces()
+                    .First(face => face.IsGenericType && face.GetGenericTypeDefinition() == typeof(ICollection<>))
+                    .GetMethod(nameof(ICollection<object>.Remove));
+                foreach (var item in gone)
+                    remove?.Invoke(collection, [item]);
             }
         }
     }
@@ -2373,6 +2401,9 @@ internal static class JsonColdStoreQueryExecutor
             var contains = TryCreateContains(queryContext, filter);
             if (contains is not null && string.Equals(contains.PropertyName, keyName, StringComparison.Ordinal))
             {
+                if (contains.OwnEquality)
+                    return new JsonColdStoreKeyEqualityAccess(null);
+
                 var matchers = new List<Func<string, bool>>();
                 var unjudged = false;
                 foreach (var value in contains.Values.Where(value => value is not null))
@@ -2414,8 +2445,28 @@ internal static class JsonColdStoreQueryExecutor
                 && string.Equals(property.Name, name, StringComparison.Ordinal);
         }
 
-        return IsMember(binary.Left, filter.Parameters[0], propertyName)
-            || IsMember(binary.Right, filter.Parameters[0], propertyName);
+        var parameter = filter.Parameters[0];
+        return IsMember(binary.Left, parameter, propertyName) && !Reads(binary.Right, parameter)
+            || IsMember(binary.Right, parameter, propertyName) && !Reads(binary.Left, parameter);
+    }
+
+    // A value that reads the record itself can't be looked up: the filter answers.
+    private static bool Reads(Expression expression, ParameterExpression parameter)
+    {
+        var search = new ParameterSearch(parameter);
+        search.Visit(expression);
+        return search.Found;
+    }
+
+    private sealed class ParameterSearch(ParameterExpression parameter) : ExpressionVisitor
+    {
+        internal bool Found { get; private set; }
+
+        protected override Expression VisitParameter(ParameterExpression node)
+        {
+            Found |= node == parameter;
+            return node;
+        }
     }
 
     private static async Task<List<TEntity>> ReadIndexLookupAsync<TEntity>(
@@ -2459,7 +2510,7 @@ internal static class JsonColdStoreQueryExecutor
         where TEntity : class
     {
         var results = new List<TEntity>();
-        if (contains.Values.Count == 0)
+        if (contains.Values.Count == 0 && !contains.OwnEquality)
             return results;
 
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
@@ -2494,7 +2545,7 @@ internal static class JsonColdStoreQueryExecutor
         var lookups = contains.Values
             .Select(value => JsonColdStoreIndexLookup.ForIndex(property, value))
             .ToArray();
-        if (lookups.Any(lookup => lookup.Kind == JsonColdStoreLookupKind.All))
+        if (contains.OwnEquality || lookups.Any(lookup => lookup.Kind == JsonColdStoreLookupKind.All))
         {
             return await ReadIndexLookupAsync<TEntity>(
                     entityStore,
@@ -2550,7 +2601,7 @@ internal static class JsonColdStoreQueryExecutor
         if (IsSinglePropertyKeyContains(descriptor, contains))
         {
             var keyProperty = descriptor.FindProperty(contains.PropertyName);
-            return contains.Values.All(value =>
+            return !contains.OwnEquality && contains.Values.All(value =>
                 value is null || JsonColdStoreIndexLookup.ForKey(keyProperty, value) is not null);
         }
 
@@ -2612,7 +2663,8 @@ internal static class JsonColdStoreQueryExecutor
         var unwrappedMember = UnwrapLosslessConvert(memberExpression);
         if (unwrappedMember is not MemberExpression member
             || member.Expression != parameter
-            || member.Member is not PropertyInfo property)
+            || member.Member is not PropertyInfo property
+            || Reads(valueExpression, parameter))
         {
             return null;
         }
@@ -2649,14 +2701,65 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         var propertyName = TryGetFilterPropertyName(filter.Parameters[0], valueExpression);
-        if (propertyName is null)
+        if (propertyName is null || Reads(collectionExpression, filter.Parameters[0]))
             return null;
 
-        var values = EnumerateContainsValues(
-                Evaluate(queryContext, collectionExpression))
+        // EF Core asks a collection's own Contains through AsQueryable: what is searched is the collection itself.
+        var collection = Evaluate(
+            queryContext,
+            collectionExpression is MethodCallExpression { Arguments.Count: 1 } wrapper
+                && wrapper.Method.DeclaringType == typeof(Queryable)
+                && wrapper.Method.Name == nameof(Queryable.AsQueryable)
+                    ? wrapper.Arguments[0]
+                    : collectionExpression);
+        var values = EnumerateContainsValues(collection)
             .Distinct()
             .ToArray();
-        return new JsonColdStoreQueryContains(propertyName, values);
+        var ownEquality = collection is not null && HasOwnEquality(collection, call.Object is not null);
+        return new JsonColdStoreQueryContains(propertyName, values, ownEquality);
+    }
+
+    // Whether the collection's Contains may match a value that the type's own equality tells apart, as a set with a
+    // case-insensitive comparer does. A lookup finds equal values only.
+    private static bool HasOwnEquality(object collection, bool ownMethod)
+    {
+        var type = collection.GetType();
+        // LINQ's sequences and the lists the compiler makes for collection expressions compare as the type does.
+        if (type.IsArray
+            || type.Namespace == "System.Linq"
+            || type.Name.StartsWith("<>z__", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // A sequence that is no collection is compared item by item, unless it has a Contains of its own.
+        if (!ownMethod
+            && !type.GetInterfaces().Any(face => face.IsGenericType
+                && face.GetGenericTypeDefinition() == typeof(ICollection<>)))
+        {
+            return false;
+        }
+
+        if (!type.IsGenericType)
+            return true;
+
+        var definition = type.GetGenericTypeDefinition();
+        if (definition == typeof(List<>)
+            || definition == typeof(ImmutableArray<>)
+            || definition == typeof(ImmutableList<>))
+        {
+            return false;
+        }
+
+        if (definition != typeof(HashSet<>))
+            return true;
+
+        var comparer = type.GetProperty(nameof(HashSet<object>.Comparer))?.GetValue(collection);
+        var standard = typeof(EqualityComparer<>)
+            .MakeGenericType(type.GetGenericArguments())
+            .GetProperty(nameof(EqualityComparer<object>.Default))?
+            .GetValue(null);
+        return !ReferenceEquals(comparer, standard) && !ReferenceEquals(comparer, StringComparer.Ordinal);
     }
 
     private static IEnumerable<object?> EnumerateContainsValues(object? value)
@@ -2709,7 +2812,8 @@ internal static class JsonColdStoreQueryExecutor
         var unwrappedMember = UnwrapLosslessConvert(memberExpression);
         if (unwrappedMember is not MemberExpression member
             || member.Expression != parameter
-            || member.Member is not PropertyInfo property)
+            || member.Member is not PropertyInfo property
+            || Reads(valueExpression, parameter))
         {
             return null;
         }
@@ -3715,6 +3819,7 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
     private readonly Dictionary<Type, IReadOnlyList<string[]>> relatedPaths = [];
     private readonly HashSet<Type> prepared = [];
     private readonly HashSet<Type> preparing = [];
+    private readonly HashSet<Type> readsOwned = [];
 
     private bool dropsEnabled;
 
@@ -3815,6 +3920,9 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
             combined = combined is null ? body : Expression.AndAlso(combined, body);
         }
 
+        if (combined is not null && entityType is not null && OwnedMemberSearch.Finds(combined, entityType))
+            readsOwned.Add(entityClrType);
+
         Func<object, bool>? predicate = null;
         if (combined is not null)
         {
@@ -3839,11 +3947,16 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
         CancellationToken cancellationToken)
     {
         var filter = Find(entityClrType);
-        if (filter is null
-            || !relatedPaths.TryGetValue(entityClrType, out var paths)
-            || prepared.Contains(entityClrType))
-        {
+        if (filter is null || prepared.Contains(entityClrType))
             return;
+
+        // Owned objects are loaded after a record is read, so a filter on one can't be asked before that either.
+        if (!relatedPaths.TryGetValue(entityClrType, out var paths))
+        {
+            if (!readsOwned.Contains(entityClrType))
+                return;
+
+            paths = [];
         }
 
         if (!preparing.Add(entityClrType))
@@ -3879,6 +3992,29 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
             keys.Add(KeyOf(record));
         cache[entityClrType] = related => keys.Contains(KeyOf(related));
         prepared.Add(entityClrType);
+    }
+
+    // Whether a filter reads a member with the name of an owned navigation of its type.
+    private sealed class OwnedMemberSearch(HashSet<string> owned) : ExpressionVisitor
+    {
+        private bool found;
+
+        internal static bool Finds(Expression filter, IEntityType entityType)
+        {
+            var search = new OwnedMemberSearch(entityType.GetDerivedTypesInclusive()
+                .SelectMany(type => type.GetNavigations())
+                .Where(navigation => navigation.TargetEntityType.IsOwned())
+                .Select(navigation => navigation.Name)
+                .ToHashSet(StringComparer.Ordinal));
+            search.Visit(filter);
+            return search.found;
+        }
+
+        protected override Expression VisitMember(MemberExpression node)
+        {
+            found |= owned.Contains(node.Member.Name);
+            return base.VisitMember(node);
+        }
     }
 }
 
@@ -3936,7 +4072,8 @@ internal sealed record JsonColdStoreQueryRangeCandidate(
 
 internal sealed record JsonColdStoreQueryContains(
     string PropertyName,
-    IReadOnlyList<object?> Values);
+    IReadOnlyList<object?> Values,
+    bool OwnEquality = false);
 
 internal sealed record JsonColdStoreUpdateAssignment(
     string PropertyName,

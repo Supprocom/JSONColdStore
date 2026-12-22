@@ -87,8 +87,8 @@ internal static class JsonColdStorePlainTypes
         || IsPlain(type, seen);
 
     /// <summary>
-    /// A copy of the value as a record reads it back, or the value itself when it needs none or has none: it cannot
-    /// change, or what is read back is not written the same.
+    /// A copy of the value as a record reads it back, also one that is written differently, or the value itself when it
+    /// needs none or has none: it cannot change, or cannot be read back.
     /// </summary>
     internal static object CopyOf(object value)
     {
@@ -97,8 +97,7 @@ internal static class JsonColdStorePlainTypes
 
         try
         {
-            var copy = JsonColdStoreEntityRecordStore.ReadBack(value)!;
-            return SameText(value, copy) ? copy : value;
+            return JsonColdStoreEntityRecordStore.ReadBack(value)!;
         }
         catch (Exception)
         {
