@@ -229,7 +229,11 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         return new JsonColdStoreRepairResult(
             result.VerifiedRecords,
             result.QuarantinedRecords,
-            rebuiltIndexRecordCount);
+            rebuiltIndexRecordCount)
+        {
+            QuarantinedFiles = result.MovedFiles,
+            RecordsWithoutChecksum = result.WithoutChecksum,
+        };
     }
 
     /// <summary>

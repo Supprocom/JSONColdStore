@@ -1,0 +1,327 @@
+using System.Security.Cryptography;
+using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
+
+namespace JSONColdStore.Tests;
+
+/// <summary>
+/// Undamaged records are never moved or deleted because of a setting, reading never moves a file,
+/// and a repair that somebody asked for moves only what is damaged, into <c>_quarantine/kept</c>.
+/// </summary>
+public sealed class JsonColdStoreKeepDataTests
+{
+    public sealed class Item
+    {
+        public string Id { get; set; } = "";
+
+        public string Tag { get; set; } = "";
+
+        public string Text { get; set; } = "";
+    }
+
+    private sealed class Db(string path, string cfg) : DbContext
+    {
+        public DbSet<Item> Items => Set<Item>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Item>().HasKey(i => i.Id);
+            modelBuilder.Entity<Item>().HasIndex(i => i.Tag);
+        }
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(path, builder =>
+            {
+                builder.UseFsyncOnWrite(false);
+                foreach (var part in cfg.Split('+', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    switch (part)
+                    {
+                        case "plain": break;
+                        case "ck": builder.UseChecksums(verifyOnStartup: true, verifyOnRead: true); break;
+                        case "key1": builder.UseIntegrityKey(JsonColdStoreIntegrityKey.FromBytes(Key(1))); break;
+                        case "key2": builder.UseIntegrityKey(JsonColdStoreIntegrityKey.FromBytes(Key(2))); break;
+                        case "brotli": builder.UseCompression(JsonColdStoreCompression.Brotli); break;
+                        case "enc": builder.UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(Key(7))); break;
+                        case "ret30": builder.UseQuarantine(TimeSpan.FromDays(30)); break;
+                        default: throw new ArgumentException(part);
+                    }
+                }
+
+                builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
+            });
+    }
+
+    private static byte[] Key(byte b) => Enumerable.Repeat(b, 32).ToArray();
+
+    private static string NewDirectory() =>
+        Path.Combine(Path.GetTempPath(), "jsoncoldstore-tests", "keep-" + Guid.NewGuid().ToString("N"));
+
+    private static async Task<string> SeedAsync(string cfg, int count = 12)
+    {
+        var directory = NewDirectory();
+        await using var db = new Db(directory, cfg);
+        await db.Database.EnsureCreatedAsync();
+        for (var i = 0; i < count; i++)
+            db.Items.Add(new Item { Id = "i" + i, Tag = "t" + (i % 3), Text = "x" + i });
+        await db.SaveChangesAsync();
+        return directory;
+    }
+
+    private static string RecordsDirectory(string directory) =>
+        Directory.GetDirectories(Path.Combine(directory, "entities"))
+            .Select(entity => Path.Combine(entity, "records"))
+            .Single(Directory.Exists);
+
+    private static Dictionary<string, string> HashRecords(string directory) =>
+        Directory.GetFiles(RecordsDirectory(directory))
+            .ToDictionary(file => Path.GetFileName(file)!, file => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))));
+
+    private static void FlipLastByte(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        bytes[^1] ^= 0x7F;
+        File.WriteAllBytes(path, bytes);
+    }
+
+    private static string RecordFile(string directory, string id) =>
+        Directory.GetFiles(RecordsDirectory(directory)).Single(f => Path.GetFileNameWithoutExtension(f) == id);
+
+    private static async Task<string> TryAsync(Func<Task> action)
+    {
+        try
+        {
+            await action();
+            return "ok";
+        }
+        catch (Exception exception)
+        {
+            return exception.GetType().Name + ": " + exception.Message;
+        }
+    }
+
+    private static string[] Quarantined(string directory) =>
+        Directory.Exists(Path.Combine(directory, "_quarantine"))
+            ? Directory.GetFiles(Path.Combine(directory, "_quarantine"), "*", SearchOption.AllDirectories)
+            : [];
+
+    // ------------------------------------------------------------------ G19
+
+    [Theory]
+    [InlineData("ck+key1", "ck+key2")]
+    [InlineData("ck+key1", "ck")]
+    [InlineData("brotli", "ck")]
+    [InlineData("enc", "ck")]
+    public async Task TwelveUndamagedRecordsUnderAWrongSettingStayByteForByteWhereTheyAreThroughEveryOperation(
+        string written,
+        string opened)
+    {
+        var directory = await SeedAsync(written);
+        var before = HashRecords(directory);
+
+        var outcomes = new List<string>();
+        async Task Step(string name, Func<Task> action)
+        {
+            outcomes.Add(name + ": " + (await TryAsync(action)));
+            var now = HashRecords(directory);
+            foreach (var (file, hash) in before)
+            {
+                Assert.True(now.TryGetValue(file, out var current), $"{file} is gone after {name}. {string.Join(" | ", outcomes)}");
+                Assert.True(hash == current, $"{file} changed after {name}. {string.Join(" | ", outcomes)}");
+            }
+        }
+
+        await using (var db = new Db(directory, opened))
+        {
+            await Step("EnsureCreated", async () => await db.Database.EnsureCreatedAsync());
+            await Step("Scan", async () => await db.Database.ScanJsonColdStoreAsync<Item>());
+            await Step("Verify", async () => await db.Database.VerifyJsonColdStoreAsync());
+            await Step("Save", async () =>
+            {
+                db.Items.Add(new Item { Id = "new1", Tag = "n", Text = "n" });
+                await db.SaveChangesAsync();
+            });
+            await Step("ExecuteUpdate", async () => await db.Items.Where(x => x.Tag == "t0")
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.Text, "upd")));
+            await Step("Repair", async () => await db.Database.RepairJsonColdStoreAsync());
+        }
+
+        Assert.Empty(Quarantined(directory));
+
+        // and they open with the settings they were written with
+        await using var right = new Db(directory, written);
+        for (var i = 0; i < 12; i++)
+            Assert.Equal("x" + i, (await right.Database.ReadJsonColdStoreAsync<Item>("i" + i))!.Text);
+    }
+
+    [Fact]
+    public async Task ReadingADamagedRecordThrowsWithThePathAndMovesNothing()
+    {
+        var directory = await SeedAsync("ck+key1");
+        var path = RecordFile(directory, "i3");
+        FlipLastByte(path);
+        var before = HashRecords(directory);
+
+        await using var db = new Db(directory, "ck+key1");
+        var exception = await Assert.ThrowsAsync<InvalidDataException>(
+            () => db.Database.ScanJsonColdStoreAsync<Item>());
+
+        Assert.Contains(path, exception.Message);
+        Assert.Contains("payload checksum is invalid", exception.Message);
+        Assert.Contains("another integrity key", exception.Message);
+        Assert.Contains("Nothing was changed", exception.Message);
+        Assert.Equal(before, HashRecords(directory));
+        Assert.Empty(Quarantined(directory));
+    }
+
+    [Fact]
+    public void QuarantineIsKeptForeverUnlessAnAppAsksForADeletionTime()
+    {
+        var defaults = new JsonColdStoreOptionsBuilder(NewDirectory()).Build();
+        var set = new JsonColdStoreOptionsBuilder(NewDirectory()).UseQuarantine(TimeSpan.FromDays(30)).Build();
+
+        Assert.Equal(Timeout.InfiniteTimeSpan, defaults.Quarantine.Retention);
+        Assert.Equal(TimeSpan.FromDays(30), set.Quarantine.Retention);
+    }
+
+    [Fact]
+    public async Task RepairMovesOnlyTheDamagedRecordToKeptAndListsIt()
+    {
+        var directory = await SeedAsync("ck+key1");
+        var damaged = RecordFile(directory, "i5");
+        FlipLastByte(damaged);
+
+        await using var db = new Db(directory, "ck+key1");
+        var result = await db.Database.RepairJsonColdStoreAsync();
+
+        Assert.Equal(11, result.VerifiedRecords);
+        Assert.Equal(1, result.QuarantinedRecords);
+        var kept = Assert.Single(Directory.GetFiles(Path.Combine(directory, "_quarantine", "kept")));
+        Assert.Equal(kept, Assert.Single(result.QuarantinedFiles));
+        Assert.False(File.Exists(damaged));
+        Assert.Empty(result.RecordsWithoutChecksum);
+        await db.Database.VerifyJsonColdStoreAsync();
+    }
+
+    [Fact]
+    public async Task ARepairNeverDeletesWhatItMovedWhateverTheAge()
+    {
+        var directory = await SeedAsync("ck+key1");
+        FlipLastByte(RecordFile(directory, "i5"));
+        await using var db = new Db(directory, "ck+key1");
+        await db.Database.RepairJsonColdStoreAsync();
+        var kept = Assert.Single(Directory.GetFiles(Path.Combine(directory, "_quarantine", "kept")));
+        File.SetLastWriteTimeUtc(kept, DateTime.UtcNow.AddDays(-400));
+        FlipLastByte(RecordFile(directory, "i6"));
+
+        await db.Database.RepairJsonColdStoreAsync();
+
+        Assert.Equal(2, Directory.GetFiles(Path.Combine(directory, "_quarantine", "kept")).Length);
+    }
+
+    [Fact]
+    public async Task RecordsWithoutAChecksumWhileChecksumsAreOnStayAndAreListed()
+    {
+        var directory = await SeedAsync("brotli");
+        var before = HashRecords(directory);
+
+        await using var db = new Db(directory, "ck");
+        var result = await db.Database.RepairJsonColdStoreAsync();
+
+        Assert.Equal(0, result.QuarantinedRecords);
+        Assert.Empty(result.QuarantinedFiles);
+        Assert.Equal(12, result.RecordsWithoutChecksum.Count);
+        Assert.Equal(before, HashRecords(directory));
+        Assert.Empty(Quarantined(directory));
+    }
+
+    [Fact]
+    public async Task WhenNoRecordMatchesTheIntegrityKeyRepairMovesNothingAndSaysSo()
+    {
+        var directory = await SeedAsync("ck+key1");
+        var before = HashRecords(directory);
+
+        await using var db = new Db(directory, "ck+key2");
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => db.Database.RepairJsonColdStoreAsync());
+
+        Assert.Contains("No record matches the integrity key", exception.Message);
+        Assert.Contains("Nothing was changed", exception.Message);
+        Assert.Equal(before, HashRecords(directory));
+        Assert.Empty(Quarantined(directory));
+    }
+
+    [Fact]
+    public async Task OneRecordThatFailsAmongOthersThatPassIsDamageWhateverTheKey()
+    {
+        var directory = await SeedAsync("ck+key1");
+        FlipLastByte(RecordFile(directory, "i1"));
+        FlipLastByte(RecordFile(directory, "i2"));
+
+        await using var db = new Db(directory, "ck+key1");
+        var result = await db.Database.RepairJsonColdStoreAsync();
+
+        Assert.Equal(2, result.QuarantinedRecords);
+    }
+
+    [Fact]
+    public async Task AWrongUnkeyedChecksumIsDamageEvenWhenNoRecordPassesAndAKeyIsSet()
+    {
+        var directory = await SeedAsync("ck", count: 4);
+        foreach (var id in new[] { "i0", "i1", "i2", "i3" })
+            FlipLastByte(RecordFile(directory, id));
+
+        await using var db = new Db(directory, "ck+key2");
+        var result = await db.Database.RepairJsonColdStoreAsync();
+
+        Assert.Equal(4, result.QuarantinedRecords);
+        Assert.Equal(4, Directory.GetFiles(Path.Combine(directory, "_quarantine", "kept")).Length);
+    }
+
+    // ------------------------------------------------------------------ diagnostics and notice
+
+    [Fact]
+    public async Task DiagnosticsShowCountSizeAndOldestOverRecordsAndKept()
+    {
+        var directory = await SeedAsync("plain", count: 1);
+        var records = Path.Combine(directory, "_quarantine", "records");
+        var kept = Path.Combine(directory, "_quarantine", "kept");
+        Directory.CreateDirectory(records);
+        Directory.CreateDirectory(kept);
+        File.WriteAllBytes(Path.Combine(records, "a.jcs"), new byte[100]);
+        File.WriteAllBytes(Path.Combine(kept, "b.json"), new byte[23]);
+        var oldest = new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(Path.Combine(kept, "b.json"), oldest);
+
+        await using var db = new Db(directory, "plain");
+        var diagnostics = await db.Database.GetJsonColdStoreDiagnosticsAsync();
+
+        Assert.Equal(2, diagnostics.QuarantineFileCount);
+        Assert.Equal(123, diagnostics.QuarantineBytes);
+        Assert.Equal(new DateTimeOffset(oldest), diagnostics.OldestQuarantineAt);
+    }
+
+    [Fact]
+    public async Task NoticeIsNullWithoutQuarantineAndNamesCountSizeOldestAndFolderWithIt()
+    {
+        var directory = await SeedAsync("plain", count: 1);
+        Assert.Null(JsonColdStoreQuarantineNotice.Describe(directory));
+
+        Directory.CreateDirectory(Path.Combine(directory, "_quarantine", "kept"));
+        Assert.Null(JsonColdStoreQuarantineNotice.Describe(directory));
+
+        var file = Path.Combine(directory, "_quarantine", "kept", "b.json");
+        File.WriteAllBytes(file, new byte[23]);
+        Directory.CreateDirectory(Path.Combine(directory, "_quarantine", "records"));
+        File.WriteAllBytes(Path.Combine(directory, "_quarantine", "records", "a.jcs"), new byte[100]);
+        File.SetLastWriteTimeUtc(file, new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc));
+
+        var message = JsonColdStoreQuarantineNotice.Describe(directory);
+
+        Assert.NotNull(message);
+        Assert.Contains("2 quarantined files", message);
+        Assert.Contains("123 bytes", message);
+        Assert.Contains("2020-01-02", message);
+        Assert.Contains(Path.Combine(directory, "_quarantine"), message);
+    }
+}

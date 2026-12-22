@@ -241,7 +241,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
     }
 
     [Fact]
-    public async Task OpenAsyncFullHydrationQuarantinesChecksumCorruptRecord()
+    public async Task OpenAsyncFullHydrationRejectsChecksumCorruptRecordAndMovesNothing()
     {
         var root = NewTempDirectory();
         var writeOptions = new JsonColdStoreOptionsBuilder(root)
@@ -262,8 +262,8 @@ public sealed class JsonColdStoreDatabaseSessionTests
         await Assert.ThrowsAsync<InvalidDataException>(
             () => JsonColdStoreDatabaseSession.OpenAsync(readOptions));
 
-        Assert.False(store.RecordExists("Entity", "1"));
-        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "records"), "*.jcs"));
+        Assert.True(store.RecordExists("Entity", "1"));
+        Assert.False(Directory.Exists(Path.Combine(root, "_quarantine")));
     }
 
     [Fact]

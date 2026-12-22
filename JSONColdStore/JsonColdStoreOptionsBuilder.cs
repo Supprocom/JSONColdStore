@@ -150,7 +150,10 @@ public sealed class JsonColdStoreOptionsBuilder
         return this;
     }
 
-    /// <summary>Sets how long quarantined corrupt files are retained.</summary>
+    /// <summary>
+    /// Sets how long quarantined files in <c>_quarantine/records</c> are retained before they are deleted.
+    /// Without this call they are kept until somebody deletes them.
+    /// </summary>
     public JsonColdStoreOptionsBuilder UseQuarantine(TimeSpan retention)
     {
         if (retention < TimeSpan.Zero)
