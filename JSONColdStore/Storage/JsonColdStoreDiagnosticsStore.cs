@@ -162,7 +162,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
                 _options,
                 storePath,
                 cancellationToken).ConfigureAwait(false);
-            protectedMetadata = JsonColdStorePayloadCodec.IsEnvelope(bytes);
+            protectedMetadata = JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes);
 
             var catalog = new JsonColdStoreCatalog(_options);
             var metadata = await catalog.LoadAndValidateAsync(cancellationToken).ConfigureAwait(false);

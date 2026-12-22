@@ -5,6 +5,7 @@ namespace JSONColdStore;
 /// </summary>
 public sealed class JsonColdStoreOptionsBuilder
 {
+    private int _minimumFileFormat = 1;
     private readonly string _databaseDirectory;
     private JsonColdStoreCompression _compression = JsonColdStoreCompression.None;
     private JsonColdStoreEncryptionOptions? _encryption;
@@ -34,6 +35,15 @@ public sealed class JsonColdStoreOptionsBuilder
     {
         ThrowIfUndefined(compression);
         _compression = compression;
+        return this;
+    }
+
+    /// <summary>Refuses stores below a file format; see <see cref="JsonColdStoreOptions.MinimumFileFormat"/>.</summary>
+    public JsonColdStoreOptionsBuilder UseMinimumFileFormat(int format)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(format, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(format, 2);
+        _minimumFileFormat = format;
         return this;
     }
 
@@ -229,6 +239,7 @@ public sealed class JsonColdStoreOptionsBuilder
     /// <summary>Builds an immutable options instance.</summary>
     public JsonColdStoreOptions Build() => new()
     {
+        MinimumFileFormat = _minimumFileFormat,
         DatabaseDirectory = _databaseDirectory,
         Compression = _compression,
         Encryption = _encryption,

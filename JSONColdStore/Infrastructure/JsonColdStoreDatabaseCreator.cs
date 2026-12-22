@@ -332,8 +332,10 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             if (!JsonColdStoreModelCatalog.ModelFileExists(modelFilePath))
                 return true;
 
+            var files = new JsonColdStoreFileBinding();
+            files.Take(metadata);
             var modelCatalog = new JsonColdStoreModelCatalog(
-                _options,
+                _options with { Files = files },
                 metadata.Policy.EncryptionEnabled);
             return await modelCatalog.EnsureCompatibleAsync(
                 JsonColdStoreModelDescriptor.Create(_currentDbContext.Context),

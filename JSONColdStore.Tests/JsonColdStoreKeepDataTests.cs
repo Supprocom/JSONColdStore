@@ -587,8 +587,8 @@ public sealed class JsonColdStoreKeepDataTests
         foreach (var file in Directory.GetFiles(records).Order(StringComparer.Ordinal).Take(6))
         {
             var bytes = File.ReadAllBytes(file);
-            var payload = JsonColdStorePayloadCodec.IsEnvelope(bytes) ? JsonColdStorePayloadCodec.Decode(bytes, plainOptions) : bytes;
-            File.WriteAllBytes(Path.ChangeExtension(file, ".jcs"), JsonColdStorePayloadCodec.Encode(payload, encode));
+            var payload = JsonColdStorePayloadCodec.IsEnvelope(bytes) ? JsonColdStorePayloadCodec.Decode(bytes, plainOptions, default) : bytes;
+            File.WriteAllBytes(Path.ChangeExtension(file, ".jcs"), JsonColdStorePayloadCodec.Encode(payload, encode, default));
             if (!file.EndsWith(".jcs"))
                 File.Delete(file);
         }
@@ -598,7 +598,7 @@ public sealed class JsonColdStoreKeepDataTests
             .Replace("\"encryptionEnabled\": false", "\"encryptionEnabled\": true")
             .Replace("\"policy\"", "\"encryptionPending\": true,\n  \"policy\"");
         var metadataOptions = encode with { Encryption = encode.Encryption! with { KeyId = null } };
-        File.WriteAllBytes(storeFile, JsonColdStorePayloadCodec.Encode(System.Text.Encoding.UTF8.GetBytes(json), metadataOptions));
+        File.WriteAllBytes(storeFile, JsonColdStorePayloadCodec.Encode(System.Text.Encoding.UTF8.GetBytes(json), metadataOptions, JsonColdStoreFilePath.Of("_store.json")));
 
         await using var db = new Db(directory, seedConfig + "+enc");
         var result = await db.Database.RepairJsonColdStoreAsync();
@@ -656,7 +656,7 @@ public sealed class JsonColdStoreKeepDataTests
         var directory = await SeedAsync("enc");
         var storeFile = Path.Combine(directory, "_store.json");
         var json = System.Text.Encoding.UTF8.GetString(
-            JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(storeFile), EncOptions with { Encryption = EncOptions.Encryption! with { KeyId = null } }));
+            JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(storeFile), EncOptions with { Encryption = EncOptions.Encryption! with { KeyId = null } }, JsonColdStoreFilePath.Of("_store.json")));
         Assert.Contains("\"encryptionEnabled\": true", json);
         File.WriteAllText(storeFile, json.Replace("\"encryptionEnabled\": true", "\"encryptionEnabled\": false"));
 

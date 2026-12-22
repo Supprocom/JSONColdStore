@@ -104,11 +104,14 @@ internal sealed class JsonColdStoreModelCatalog
 
     private async Task<JsonColdStoreModelDocument> ReadAsync(CancellationToken cancellationToken)
     {
-        var bytes = await JsonColdStoreAtomicFileWriter.ReadAsync(
-            _options,
-            [ModelFileName],
-            cancellationToken);
-        var json = DecodeDocument(bytes);
+        var bytes = (JsonColdStoreHeads.Applies(_options)
+                ? JsonColdStoreHeads.ReadChecked(_options, [ModelFileName])
+                : null)
+            ?? await JsonColdStoreAtomicFileWriter.ReadAsync(
+                _options,
+                [ModelFileName],
+                cancellationToken);
+        var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, _options, JsonColdStoreFilePath.Of(ModelFileName));
         var document = JsonSerializer.Deserialize<JsonColdStoreModelDocument>(
             json,
             CatalogJsonOptions);
@@ -136,18 +139,13 @@ internal sealed class JsonColdStoreModelCatalog
             [ModelFileName],
             bytes,
             cancellationToken);
+        await JsonColdStoreHeads.UpdateAsync(_options, [ModelFileName], bytes, cancellationToken);
     }
 
     private byte[] EncodeDocument(ReadOnlySpan<byte> json) =>
-        _protectDocument
-            ? JsonColdStorePayloadCodec.Encode(json, _options)
+        _protectDocument || _options.Files is { Format: >= JsonColdStoreFileBinding.BoundFormat }
+            ? JsonColdStorePayloadCodec.Encode(json, _options, JsonColdStoreFilePath.Of(ModelFileName))
             : json.ToArray();
-
-    /// <summary>The content decides: a store being encrypted holds plain and protected documents side by side.</summary>
-    private byte[] DecodeDocument(ReadOnlySpan<byte> bytes) =>
-        JsonColdStorePayloadCodec.IsEnvelope(bytes)
-            ? JsonColdStorePayloadCodec.Decode(bytes, _options)
-            : bytes.ToArray();
 
     private static void Validate(JsonColdStoreModelDocument stored)
     {

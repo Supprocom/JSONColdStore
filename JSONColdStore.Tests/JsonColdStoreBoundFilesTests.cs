@@ -1,0 +1,244 @@
+using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
+using static JSONColdStore.Tests.JsonColdStoreEncryptExistingStoreTests;
+
+namespace JSONColdStore.Tests;
+
+/// <summary>
+/// In a store with a key every file is bound to the store and its place, and records and documents are what
+/// the last save wrote.
+/// </summary>
+public sealed class JsonColdStoreBoundFilesTests
+{
+    private const Variant Plain = Variant.Plain;
+
+    [Fact]
+    public async Task ARecordIsNotReadFromAnotherPlace()
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        var records = Directory.GetFiles(Records(directory)).Order(StringComparer.Ordinal).ToArray();
+        var first = await File.ReadAllBytesAsync(records[0]);
+        var second = await File.ReadAllBytesAsync(records[1]);
+        await File.WriteAllBytesAsync(records[0], second);
+        await File.WriteAllBytesAsync(records[1], first);
+
+        await AssertRefusedAsync(directory, key, context => context.Customers.ToListAsync(), records[0]);
+    }
+
+    [Theory]
+    [InlineData("record")]
+    [InlineData("index")]
+    [InlineData("hashes")]
+    public async Task AnEarlierVersionOfOneFileIsRefused(string which)
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        var file = which switch
+        {
+            "record" => Directory.GetFiles(Records(directory)).Order(StringComparer.Ordinal).First(),
+            "index" => Directory.GetFiles(Path.Combine(Entity(directory), "indexes")).Order(StringComparer.Ordinal).First(),
+            _ => Path.Combine(Entity(directory), "hashes.json"),
+        };
+        var earlier = await File.ReadAllBytesAsync(file);
+        await using (var context = Open(directory, key))
+        {
+            foreach (var customer in await context.Customers.ToListAsync())
+            {
+                customer.City += "x";
+                customer.Code += "x";
+                customer.Name += "x";
+            }
+
+            await context.SaveChangesAsync();
+        }
+
+        await File.WriteAllBytesAsync(file, earlier);
+
+        await AssertRefusedAsync(
+            directory,
+            key,
+            async context =>
+            {
+                _ = await context.Customers.Where(customer => customer.City == Marker("CITY1") + "x").ToListAsync();
+                _ = await context.Customers.ToListAsync();
+            },
+            Path.GetFileName(file));
+    }
+
+    [Fact]
+    public async Task ADeletedRecordFileIsAnErrorAlsoInAList()
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        var file = Directory.GetFiles(Records(directory)).Order(StringComparer.Ordinal).First();
+        File.Delete(file);
+
+        await AssertRefusedAsync(directory, key, context => context.Customers.ToListAsync(), file);
+    }
+
+    [Fact]
+    public async Task AnEarlierStoreFileIsRefusedWithTheMinimumFormat()
+    {
+        var store = await BuildPlainStoreAsync(Plain);
+        var storeFile = Path.Combine(store.Directory, "_store.json");
+        var earlier = await File.ReadAllBytesAsync(storeFile);
+        using var key = NewKey();
+        await using (var context = Open(store.Directory, key))
+        {
+            context.Customers.Add(NewCustomer(20));
+            await context.SaveChangesAsync();
+        }
+
+        await File.WriteAllBytesAsync(storeFile, earlier);
+
+        await using var strict = new StoreContext(store.Directory, builder =>
+        {
+            Configure(Plain, key).Apply(builder);
+            builder.UseMinimumFileFormat(2);
+        });
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => strict.Customers.ToListAsync());
+        Assert.Contains("minimum file format", exception.ToString());
+    }
+
+    [Fact]
+    public void AKeyedStoreTakesNoPlainChecksumAndNoFileFromAnotherPlace()
+    {
+        using var integrity = JsonColdStoreIntegrityKey.FromBytes(new byte[32]);
+        var binding = new JsonColdStoreFileBinding { StoreId = Guid.NewGuid(), Format = 2 };
+        var plain = new JsonColdStoreOptionsBuilder(NewDirectory()).UseChecksums().Build() with { Files = binding };
+        var keyed = new JsonColdStoreOptionsBuilder(NewDirectory()).UseIntegrityKey(integrity).Build() with { Files = binding };
+        var here = JsonColdStoreFilePath.Of("entities", "a", "records", "b.jcs");
+        var there = JsonColdStoreFilePath.Of("entities", "a", "records", "c.jcs");
+
+        var saved = JsonColdStorePayloadCodec.Encode("payload"u8, keyed, here);
+
+        Assert.Equal("payload"u8.ToArray(), JsonColdStorePayloadCodec.Decode(saved, keyed, here));
+        Assert.Throws<InvalidDataException>(() => JsonColdStorePayloadCodec.Decode(saved, keyed, there));
+        Assert.Throws<InvalidDataException>(() => JsonColdStorePayloadCodec.Decode(
+            JsonColdStorePayloadCodec.Encode("payload"u8, plain, here), keyed, here));
+    }
+
+    [Theory]
+    [InlineData("switched")]
+    [InlineData("batch")]
+    [InlineData("entity")]
+    [InlineData("entities")]
+    [InlineData("model")]
+    [InlineData("failed")]
+    [InlineData("quarantine")]
+    [InlineData("events")]
+    [InlineData("old-layout")]
+    [InlineData("snapshots")]
+    [InlineData("heads")]
+    [InlineData("pending-cleared")]
+    public async Task AConversionStoppedAfterAStepFinishesOnTheNextOpen(string stopAfter)
+    {
+        var store = await BuildPlainStoreAsync(Plain);
+        int customers;
+        await using (var plain = new StoreContext(store.Directory, Configure(Plain)))
+            customers = (await plain.Customers.ToListAsync()).Count;
+        using var key = NewKey();
+        var options = Options(store.Directory, key);
+        await Assert.ThrowsAsync<OperationCanceledException>(async () =>
+        {
+            await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+                options,
+                conversionSettings: new()
+                {
+                    BatchFiles = 1,
+                    AfterStep = step =>
+                    {
+                        if (step == stopAfter)
+                            throw new OperationCanceledException();
+                    },
+                });
+        });
+
+        await using var context = Open(store.Directory, key);
+        context.Customers.Add(NewCustomer(20));
+        await context.SaveChangesAsync();
+
+        Assert.Equal(customers + 1, (await context.Customers.ToListAsync()).Count);
+    }
+
+    // The files as releases before this format wrote them: the same content in the first format.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnEncryptedStoreInTheFirstFormatIsConvertedByTheNextSave(bool storeFileEncrypted)
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        var options = Options(directory, key);
+        foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).ToArray())
+        {
+            var bytes = await File.ReadAllBytesAsync(file);
+            if (!JsonColdStorePayloadCodec.IsBoundEnvelope(bytes))
+                continue;
+
+            var name = Path.GetFileName(file);
+            if (name == JsonColdStoreHeads.FileName)
+            {
+                File.Delete(file);
+                continue;
+            }
+
+            var json = JsonColdStorePayloadCodec.Decode(bytes, options, JsonColdStoreFilePath.In(directory, file));
+            if (name == "_store.json")
+            {
+                var node = System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject();
+                node.Remove("fileFormat");
+                json = System.Text.Encoding.UTF8.GetBytes(node.ToJsonString());
+                if (!storeFileEncrypted)
+                {
+                    await File.WriteAllBytesAsync(file, json);
+                    continue;
+                }
+            }
+
+            await File.WriteAllBytesAsync(file, JsonColdStorePayloadCodec.Encode(json, options, default));
+        }
+
+        // The hashes are of the files as they were before the rewrite, so they are left to the conversion.
+        await using var context = Open(directory, key);
+        context.Customers.Add(NewCustomer(20));
+        await context.SaveChangesAsync();
+
+        Assert.Equal(4, (await context.Customers.ToListAsync()).Count);
+        Assert.True(JsonColdStorePayloadCodec.IsBoundEnvelope(
+            await File.ReadAllBytesAsync(Directory.GetFiles(Records(directory)).First())));
+    }
+
+    private static StoreContext Open(string directory, JsonColdStoreEncryptionKey key) =>
+        new(directory, Configure(Plain, key));
+
+    private static JsonColdStoreOptions Options(string directory, JsonColdStoreEncryptionKey key) =>
+        Configure(Plain, key).Build(directory);
+
+    private static async Task<string> NewStoreAsync(JsonColdStoreEncryptionKey key)
+    {
+        var directory = NewDirectory();
+        await using var context = Open(directory, key);
+        for (var i = 1; i <= 3; i++)
+            context.Customers.Add(NewCustomer(i));
+        await context.SaveChangesAsync();
+        return directory;
+    }
+
+    private static string Entity(string directory) =>
+        Directory.GetDirectories(Path.Combine(directory, "entities")).Single();
+
+    private static string Records(string directory) => Path.Combine(Entity(directory), "records");
+
+    private static async Task AssertRefusedAsync(
+        string directory,
+        JsonColdStoreEncryptionKey key,
+        Func<StoreContext, Task> read,
+        string named)
+    {
+        await using var context = Open(directory, key);
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => read(context));
+        Assert.Contains(Path.GetFileName(named), exception.ToString());
+    }
+}

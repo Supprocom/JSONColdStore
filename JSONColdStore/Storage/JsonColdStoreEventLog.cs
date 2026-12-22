@@ -75,14 +75,15 @@ internal sealed class JsonColdStoreEventLog
             ManifestId = manifestId?.ToString("N"),
             Detail = detail,
         };
-        var line = CreateLine(entry);
+        var fileName = DateTimeOffset.UtcNow.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".jsonl";
+        var line = CreateLine(entry, fileName);
         var eventsDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
             _options.DatabaseDirectory,
             "_events");
 
         var eventFile = JsonColdStorePathValidator.GetSafeChildPath(
             eventsDirectory,
-            DateTimeOffset.UtcNow.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".jsonl");
+            fileName);
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             eventFile,
             "The JSONColdStore event log file cannot be a reparse point.");
@@ -99,7 +100,7 @@ internal sealed class JsonColdStoreEventLog
     /// Turns a line that was written without protection into a protected one. A line that is
     /// already protected is returned as it is, and a line that is not an event is protected whole.
     /// </summary>
-    internal string ProtectExistingLine(string line)
+    internal string ProtectExistingLine(string line, string fileName)
     {
         try
         {
@@ -108,7 +109,7 @@ internal sealed class JsonColdStoreEventLog
                 return line;
 
             if (parsed?.Event is { } entry)
-                return CreateLine(entry);
+                return CreateLine(entry, fileName);
         }
         catch (JsonException)
         {
@@ -120,12 +121,16 @@ internal sealed class JsonColdStoreEventLog
                 FormatVersion = FormatVersion,
                 Protected = true,
                 Payload = Convert.ToBase64String(
-                    JsonColdStorePayloadCodec.Encode(Encoding.UTF8.GetBytes(line), _options)),
+                    JsonColdStorePayloadCodec.Encode(
+                        Encoding.UTF8.GetBytes(line),
+                        _options,
+                        JsonColdStoreFilePath.Of("_events", fileName))),
             },
             EventJsonOptions);
     }
 
-    private string CreateLine(JsonColdStoreEventLogEntry entry)
+    // A line is bound to its file, not to its number in it: that would need the file read at every append.
+    private string CreateLine(JsonColdStoreEventLogEntry entry, string fileName)
     {
         if (!_protectEvents)
         {
@@ -140,7 +145,10 @@ internal sealed class JsonColdStoreEventLog
         }
 
         var eventJson = JsonSerializer.SerializeToUtf8Bytes(entry, EventJsonOptions);
-        var protectedPayload = JsonColdStorePayloadCodec.Encode(eventJson, _options);
+        var protectedPayload = JsonColdStorePayloadCodec.Encode(
+            eventJson,
+            _options,
+            JsonColdStoreFilePath.Of("_events", fileName));
         return JsonSerializer.Serialize(
             new JsonColdStoreEventLogLine
             {

@@ -15,8 +15,8 @@ public sealed class JsonColdStorePayloadCodecTests
             .Build();
         var payload = Encoding.UTF8.GetBytes("""{"message":"hello"}""");
 
-        var encoded = JsonColdStorePayloadCodec.Encode(payload, options);
-        var decoded = JsonColdStorePayloadCodec.Decode(encoded, options);
+        var encoded = JsonColdStorePayloadCodec.Encode(payload, options, default);
+        var decoded = JsonColdStorePayloadCodec.Decode(encoded, options, default);
 
         Assert.Equal(payload, decoded);
     }
@@ -29,8 +29,8 @@ public sealed class JsonColdStorePayloadCodecTests
             .Build();
         var payload = Encoding.UTF8.GetBytes(new string('a', 16_000));
 
-        var encoded = JsonColdStorePayloadCodec.Encode(payload, options);
-        var decoded = JsonColdStorePayloadCodec.Decode(encoded, options);
+        var encoded = JsonColdStorePayloadCodec.Encode(payload, options, default);
+        var decoded = JsonColdStorePayloadCodec.Decode(encoded, options, default);
 
         Assert.True(encoded.Length < payload.Length);
         Assert.Equal(payload, decoded);
@@ -51,9 +51,9 @@ public sealed class JsonColdStorePayloadCodecTests
             .Build();
         var payload = Encoding.UTF8.GetBytes("""{"secret":"consumer data"}""");
 
-        var encoded = JsonColdStorePayloadCodec.Encode(payload, options);
+        var encoded = JsonColdStorePayloadCodec.Encode(payload, options, default);
         var encodedText = Encoding.UTF8.GetString(encoded);
-        var decoded = JsonColdStorePayloadCodec.Decode(encoded, options);
+        var decoded = JsonColdStorePayloadCodec.Decode(encoded, options, default);
 
         Assert.DoesNotContain("consumer data", encodedText);
         Assert.Contains("test-key", encodedText);
@@ -72,10 +72,10 @@ public sealed class JsonColdStorePayloadCodecTests
             .UseEncryptionKey(wrongKey)
             .Build();
 
-        var encoded = JsonColdStorePayloadCodec.Encode("secret"u8, writeOptions);
+        var encoded = JsonColdStorePayloadCodec.Encode("secret"u8, writeOptions, default);
 
         Assert.ThrowsAny<CryptographicException>(
-            () => JsonColdStorePayloadCodec.Decode(encoded, readOptions));
+            () => JsonColdStorePayloadCodec.Decode(encoded, readOptions, default));
     }
 
     [Fact]
@@ -87,12 +87,12 @@ public sealed class JsonColdStorePayloadCodecTests
             .UseEncryptionKey(key)
             .Build();
 
-        var encoded = JsonColdStorePayloadCodec.Encode("secret"u8, options);
+        var encoded = JsonColdStorePayloadCodec.Encode("secret"u8, options, default);
         encoded[5] = (byte)(encoded[5] & ~0x02);
         encoded[7] = 0;
 
         var exception = Assert.Throws<InvalidDataException>(
-            () => JsonColdStorePayloadCodec.Decode(encoded, options));
+            () => JsonColdStorePayloadCodec.Decode(encoded, options, default));
 
         Assert.Contains("Encryption metadata", exception.Message);
     }
@@ -112,10 +112,10 @@ public sealed class JsonColdStorePayloadCodecTests
             })
             .Build();
 
-        var encoded = JsonColdStorePayloadCodec.Encode("plain"u8, plainOptions);
+        var encoded = JsonColdStorePayloadCodec.Encode("plain"u8, plainOptions, default);
 
         Assert.Throws<InvalidOperationException>(
-            () => JsonColdStorePayloadCodec.Decode(encoded, encryptedOptions));
+            () => JsonColdStorePayloadCodec.Decode(encoded, encryptedOptions, default));
     }
 
     [Fact]
@@ -125,12 +125,12 @@ public sealed class JsonColdStorePayloadCodecTests
             .UseCompression(JsonColdStoreCompression.None)
             .UseChecksums(verifyOnStartup: true, verifyOnRead: true)
             .Build();
-        var encoded = JsonColdStorePayloadCodec.Encode("plain payload"u8, options);
+        var encoded = JsonColdStorePayloadCodec.Encode("plain payload"u8, options, default);
 
         encoded[^1] ^= 0x7F;
 
         var exception = Assert.Throws<InvalidDataException>(
-            () => JsonColdStorePayloadCodec.Decode(encoded, options));
+            () => JsonColdStorePayloadCodec.Decode(encoded, options, default));
         Assert.Contains("checksum", exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -143,8 +143,8 @@ public sealed class JsonColdStorePayloadCodecTests
             .Build();
         var payload = "payload without checksum"u8.ToArray();
 
-        var encoded = JsonColdStorePayloadCodec.Encode(payload, options);
-        var decoded = JsonColdStorePayloadCodec.Decode(encoded, options);
+        var encoded = JsonColdStorePayloadCodec.Encode(payload, options, default);
+        var decoded = JsonColdStorePayloadCodec.Decode(encoded, options, default);
 
         Assert.Equal(payload, decoded);
     }
@@ -161,10 +161,10 @@ public sealed class JsonColdStorePayloadCodecTests
             .UseChecksums(verifyOnStartup: true, verifyOnRead: true)
             .Build();
 
-        var encoded = JsonColdStorePayloadCodec.Encode("payload"u8, writeOptions);
+        var encoded = JsonColdStorePayloadCodec.Encode("payload"u8, writeOptions, default);
 
         Assert.Throws<InvalidDataException>(
-            () => JsonColdStorePayloadCodec.Decode(encoded, readOptions));
+            () => JsonColdStorePayloadCodec.Decode(encoded, readOptions, default));
     }
 
     [Fact]
@@ -179,8 +179,8 @@ public sealed class JsonColdStorePayloadCodecTests
             .Build();
         var payload = "authenticated payload"u8.ToArray();
 
-        var encoded = JsonColdStorePayloadCodec.Encode(payload, options);
-        var decoded = JsonColdStorePayloadCodec.Decode(encoded, options);
+        var encoded = JsonColdStorePayloadCodec.Encode(payload, options, default);
+        var decoded = JsonColdStorePayloadCodec.Decode(encoded, options, default);
 
         Assert.Equal(payload, decoded);
     }
@@ -199,10 +199,10 @@ public sealed class JsonColdStorePayloadCodecTests
             .UseChecksums(verifyOnStartup: true, verifyOnRead: true)
             .Build();
 
-        var encoded = JsonColdStorePayloadCodec.Encode("keyed"u8, writeOptions);
+        var encoded = JsonColdStorePayloadCodec.Encode("keyed"u8, writeOptions, default);
 
         var exception = Assert.Throws<InvalidOperationException>(
-            () => JsonColdStorePayloadCodec.Decode(encoded, readOptions));
+            () => JsonColdStorePayloadCodec.Decode(encoded, readOptions, default));
 
         Assert.Contains("integrity key", exception.Message);
     }
@@ -223,10 +223,10 @@ public sealed class JsonColdStorePayloadCodecTests
             .UseIntegrityKey(wrongKey)
             .Build();
 
-        var encoded = JsonColdStorePayloadCodec.Encode("keyed"u8, writeOptions);
+        var encoded = JsonColdStorePayloadCodec.Encode("keyed"u8, writeOptions, default);
 
         Assert.Throws<InvalidDataException>(
-            () => JsonColdStorePayloadCodec.Decode(encoded, readOptions));
+            () => JsonColdStorePayloadCodec.Decode(encoded, readOptions, default));
     }
 
     private static string TestDirectory(string name) =>

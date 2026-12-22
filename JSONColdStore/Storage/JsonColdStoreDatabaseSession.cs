@@ -101,6 +101,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
     {
         ArgumentNullException.ThrowIfNull(options);
 
+        options = options with { Files = new JsonColdStoreFileBinding() };
         JsonColdStoreDatabaseLock? writerLock = existingWriterLock;
         try
         {
@@ -136,6 +137,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             else
             {
                 metadata = await new JsonColdStoreCatalog(options).LoadIfExistsOrCreateTransientAsync(cancellationToken);
+                options.Files!.Take(metadata);
                 records = new JsonColdStoreRecordStore(
                     options,
                     metadata.Policy.EncryptionEnabled,
@@ -178,6 +180,9 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
     {
         var deletedTemporaryFiles = JsonColdStoreTemporaryFileCleaner.DeleteOrphanedAtomicTempFiles(options.DatabaseDirectory);
         var metadata = await new JsonColdStoreCatalog(options).EnsureInitializedAsync(cancellationToken);
+        if (options.Files is null)
+            options = options with { Files = new JsonColdStoreFileBinding() };
+        options.Files!.Take(metadata);
         var records = new JsonColdStoreRecordStore(
             options,
             metadata.Policy.EncryptionEnabled,

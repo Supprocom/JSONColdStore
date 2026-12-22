@@ -162,10 +162,13 @@ internal sealed class JsonColdStoreIndexStore
         else
         {
             var path = GetIndexPath(entityName, indexName);
-            if (!IndexDocumentFileExists(path))
+            var checkedBytes = JsonColdStoreHeads.Applies(_options)
+                ? JsonColdStoreHeads.ReadChecked(_options, GetIndexPathSegments(entityName, indexName))
+                : null;
+            if (checkedBytes is null && !IndexDocumentFileExists(path))
                 return new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
 
-            bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
+            bytes = checkedBytes ?? await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
             // With RequireEncryptedStore a plain index file is not one the store wrote. Rebuild replaces it unread.
             if (_options.Encryption?.RequireEncryptedStore == true
                 && !JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
@@ -176,7 +179,10 @@ internal sealed class JsonColdStoreIndexStore
             }
         }
 
-        var json = DecodeDocument(bytes);
+        var json = JsonColdStorePayloadCodec.DecodeDocument(
+            bytes,
+            _options,
+            JsonColdStoreFilePath.Of(GetIndexPathSegments(entityName, indexName)));
         var document = JsonSerializer.Deserialize<JsonColdStoreIndexDocument>(
             json,
             IndexJsonOptions);
@@ -191,7 +197,7 @@ internal sealed class JsonColdStoreIndexStore
         CancellationToken cancellationToken)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(document, IndexJsonOptions);
-        var bytes = EncodeDocument(json);
+        var bytes = EncodeDocument(json, GetIndexPathSegments(entityName, indexName));
         if (_batch is not null)
         {
             _batch.Stage(GetIndexPathSegments(entityName, indexName), bytes);
@@ -203,18 +209,13 @@ internal sealed class JsonColdStoreIndexStore
             GetIndexPathSegments(entityName, indexName),
             bytes,
             cancellationToken);
+        await JsonColdStoreHeads.UpdateAsync(_options, GetIndexPathSegments(entityName, indexName), bytes, cancellationToken);
     }
 
-    private byte[] EncodeDocument(ReadOnlySpan<byte> json) =>
-        _protectDocuments
-            ? JsonColdStorePayloadCodec.Encode(json, _options)
+    private byte[] EncodeDocument(ReadOnlySpan<byte> json, string[] segments) =>
+        _protectDocuments || _options.Files is { Format: >= JsonColdStoreFileBinding.BoundFormat }
+            ? JsonColdStorePayloadCodec.Encode(json, _options, JsonColdStoreFilePath.Of(segments))
             : json.ToArray();
-
-    /// <summary>The content decides: a store being encrypted holds plain and protected documents side by side.</summary>
-    private byte[] DecodeDocument(ReadOnlySpan<byte> bytes) =>
-        JsonColdStorePayloadCodec.IsEnvelope(bytes)
-            ? JsonColdStorePayloadCodec.Decode(bytes, _options)
-            : bytes.ToArray();
 
     private static void RemoveRecordId(JsonColdStoreIndexDocument document, string recordId)
     {

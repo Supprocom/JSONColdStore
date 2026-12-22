@@ -5500,7 +5500,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             .Build();
         var firstPayload = JsonColdStorePayloadCodec.Decode(
             await File.ReadAllBytesAsync(recordFiles[0]),
-            storageOptions);
+            storageOptions, JsonColdStoreFilePath.In(directory, recordFiles[0]));
         var firstEntity = JsonSerializer.Deserialize<WritableEntity>(firstPayload);
         Assert.NotNull(firstEntity);
 

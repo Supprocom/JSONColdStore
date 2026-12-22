@@ -188,6 +188,7 @@ internal sealed class JsonColdStoreJournal
                 _unfinished);
         }
 
+        JsonColdStoreHeads.AddTo(_options, batch);
         var entry = await StageAsync(batch, cancellationToken).ConfigureAwait(false);
         batch.Clear();
 
@@ -477,7 +478,7 @@ internal sealed class JsonColdStoreJournal
             try
             {
                 var bytes = JsonColdStoreFileReader.ReadAllBytesShared(hashesPath);
-                var json = JsonColdStorePayloadCodec.IsEnvelope(bytes) ? JsonColdStorePayloadCodec.Decode(bytes, _options) : bytes;
+                var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, _options, JsonColdStoreFilePath.Of(hashesTarget));
                 var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
                 var recordId = JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(look.TargetPath));
                 expected = hashes is not null && hashes.TryGetValue(recordId, out var found) ? found : null;
@@ -624,8 +625,8 @@ internal sealed class JsonColdStoreJournal
     private byte[] EncodeManifest(JsonColdStoreJournalManifest manifest)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(manifest, ManifestJsonOptions);
-        return _protectManifests
-            ? JsonColdStorePayloadCodec.Encode(json, _options)
+        return _protectManifests || _options.Files is { Format: >= JsonColdStoreFileBinding.BoundFormat }
+            ? JsonColdStorePayloadCodec.Encode(json, _options, JsonColdStoreFilePath.Of(GetManifestPathSegments(manifest.JournalId)))
             : json;
     }
 }

@@ -178,7 +178,7 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
             () => context.Database.ReadJsonColdStoreAsync<Customer>("broken"));
         Assert.Contains("broken.jcs", exception.Message);
         // The text is still there, inside the envelope.
-        var kept = JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(convertedPath), Configure(Variant.Plain, key).Build(store.Directory));
+        var kept = JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(convertedPath), Configure(Variant.Plain, key).Build(store.Directory), JsonColdStoreFilePath.In(store.Directory, convertedPath));
         Assert.Contains(Marker("BROKEN"), Encoding.UTF8.GetString(kept));
     }
 
@@ -372,7 +372,7 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
             var hashBytes = File.ReadAllBytes(Path.Combine(entityDirectory, "hashes.json"));
             Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(hashBytes));
             var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(
-                JsonColdStorePayloadCodec.Decode(hashBytes, options))!;
+                JsonColdStorePayloadCodec.Decode(hashBytes, options, JsonColdStoreFilePath.In(directory, Path.Combine(entityDirectory, "hashes.json"))))!;
             foreach (var file in Directory.GetFiles(Path.Combine(entityDirectory, "records")))
             {
                 var recordId = JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(file));
@@ -478,7 +478,7 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
             return Encoding.UTF8.GetString(bytes);
 
         var options = new JsonColdStoreOptionsBuilder(directory).UseEncryptionKey(key).Build();
-        return Encoding.UTF8.GetString(JsonColdStorePayloadCodec.Decode(bytes, options));
+        return Encoding.UTF8.GetString(JsonColdStorePayloadCodec.Decode(bytes, options, JsonColdStoreFilePath.Of("_store.json")));
     }
 
     private static async Task<int> CountCommitsAsync(string directory)
@@ -539,14 +539,14 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
 
         var options = Configure(Variant.Plain, key).Build(store.Directory);
         var eventTypes = Directory.GetFiles(Path.Combine(store.Directory, "_events"), "*.jsonl")
-            .SelectMany(File.ReadAllLines)
-            .Where(line => line.Length > 0)
-            .Select(line => JsonDocument.Parse(line).RootElement)
-            .Select(line => line.GetProperty("protected").GetBoolean()
+            .SelectMany(path => File.ReadAllLines(path).Select(text => (File: Path.GetFileName(path), Text: text)))
+            .Where(entry => entry.Text.Length > 0)
+            .Select(entry => (entry.File, Line: JsonDocument.Parse(entry.Text).RootElement))
+            .Select(entry => entry.Line.GetProperty("protected").GetBoolean()
                 ? JsonDocument.Parse(JsonColdStorePayloadCodec.Decode(
-                    Convert.FromBase64String(line.GetProperty("payload").GetString()!),
-                    options)).RootElement.GetProperty("eventType").GetString()
-                : line.GetProperty("event").GetProperty("eventType").GetString())
+                    Convert.FromBase64String(entry.Line.GetProperty("payload").GetString()!),
+                    options, JsonColdStoreFilePath.Of("_events", entry.File))).RootElement.GetProperty("eventType").GetString()
+                : entry.Line.GetProperty("event").GetProperty("eventType").GetString())
             .ToList();
 
         Assert.Equal(1, eventTypes.Count(type => type == "store.encrypted-existing"));
@@ -628,7 +628,7 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
 
             var bytes = File.ReadAllBytes(file);
             Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes), relative);
-            var text = Encoding.UTF8.GetString(JsonColdStorePayloadCodec.Decode(bytes, options));
+            var text = Encoding.UTF8.GetString(JsonColdStorePayloadCodec.Decode(bytes, options, JsonColdStoreFilePath.In(directory, file)));
             // The hashes are of encrypted bytes, which differ by nonce; their keys are what must agree.
             result[relative] = relative.EndsWith("hashes.json", StringComparison.Ordinal)
                 ? string.Join(",", JsonSerializer.Deserialize<Dictionary<string, string>>(text)!.Keys.Order())

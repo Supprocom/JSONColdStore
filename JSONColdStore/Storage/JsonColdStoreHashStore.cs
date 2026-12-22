@@ -93,17 +93,19 @@ internal sealed class JsonColdStoreHashStore
             JsonColdStoreFileGuard.ThrowIfReparsePoint(
                 path,
                 "The JSONColdStore hash document cannot be a reparse point.");
-            if (!JsonColdStoreFileSystem.FileExists(path))
+            var checkedBytes = JsonColdStoreHeads.Applies(_options)
+                ? JsonColdStoreHeads.ReadChecked(_options, segments)
+                : null;
+            if (checkedBytes is null && !JsonColdStoreFileSystem.FileExists(path))
                 return new Dictionary<string, string>(StringComparer.Ordinal);
 
-            bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
-                .ConfigureAwait(false);
+            bytes = checkedBytes
+                ?? await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
+                    .ConfigureAwait(false);
         }
 
         // The content decides: a store being encrypted holds plain and protected documents side by side.
-        var json = JsonColdStorePayloadCodec.IsEnvelope(bytes)
-            ? JsonColdStorePayloadCodec.Decode(bytes, _options)
-            : bytes;
+        var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, _options, JsonColdStoreFilePath.Of(segments));
         var document = JsonSerializer.Deserialize<Dictionary<string, string>>(json, HashJsonOptions);
         return document is null
             ? new Dictionary<string, string>(StringComparer.Ordinal)
@@ -117,8 +119,10 @@ internal sealed class JsonColdStoreHashStore
     {
         var ordered = new SortedDictionary<string, string>(hashes, StringComparer.Ordinal);
         var json = JsonSerializer.SerializeToUtf8Bytes(ordered, HashJsonOptions);
-        var bytes = _protectDocuments ? JsonColdStorePayloadCodec.Encode(json, _options) : json;
         var segments = GetPathSegments(entityName);
+        var bytes = _protectDocuments || _options.Files is { Format: >= JsonColdStoreFileBinding.BoundFormat }
+            ? JsonColdStorePayloadCodec.Encode(json, _options, JsonColdStoreFilePath.Of(segments))
+            : json;
         if (_batch is not null)
         {
             _batch.Stage(segments, bytes);
@@ -127,6 +131,7 @@ internal sealed class JsonColdStoreHashStore
 
         await JsonColdStoreAtomicFileWriter.WriteAsync(_options, segments, bytes, cancellationToken)
             .ConfigureAwait(false);
+        await JsonColdStoreHeads.UpdateAsync(_options, segments, bytes, cancellationToken).ConfigureAwait(false);
     }
 
     internal static string[] GetPathSegments(string entityName) =>
