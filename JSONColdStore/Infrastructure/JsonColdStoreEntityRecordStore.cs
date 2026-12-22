@@ -377,7 +377,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             + "names as the store writes them). Version 0.2.0 allowed this. Delete or move one of the two records "
             + "(list both with AsNoTracking and no filter by the key, or query each type on its own), then call VerifyJsonColdStoreAsync.");
 
-    private async Task<object?> ReadOwnEntityAsync(
+    internal async Task<object?> ReadOwnEntityAsync(
         JsonColdStoreEntityDescriptor descriptor,
         object keyValue,
         CancellationToken cancellationToken)

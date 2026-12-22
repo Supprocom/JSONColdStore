@@ -571,6 +571,13 @@ internal static class JsonColdStoreQueryExecutor
             cancellationToken.ThrowIfCancellationRequested();
             foreach (var apply in assignmentAppliers)
                 apply(entity);
+
+            // As a database does it: a changed row has a new row version.
+            foreach (var property in entityDescriptor.Properties)
+            {
+                if (property.Metadata is { } metadata && JsonColdStoreConcurrencyTokens.IsGenerated(metadata))
+                    property.SetValue(entity, JsonColdStoreConcurrencyTokens.NextVersion(property.ClrType, property.GetValue(entity)));
+            }
         }
 
         // A record is named, checked and written under its own type, which may be derived from the queried one.
@@ -2569,6 +2576,8 @@ internal sealed record JsonColdStoreQueryPlan(
     {
         var builder = Parse(query);
         var model = queryContext.Context.Model;
+        if (builder.Projection is not null)
+            builder.Projection = (LambdaExpression)new EfPropertyRewriter(model).Visit(builder.Projection);
         var filterPaths = new HashSet<string>(StringComparer.Ordinal);
         var projectionPaths = new HashSet<string>(StringComparer.Ordinal);
         CheckUserExpressions(builder, model, filterPaths, projectionPaths);
@@ -3064,14 +3073,15 @@ internal sealed record JsonColdStoreQueryPlan(
     private static void AddFilters(JsonColdStoreQueryPlanBuilder builder, Expression expression)
     {
         var lambda = UnquoteLambda(expression);
-        var body = new EfPropertyRewriter().Visit(lambda.Body)!;
+        var body = new EfPropertyRewriter(null).Visit(lambda.Body)!;
         foreach (var filterBody in SplitConjunction(body))
             builder.Filters.Add(Expression.Lambda(filterBody, lambda.Parameters));
     }
 
     // DbSet.Find builds its key predicate with EF.Property<T>(entity, "Key"). A mapped CLR property
-    // is read directly so the access-path chooser sees a plain member comparison.
-    private sealed class EfPropertyRewriter : ExpressionVisitor
+    // is read directly so the access-path chooser sees a plain member comparison. With a model (projections,
+    // where GetDatabaseValues asks for every property), a shadow property is read too.
+    private sealed class EfPropertyRewriter(IModel? model) : ExpressionVisitor
     {
         protected override Expression VisitMethodCall(MethodCallExpression node)
         {
@@ -3085,6 +3095,16 @@ internal sealed record JsonColdStoreQueryPlan(
                 {
                     Expression member = Expression.Property(instance, property);
                     return member.Type == node.Type ? member : Expression.Convert(member, node.Type);
+                }
+
+                if (model?.FindEntityType(instance.Type)?.FindProperty(name) is { } mapped && mapped.IsShadowProperty())
+                {
+                    return Expression.Call(
+                        typeof(JsonColdStoreShadowPropertyStore),
+                        nameof(JsonColdStoreShadowPropertyStore.Read),
+                        [node.Type],
+                        instance,
+                        Expression.Constant(name));
                 }
             }
 
