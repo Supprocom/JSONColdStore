@@ -373,7 +373,7 @@ public sealed class JsonColdStoreOldIndexTests
             Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
             Assert.Equal(Six + ",i9", string.Join(",", await TagIndexAsync(directory)));
             Assert.False(File.Exists(fragileIndex));
-            Assert.Contains(log, line => line.Contains("Fragile", StringComparison.Ordinal) && line.Contains("InvalidOperationException", StringComparison.Ordinal));
+            Assert.Contains(log, line => line.Contains("Fragile", StringComparison.Ordinal) && line.Contains("index files were deleted", StringComparison.Ordinal));
             await using var db = new Db(directory);
             var exception = await Assert.ThrowsAnyAsync<Exception>(() => db.Database.ReadJsonColdStoreIndexAsync<Fragile>("Name", "n"));
             Assert.Contains("missing", exception.ToString(), StringComparison.OrdinalIgnoreCase);

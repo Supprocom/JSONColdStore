@@ -144,11 +144,11 @@ internal sealed class JsonColdStoreEntityRecordStore
             foreach (var folder in Directory.EnumerateDirectories(entitiesDirectory).Order(StringComparer.Ordinal))
             {
                 var name = Path.GetFileName(folder);
-                var indexes = Path.Combine(folder, "indexes");
-                if (known.Contains(name) || !Directory.Exists(indexes))
+                var indexFolder = Path.Combine(folder, "indexes");
+                if (known.Contains(name) || !Directory.Exists(indexFolder))
                     continue;
 
-                foreach (var file in Directory.EnumerateFiles(indexes, "*.json").Order(StringComparer.Ordinal))
+                foreach (var file in Directory.EnumerateFiles(indexFolder, "*.json").Order(StringComparer.Ordinal))
                     batch.Delete(["entities", name, "indexes", Path.GetFileName(file)]);
 
                 report.UnknownTypesCleared.Add(name);
