@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -43,6 +44,9 @@ internal sealed class JsonColdStoreCatalog
             throw new InvalidOperationException(
                 "This JSONColdStore database is encrypted and requires a configured encryption key.");
         }
+
+        // Before a new store file is written, the key has to be shown to be the one of the files.
+        ThrowIfNoEncryptedFileDecrypts();
 
         var metadata = JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
 
@@ -92,6 +96,51 @@ internal sealed class JsonColdStoreCatalog
         }
 
         return metadata;
+    }
+
+    private void ThrowIfNoEncryptedFileDecrypts()
+    {
+        if (_options.Encryption is null)
+            return;
+
+        var files = JsonColdStoreDirectoryWalker.EnumerateFiles(
+                JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "entities"))
+            .Prepend(JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "_model.json"))
+            .Where(JsonColdStoreFileSystem.FileExists);
+        var decodeOptions = _options with
+        {
+            Files = null,
+            Encryption = _options.Encryption with { RequireEncryptedStore = false },
+            // Only the key of the encryption is asked about here.
+            Integrity = _options.Integrity with { Key = null, VerifyOnRead = false },
+        };
+        var encrypted = false;
+        foreach (var file in files)
+        {
+            var bytes = JsonColdStoreFileReader.ReadAllBytesShared(file);
+            if (!JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
+                continue;
+
+            encrypted = true;
+            try
+            {
+                _ = JsonColdStorePayloadCodec.Decode(
+                    bytes,
+                    decodeOptions,
+                    JsonColdStoreFilePath.In(_options.DatabaseDirectory, file));
+                return;
+            }
+            catch (Exception exception) when (exception is InvalidDataException or CryptographicException)
+            {
+            }
+        }
+
+        if (encrypted)
+        {
+            throw new InvalidOperationException(
+                "This JSONColdStore folder has no _store.json, and none of its encrypted files can be decrypted with "
+                + "the configured key. Nothing was changed. Configure the store's key, or restore _store.json from a backup.");
+        }
     }
 
     private bool HasHeadsFile() => JsonColdStoreFileSystem.FileExists(

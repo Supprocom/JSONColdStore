@@ -331,18 +331,7 @@ public sealed class JsonColdStoreBoundFilesTests
         context.Customers.Add(NewCustomer(20));
         await context.SaveChangesAsync();
 
-        var options = Options(directory, key);
-        var events = Directory.GetFiles(Path.Combine(directory, "_events"), "*.jsonl")
-            .SelectMany(file => File.ReadAllLines(file).Where(line => line.Length > 0).Select(line =>
-            {
-                var entry = System.Text.Json.JsonDocument.Parse(line).RootElement;
-                return entry.GetProperty("protected").GetBoolean()
-                    ? System.Text.Encoding.UTF8.GetString(JsonColdStorePayloadCodec.Decode(
-                        Convert.FromBase64String(entry.GetProperty("payload").GetString()!),
-                        options,
-                        JsonColdStoreFilePath.Of("_events", Path.GetFileName(file))))
-                    : line;
-            }));
+        var events = Events(directory, key);
         Assert.Contains(events, text => text.Contains("store.taken-as-found", StringComparison.Ordinal));
     }
 
@@ -452,14 +441,74 @@ public sealed class JsonColdStoreBoundFilesTests
         await context.Database.VerifyJsonColdStoreAsync();
     }
 
-    // The files as releases before this format wrote them: the same content in the first format.
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task AnEncryptedStoreInTheFirstFormatIsConvertedByTheNextSave(bool storeFileEncrypted)
+    [Fact]
+    public async Task AFileTheKeyCantDecryptStaysIsNamedAndCanBeRepaired()
     {
         using var key = NewKey();
         var directory = await NewStoreAsync(key);
+        await RewriteInTheFirstFormatAsync(directory, key, storeFileEncrypted: true);
+        var options = Options(directory, key);
+        var damaged = Directory.GetFiles(Records(directory)).Order(StringComparer.Ordinal).First();
+        var place = JsonColdStoreFilePath.In(directory, damaged);
+        var bytes = JsonColdStorePayloadCodec.Encode(
+            JsonColdStorePayloadCodec.Decode(await File.ReadAllBytesAsync(damaged), options, place),
+            options with { Integrity = options.Integrity with { EnableChecksums = false } },
+            place);
+        bytes[^1] ^= 1;
+        await File.WriteAllBytesAsync(damaged, bytes);
+
+        await using (var context = Open(directory, key))
+        {
+            context.Customers.Add(NewCustomer(20));
+            await context.SaveChangesAsync();
+        }
+
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(damaged));
+        Assert.Contains(
+            Events(directory, key),
+            text => text.Contains("store.kept-undecryptable-files", StringComparison.Ordinal)
+                && text.Contains(Path.GetFileName(damaged), StringComparison.Ordinal));
+        await using (var context = Open(directory, key))
+        {
+            var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.Customers.ToListAsync());
+            Assert.Contains("wasn't converted", exception.ToString());
+        }
+
+        await using var repaired = Open(directory, key);
+        var result = await repaired.Database.RepairJsonColdStoreAsync();
+
+        Assert.Equal(1, result.QuarantinedRecords);
+        Assert.False(File.Exists(damaged));
+        Assert.Equal(3, (await repaired.Customers.ToListAsync()).Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WithoutTheStoreFileAKeyThatDecryptsNothingChangesNothing(bool firstFormat)
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        if (firstFormat)
+            await RewriteInTheFirstFormatAsync(directory, key, storeFileEncrypted: true);
+        File.Delete(Path.Combine(directory, "_store.json"));
+        var before = Snapshot(directory);
+
+        using var other = NewKey();
+        await using var context = Open(directory, other);
+        context.Customers.Add(NewCustomer(20));
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+
+        Assert.Contains("none of its encrypted files can be decrypted", exception.ToString());
+        Assert.Equal(before, Snapshot(directory));
+    }
+
+    // The files of a store as the first format has them: no binding, and nothing of the newer format beside them.
+    private static async Task RewriteInTheFirstFormatAsync(
+        string directory,
+        JsonColdStoreEncryptionKey key,
+        bool storeFileEncrypted)
+    {
         var options = Options(directory, key);
         foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).ToArray())
         {
@@ -490,6 +539,35 @@ public sealed class JsonColdStoreBoundFilesTests
 
             await File.WriteAllBytesAsync(file, JsonColdStorePayloadCodec.Encode(json, options, default));
         }
+    }
+
+    // The event lines, decrypted.
+    private static string[] Events(string directory, JsonColdStoreEncryptionKey key)
+    {
+        var options = Options(directory, key);
+        return Directory.GetFiles(Path.Combine(directory, "_events"), "*.jsonl")
+            .SelectMany(file => File.ReadAllLines(file).Where(line => line.Length > 0).Select(line =>
+            {
+                var entry = System.Text.Json.JsonDocument.Parse(line).RootElement;
+                return entry.GetProperty("protected").GetBoolean()
+                    ? System.Text.Encoding.UTF8.GetString(JsonColdStorePayloadCodec.Decode(
+                        Convert.FromBase64String(entry.GetProperty("payload").GetString()!),
+                        options,
+                        JsonColdStoreFilePath.Of("_events", Path.GetFileName(file))))
+                    : line;
+            }))
+            .ToArray();
+    }
+
+    // The files as releases before this format wrote them: the same content in the first format.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnEncryptedStoreInTheFirstFormatIsConvertedByTheNextSave(bool storeFileEncrypted)
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        await RewriteInTheFirstFormatAsync(directory, key, storeFileEncrypted);
 
         // The hashes are of the files as they were before the rewrite, so they are left to the conversion.
         await using var context = Open(directory, key);

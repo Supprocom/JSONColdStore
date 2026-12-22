@@ -198,7 +198,13 @@ internal static class JsonColdStorePayloadCodec
 
         var bound = envelope.Version == BoundVersion;
         if (!bound && options.Files is { Strict: true })
-            throw new InvalidDataException("The payload is in an older file format than the store's.");
+        {
+            // The conversion leaves an older file only when the key can't decrypt it.
+            throw new InvalidDataException(
+                envelope.Encrypted && !Decrypts(envelope, options)
+                    ? "The file couldn't be decrypted with the store's key and wasn't converted."
+                    : "The payload is in an older file format than the store's.");
+        }
 
         if (bound && options.Files is { Format: >= JsonColdStoreFileBinding.BoundFormat } files
             && files.StoreId != envelope.StoreId)
@@ -261,6 +267,27 @@ internal static class JsonColdStorePayloadCodec
         }
 
         return payload;
+    }
+
+    // For a file of the first format, whose encryption is bound to nothing.
+    private static bool Decrypts(Envelope envelope, JsonColdStoreOptions options)
+    {
+        if (!string.IsNullOrEmpty(envelope.KeyId)
+            && !string.IsNullOrEmpty(options.Encryption!.KeyId)
+            && !string.Equals(envelope.KeyId, options.Encryption.KeyId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        try
+        {
+            _ = Decrypt(envelope.Payload.Span, envelope.Nonce.Span, envelope.Tag.Span, options.Encryption!.Key, []);
+            return true;
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
     }
 
     private static bool ShouldTryCompression(JsonColdStoreCompression compression, int byteCount) =>

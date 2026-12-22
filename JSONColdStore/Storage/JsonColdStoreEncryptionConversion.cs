@@ -50,6 +50,8 @@ internal sealed class JsonColdStoreEncryptionConversion
     private readonly string _root;
     private readonly HashSet<string> _legacyFolders;
     private readonly List<string> _notEncrypted = [];
+    // Encrypted files that the configured key can't decrypt; they stay as they are.
+    private readonly SortedSet<string> _keptUndecryptable = new(StringComparer.Ordinal);
     private long _batchBytes;
     private Dictionary<string, string>? _hashes;
     private string? _hashesEntity;
@@ -255,6 +257,16 @@ internal sealed class JsonColdStoreEncryptionConversion
         await JsonColdStoreHeads.RebuildAsync(options, metadata.Policy.EncryptionEnabled, cancellationToken)
             .ConfigureAwait(false);
         settings.AfterStep?.Invoke("heads");
+        // Before the pending marks are cleared: a conversion stopped here runs again and names them again.
+        if (conversion._keptUndecryptable.Count > 0)
+        {
+            await new JsonColdStoreEventLog(options, protectEvents: true).AppendAsync(
+                "store.kept-undecryptable-files",
+                detail: string.Join(", ", conversion._keptUndecryptable),
+                cancellationToken: cancellationToken,
+                evenIfDisabled: true).ConfigureAwait(false);
+        }
+
         metadata = metadata with
         {
             EncryptionPending = false,
@@ -370,7 +382,7 @@ internal sealed class JsonColdStoreEncryptionConversion
             {
                 _hashes = await hashStore.ReadAllAsync(entityName, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is JsonException or InvalidDataException)
+            catch (Exception ex) when (ex is JsonException or InvalidDataException or CryptographicException)
             {
                 // A broken hash document is still encrypted, as it is, below.
             }
@@ -447,7 +459,8 @@ internal sealed class JsonColdStoreEncryptionConversion
                 files++;
             }
 
-            if (recordId is not null)
+            // A file that stays because it can't be decrypted keeps its other copies too.
+            if (recordId is not null && !_keptUndecryptable.Contains(RelativePath(path)))
                 _records.StageSiblingDeletes(_batch, targetSegments);
 
             if (_batch.Files.Count >= _settings.BatchFiles || _batchBytes >= _settings.BatchBytes)
@@ -740,7 +753,8 @@ internal sealed class JsonColdStoreEncryptionConversion
     /// The bytes as a bound envelope, encrypted with a key configured, or null when they already are one. Plain bytes are taken as they
     /// are, without parsing, so a hand-broken record is kept and reports its error on read. An envelope without
     /// encryption (compression or a checksum only) is decoded and encoded again; one that cannot be decoded is
-    /// kept whole inside the new envelope.
+    /// kept whole inside the new envelope. Null also for an encrypted one that the key can't decrypt, which stays
+    /// as it is.
     /// </summary>
     private byte[]? Protect(byte[] bytes, JsonColdStoreFilePath from, JsonColdStoreFilePath to)
     {
@@ -761,18 +775,28 @@ internal sealed class JsonColdStoreEncryptionConversion
                 : _options.Encryption with { RequireEncryptedStore = false },
             Integrity = _options.Integrity with { VerifyOnRead = JsonColdStorePayloadCodec.HasChecksum(bytes) },
         };
+        byte[] plaintext;
         try
         {
-            return JsonColdStorePayloadCodec.Encode(
-                JsonColdStorePayloadCodec.Decode(bytes, decodeOptions, from),
-                _options,
-                to);
+            plaintext = JsonColdStorePayloadCodec.Decode(bytes, decodeOptions, from);
         }
         catch (InvalidDataException)
         {
             return JsonColdStorePayloadCodec.Encode(bytes, _options, to);
         }
+        catch (CryptographicException)
+        {
+            _keptUndecryptable.Add(RelativePath(JsonColdStorePathValidator.GetSafeChildPath(
+                _options.DatabaseDirectory,
+                from.Value.Split('/'))));
+            return null;
+        }
+
+        return JsonColdStorePayloadCodec.Encode(plaintext, _options, to);
     }
+
+    private string RelativePath(string path) =>
+        Path.GetRelativePath(_options.DatabaseDirectory, path).Replace(Path.DirectorySeparatorChar, '/');
 
     /// <summary>
     /// Whether the path is a link, which the conversion never follows. An error looking at it is an error,
