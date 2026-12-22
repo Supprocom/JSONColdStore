@@ -1080,8 +1080,13 @@ internal sealed class JsonColdStoreRecordStore
 
             if (missing.Length > 0)
             {
+                // The ids are keys, which a sealed name doesn't show: the files are named.
+                var names = JsonColdStoreRecordNames.For(_options, segment);
+                var files = missing.Take(5)
+                    .Select(recordId => names.Name(recordId) + JsonColdStoreRecordFiles.EnvelopeExtension);
                 throw new InvalidDataException(
-                    $"Records listed as saved have no file in '{records}': {string.Join(", ", missing.Take(5))}. "
+                    $"Records listed as saved have no file in '{records}': {string.Join(", ", files)}"
+                    + (missing.Length > 5 ? $" and {missing.Length - 5} more. " : ". ")
                     + "Restore the whole store from a backup, or call RepairJsonColdStoreAsync(takeFilesAsTheyAre: "
                     + "true) to keep the files as they are now. Nothing was changed.");
             }
