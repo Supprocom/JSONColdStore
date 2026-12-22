@@ -786,7 +786,7 @@ internal sealed class JsonColdStoreEncryptionConversion
     private async Task ConvertSnapshotsAsync(CancellationToken cancellationToken)
     {
         var snapshotsDirectory = Path.Combine(_root, "_snapshots");
-        if (!Exists(snapshotsDirectory))
+        if (!Exists(snapshotsDirectory) || IsLink(snapshotsDirectory))
             return;
 
         var failures = new List<string>();
@@ -895,7 +895,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         var root = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory);
         List<string> stores = [root];
         var snapshots = Path.Combine(root, "_snapshots");
-        if (Exists(snapshots))
+        if (Exists(snapshots) && !IsLink(snapshots))
             stores.AddRange(Directory.EnumerateDirectories(snapshots).Where(snapshot => !IsLink(snapshot)));
 
         foreach (var store in stores)
