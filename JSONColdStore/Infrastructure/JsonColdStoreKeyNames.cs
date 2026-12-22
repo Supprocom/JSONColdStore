@@ -25,7 +25,7 @@ internal static class JsonColdStoreKeyNames
         var oldId = key.CreateRecordIdFromValues(keyValues);
         var oldIsExact = !oldId.StartsWith(JsonColdStoreNameEncoder.ExactIdMarker);
         for (var index = 0; index < keyValues.Count; index++)
-            oldIsExact &= TextIsExact(Named(key.Properties[index], keyValues[index]), keyValues.Count > 1);
+            oldIsExact &= TextIsExact(key.ToProviderKeyValue(index, keyValues[index]), keyValues.Count > 1);
 
         var fits = JsonColdStoreNameEncoder.GetRecordFileNameLength(oldId) <= JsonColdStoreNameEncoder.MaxFileNameLength;
         return new JsonColdStoreNames(
@@ -36,7 +36,7 @@ internal static class JsonColdStoreKeyNames
 
     // One text per key: what tells two keys apart, also where their old names do not.
     internal static string ExactText(JsonColdStoreKeyDescriptor key, IReadOnlyList<object?> keyValues) =>
-        string.Join('\u001F', keyValues.Select((value, index) => Part(Stored(key.Properties[index], value))));
+        string.Join('\u001F', keyValues.Select((value, index) => Part(key.ToProviderKeyValue(index, value))));
 
     // A key of a type that is not read back as it was written (a struct with a constructor and no setters comes
     // back as its default value) says nothing about which record this is: every instance is its own.
@@ -67,23 +67,14 @@ internal static class JsonColdStoreKeyNames
     internal static bool HasSeveralSpellings(JsonColdStoreKeyDescriptor key) =>
         key.Properties.Any(property =>
         {
-            var type = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
+            var type = Nullable.GetUnderlyingType(property.StoredType) ?? property.StoredType;
             return type == typeof(decimal) || type == typeof(double) || type == typeof(float)
                 || property.Metadata?.FindAnnotation("ValueComparer") is not null
                 || property.Metadata?.FindAnnotation("ValueComparerType") is not null
                 // A runtime model keeps no annotation: a text comparer is asked directly.
-                || (type == typeof(string) && property.Metadata?.GetKeyValueComparer() is { } comparer
+                || (property.ClrType == typeof(string) && property.Metadata?.GetKeyValueComparer() is { } comparer
                     && (comparer.Equals("a", "A") || comparer.Equals("a", "a ")));
         });
-
-    // The value the old name is made of. To be pointed at ToProviderKeyValue when keys apply converters.
-    private static object? Named(JsonColdStorePropertyDescriptor property, object? value) => value;
-
-    // The value as stored: after the model's converter.
-    private static object? Stored(JsonColdStorePropertyDescriptor property, object? value) =>
-        value is not null && property.Metadata?.GetValueConverter() is { } converter
-            ? converter.ConvertToProvider(value)
-            : value;
 
     private static bool TextIsExact(object? value, bool composite) => value switch
     {

@@ -64,7 +64,7 @@ internal static class JsonColdStoreConcurrencyTokens
                     cancellationToken)
                 .ConfigureAwait(false);
             if (record is not null
-                && tokens.All(token => Same(token, ReadStored(descriptor, record, token), read.GetOriginalValue(token))))
+                && tokens.All(token => Unchanged(descriptor, record, token, read.GetOriginalValue(token))))
             {
                 records[entry] = record;
                 continue;
@@ -173,6 +173,24 @@ internal static class JsonColdStoreConcurrencyTokens
         var next = await JsonColdStoreCounters.IssueRowVersionAsync(options, seen, cancellationToken).ConfigureAwait(false);
         foreach (var (entity, property) in versions)
             property.SetValue(entity, Version(property.ClrType, next));
+    }
+
+    // The value read back equals the one the context has, or both are stored as the same value: a converter may
+    // round or otherwise change a value on the way, and the context still holds what it saved.
+    private static bool Unchanged(JsonColdStoreEntityDescriptor descriptor, object record, IProperty token, object? original)
+    {
+        var stored = ReadStored(descriptor, record, token);
+        if (Same(token, stored, original))
+            return true;
+
+        if (token.DeclaringType is IComplexType || descriptor.FindProperty(token.Name) is not { IsConverted: true } property)
+            return false;
+
+        var left = property.ToStored(stored);
+        var right = property.ToStored(original);
+        return left is byte[] bytes && right is byte[] others
+            ? bytes.AsSpan().SequenceEqual(others)
+            : Equals(left, right);
     }
 
     private static object? ReadStored(JsonColdStoreEntityDescriptor descriptor, object record, IProperty property) =>

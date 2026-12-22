@@ -176,17 +176,16 @@ internal static class JsonColdStoreKeyGeneration
                 {
                     var count = type.Key.PropertyNames.Count;
                     var part = type.Key.PropertyNames.ToList().IndexOf(property.Name);
+                    var keyProperty = type.Key.Properties[part];
                     foreach (var recordId in session.Records.ListRecordIds(type.EntityName))
                     {
-                        // An exact name holds the key's exact text, after the converter if there is one.
+                        // An exact name holds the key's exact text, of the stored values.
                         string[] parts = !JsonColdStoreNameEncoder.IsExactId(recordId)
                             ? count == 1 ? [recordId] : recordId.Split('\u001F')
-                            : property.GetValueConverter() is null
-                                && JsonColdStoreNameEncoder.TryDecodeExactText(recordId, out var text)
-                                    ? text.Split('\u001F')
-                                    : [];
-                        if (parts.Length == count
-                            && long.TryParse(parts[part], NumberStyles.Integer, CultureInfo.InvariantCulture, out var number))
+                            : JsonColdStoreNameEncoder.TryDecodeExactText(recordId, out var text)
+                                ? text.Split('\u001F')
+                                : [];
+                        if (parts.Length == count && TryReadNumber(keyProperty, parts[part], out var number))
                         {
                             highest = Math.Max(highest, number);
                         }
@@ -203,6 +202,31 @@ internal static class JsonColdStoreKeyGeneration
 
         if (changed)
             await JsonColdStoreCounters.WriteAsync(options, counters, cancellationToken).ConfigureAwait(false);
+    }
+
+    // The key's number from its part of a record name. The name of a converted key holds the stored value.
+    private static bool TryReadNumber(JsonColdStorePropertyDescriptor property, string text, out long number)
+    {
+        if (!property.IsConverted)
+            return long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out number);
+
+        number = 0;
+        try
+        {
+            var converter = property.Conversion!.Converter;
+            var type = Nullable.GetUnderlyingType(converter.ProviderClrType) ?? converter.ProviderClrType;
+            object provider = type == typeof(string) ? text
+                : type == typeof(byte[]) ? Convert.FromHexString(text)
+                : type == typeof(Guid) ? Guid.Parse(text)
+                : Convert.ChangeType(text, type, CultureInfo.InvariantCulture);
+            number = Number(converter.ConvertFromProvider(provider));
+            return true;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // A name that is not the converter's form says nothing about a number.
+            return false;
+        }
     }
 
     // The number after the highest one, or an error that says what to do when the key's type has none.

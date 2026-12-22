@@ -277,7 +277,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             EntityWriteJsonOptions);
 
         if (JsonColdStoreNameEncoder.IsExactId(recordId))
-            StageExactNamesFormat();
+            StageExactNamesFormat(_batch);
         var hash = _session.Records.StageRecordWrite(_batch, descriptor.EntityName, recordId, payload);
         await _hashStore.SetAsync(descriptor.EntityName, recordId, hash, cancellationToken);
         await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry, cancellationToken);
@@ -384,13 +384,13 @@ internal sealed partial class JsonColdStoreEntityRecordStore
 
     // In the same journal entry as the first record with such a name. Asked of the batch, not remembered in the
     // session: a save that is refused takes its batch with it.
-    private void StageExactNamesFormat()
+    private void StageExactNamesFormat(JsonColdStoreJournalBatch batch)
     {
         string[] target = [JsonColdStoreCatalog.StoreFileName];
-        if (_session.Metadata.FormatVersion >= JsonColdStoreCatalog.ExactNamesFormatVersion || _batch.TryGet(target, out _))
+        if (_session.Metadata.FormatVersion >= JsonColdStoreCatalog.ExactNamesFormatVersion || batch.TryGet(target, out _))
             return;
 
-        _batch.Stage(
+        batch.Stage(
             target,
             new JsonColdStoreCatalog(_session.Options).CreateMetadataBytes(
                 _session.Metadata with { FormatVersion = JsonColdStoreCatalog.ExactNamesFormatVersion }));
@@ -587,7 +587,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         }
 
         var matcher = keyValues.Count == 1 && keyValues[0] is { } value
-            ? JsonColdStoreIndexLookup.KeyNameMatcher(descriptor.Key.ClrTypes[0], value)
+            ? JsonColdStoreIndexLookup.KeyNameMatcher(descriptor.Key.Properties[0], value)
             : null;
         return listed.Where(recordId =>
             matcher is null || JsonColdStoreNameEncoder.IsExactId(recordId) || matcher(recordId));
@@ -634,11 +634,19 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     internal static bool IsKey(
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreStoredKey stored,
-        IReadOnlyList<object?> requested) =>
-        descriptor.Key.ReadsBackExactly()
+        IReadOnlyList<object?> requested)
+    {
+        bool SameStoredText() => Enumerable.Range(0, stored.Json.Count)
+            .All(i => ToJson(descriptor.Key.ToProviderKeyValue(i, requested[i])) == stored.Json[i]);
+
+        // A converted key is the same when it is stored as the same value, or when its comparer says so.
+        if (descriptor.Key.Properties.Any(property => property.IsConverted))
+            return SameStoredText() || descriptor.Key.KeysEqual(stored.Values, requested);
+
+        return descriptor.Key.ReadsBackExactly()
             ? descriptor.Key.KeysEqual(stored.Values, requested)
-            : Enumerable.Range(0, stored.Json.Count)
-                .All(i => ToJson(descriptor.Key.ToProviderKeyValue(i, requested[i])) == stored.Json[i]);
+            : SameStoredText();
+    }
 
     internal static string ToJson(object? value) =>
         value is null ? "null" : JsonSerializer.Serialize(value, value.GetType(), EntityWriteJsonOptions);
@@ -954,11 +962,14 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             .Select((value, index) => JsonColdStoreKeyDescriptor.CreateRecordIdPart(descriptor.Key.PropertyNames[index], value))
             .ToArray();
 
+        // The name of a converted key is the text of the stored value, not of the key: such records are opened.
+        var converted = descriptor.Key.Properties.Any(property => property.IsConverted);
         foreach (var recordId in _session.Records.ListRecordIds(descriptor.EntityName).ToArray())
         {
             cancellationToken.ThrowIfCancellationRequested();
             // An exact name is not the text of the key: such a record is opened.
-            if (!JsonColdStoreNameEncoder.IsExactId(recordId)
+            if (!converted
+                && !JsonColdStoreNameEncoder.IsExactId(recordId)
                 && (count == 1 ? [recordId] : recordId.Split('\u001F')) is var parts
                 && parts.Length == count)
             {
@@ -2477,14 +2488,18 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 if (!TryGetJsonProperty(root, property.Name, out var value))
                     continue;
 
-                var problem = JsonColdStorePlainValueCheck.Check(value, property.ClrType);
+                // A converted property holds a value of its provider type.
+                if (value.ValueKind == JsonValueKind.Null && property.IsConverted)
+                    continue;
+
+                var problem = JsonColdStorePlainValueCheck.Check(value, property.StoredType);
                 if (problem is not null)
                 {
                     throw JsonColdStorePlainRecord.Error(
                         filePath,
                         PositionOf(property.Name),
                         $"property '{property.Name}' value {JsonColdStorePlainValueCheck.Describe(value)} "
-                        + $"cannot be read as {JsonColdStorePlainValueCheck.DescribeType(property.ClrType)}: {problem}.");
+                        + $"cannot be read as {JsonColdStorePlainValueCheck.DescribeType(property.StoredType)}: {problem}.");
                 }
             }
 

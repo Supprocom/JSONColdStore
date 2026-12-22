@@ -610,9 +610,9 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
         return HasExactText(type) || ReadBackTypes.Contains(type);
     }
 
-    // A converted key is compared by its stored text: the converter need not give the same value back.
+    // A converted key is read back through its converter.
     internal bool ReadsBackExactly() =>
-        Properties.All(property => !property.IsConverted && ReadsBackExactly(property.ClrType));
+        Properties.All(property => property.IsConverted || ReadsBackExactly(property.ClrType));
 
     // The value of one key part as the files hold it. The value given is the model's.
     internal object? ToProviderKeyValue(int index, object? value) => Properties[index].ToStored(value);

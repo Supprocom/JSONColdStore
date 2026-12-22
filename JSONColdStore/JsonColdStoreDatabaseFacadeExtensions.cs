@@ -312,7 +312,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         await JsonColdStoreKeyGeneration.CreateMissingCountersAsync(
             repairOptions,
             context.Model,
-            JsonColdStoreModelDescriptor.Create(context),
+            // The store's own: it knows which values the files hold converted.
+            entityStore.ModelDescriptor,
             session,
             cancellationToken);
         var result = await session.Records.RepairAllRecordsAsync(cancellationToken);

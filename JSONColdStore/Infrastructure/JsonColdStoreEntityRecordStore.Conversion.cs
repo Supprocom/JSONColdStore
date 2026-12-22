@@ -205,7 +205,10 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         var encrypted = _session.Metadata.Policy.EncryptionEnabled;
         var indexStore = new JsonColdStoreIndexStore(_session.Options, encrypted, batch);
         var hashStore = new JsonColdStoreHashStore(_session.Options, encrypted, batch);
-        var newIds = NewRecordIds(records, pending);
+        var newIds = await NewRecordIdsAsync(records, pending, cancellationToken);
+
+        if (newIds.Any(JsonColdStoreNameEncoder.IsExactId))
+            StageExactNamesFormat(batch);
 
         for (var index = 0; index < records.Count; index++)
         {
@@ -218,6 +221,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             }
         }
 
+        var uniqueValues = new HashSet<(string Entity, string Index, string Value)>();
         foreach (var descriptor in pending)
         {
             var own = Enumerable.Range(0, records.Count)
@@ -249,7 +253,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                     if (!buckets.TryGetValue(key, out var ids))
                         buckets[key] = ids = [];
                     ids.Add(newIds[index]);
-                    if (definition.IsUnique && ids.Count > 1 && records[index].IndexValues[position].All(value => value is not null))
+                    if (definition.IsUnique && records[index].IndexValues[position].All(value => value is not null)
+                        && !uniqueValues.Add((definition.DeclaringEntityName, definition.StorageName, key)))
                     {
                         throw new InvalidOperationException(
                             $"Converting the values of '{descriptor.EntityName}' would put two records under one value of the "
@@ -385,28 +390,36 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 .ToArray());
     }
 
-    // Two keys of one hierarchy that become one key through the conversion stop it, and both are named.
-    private string[] NewRecordIds(
+    // The new names, as a save would give them: the text of the stored key, or its exact form where that text is
+    // not exact, too long or taken. Two keys of one hierarchy with one exact form are one key: that stops the
+    // conversion, and both are named.
+    private async Task<string[]> NewRecordIdsAsync(
         IReadOnlyList<ConvertedRecord> records,
-        IReadOnlyList<JsonColdStoreEntityDescriptor> pending)
+        IReadOnlyList<JsonColdStoreEntityDescriptor> pending,
+        CancellationToken cancellationToken)
     {
         var ids = new string[records.Count];
-        var taken = new Dictionary<(string Root, string Id), int>();
+        var keys = new Dictionary<(string Root, string Key), int>();
+        var taken = new HashSet<(string Entity, string Name)>();
         for (var index = 0; index < records.Count; index++)
         {
             var record = records[index];
-            ids[index] = record.Descriptor.Key.CreateRecordIdFromValues(record.Key);
             var types = _modelDescriptor.TypesOfHierarchy(record.Descriptor);
             var root = types.Select(type => type.EntityName).Order(StringComparer.Ordinal).First();
-            if (taken.TryGetValue((root, ids[index]), out var other))
-                throw KeysBecomeOne(record.Descriptor, records[other].Key, record.Key);
+            var identity = JsonColdStoreKeyNames.ExactText(record.Descriptor.Key, record.Key);
+            if (!keys.TryAdd((root, identity), index))
+                throw KeysBecomeOne(record.Descriptor, records[keys[(root, identity)]].Key, record.Key);
 
-            taken[(root, ids[index])] = index;
-            foreach (var type in types)
+            foreach (var type in types.Where(type => !pending.Contains(type)))
             {
-                if (!pending.Contains(type) && _session.Records.RecordExists(type.EntityName, ids[index]))
+                if ((await FindRecordIdAsync(type, record.Key, cancellationToken)).RecordId is not null)
                     throw KeysBecomeOne(record.Descriptor, record.Key, record.Key);
             }
+
+            var names = JsonColdStoreKeyNames.For(record.Descriptor.Key, record.Key);
+            ids[index] = names.OldIsExact && taken.Add(ClaimedName(record.Descriptor, names.OldId!))
+                ? names.OldId!
+                : names.ExactId;
         }
 
         return ids;

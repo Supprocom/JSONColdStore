@@ -2067,8 +2067,11 @@ internal static class JsonColdStoreQueryExecutor
             var comparer = property.GetValueComparer() is IJsonColdStoreChangeComparer
                 ? ValueComparer.CreateDefault(property.ClrType, favorStructuralComparisons: false)
                 : property.GetValueComparer();
-            if (JsonColdStorePropertyConversion.For(property) is null
-                && !comparer.Equals(value, JsonColdStoreEntityRecordStore.ReadBack(value)))
+            // A converted value comes back through its converter, not through JSON.
+            var back = JsonColdStorePropertyConversion.For(property) is { } conversion
+                ? conversion.Converter.ConvertFromProvider(conversion.ToProvider(value))
+                : JsonColdStoreEntityRecordStore.ReadBack(value);
+            if (!comparer.Equals(value, back))
             {
                 throw Unsupported(
                     $"A record can't be found by a value of type {value.GetType().Name}: stored, it is not read back as a value "
