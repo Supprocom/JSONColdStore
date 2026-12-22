@@ -1963,6 +1963,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             }
         }
 
+        JsonColdStoreComplexValues.ReadInto(entityType, root, entity, descriptor.EntityName);
         return entity;
     }
 
@@ -2001,7 +2002,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
     }
 
-    private static bool TryGetJsonProperty(
+    internal static bool TryGetJsonProperty(
         JsonElement element,
         string propertyName,
         out JsonElement value)
