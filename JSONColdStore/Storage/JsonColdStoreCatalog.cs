@@ -486,7 +486,12 @@ internal sealed class JsonColdStoreCatalog
                 throw NoKeyedChecksum();
 
             if (_options.Integrity.Key is null)
-                throw NoIntegrityKey();
+            {
+                // A store file that is not encrypted, opened with an encryption key: the key is being added.
+                throw _options.Encryption is null
+                    ? NoIntegrityKey()
+                    : NoIntegrityKey(" Configure the store's integrity key, then add the encryption key.");
+            }
         }
 
         return JsonColdStorePayloadCodec.IsEnvelope(bytes)
@@ -506,8 +511,8 @@ internal sealed class JsonColdStoreCatalog
             : bytes.ToArray();
     }
 
-    private static InvalidOperationException NoIntegrityKey() => new(
-        "This store was written with an integrity key, and none is configured. Nothing was changed.");
+    private static InvalidOperationException NoIntegrityKey(string hint = "") => new(
+        "This store was written with an integrity key, and none is configured. Nothing was changed." + hint);
 
     private static InvalidOperationException NoKeyedChecksum() => new(
         "_store.json carries no keyed checksum, and the store has an integrity key. Nothing was changed. "
