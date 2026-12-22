@@ -620,7 +620,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
 
         Assert.True(context.Database.EnsureCreated());
 
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(context.Model);
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(context);
         var sharedDescriptor = Assert.Single(modelDescriptor.Entities, entity => entity.IsSharedType);
         var sharedRecordId = sharedDescriptor.CreateRecordIdFromEntity(
             new Dictionary<string, object?>
@@ -1875,7 +1875,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         var model = CreateWritableModel();
         var store = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(model));
+            JsonColdStoreTestModels.Descriptor(model));
 
         var read = await store.ReadEntityAsync<WritableEntity>(entity.Id);
         Assert.NotNull(read);
@@ -1908,7 +1908,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         var model = CreateWritableModel();
         var store = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(model));
+            JsonColdStoreTestModels.Descriptor(model));
 
         var read = await store.ReadEntityAsync<WritableEntity>(entity.Id);
         Assert.Null(read);
@@ -5312,7 +5312,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
 
     private static async Task WriteModelCatalogAsync(string directory, IModel model)
     {
-        var descriptor = JsonColdStoreModelDescriptor.Create(model);
+        var descriptor = JsonColdStoreTestModels.Descriptor(model);
         var snapshot = JsonColdStoreModelSnapshot.FromDescriptor(descriptor);
         var hashBytes = JsonSerializer.SerializeToUtf8Bytes(snapshot, ModelHashJsonOptions);
         var document = new JsonColdStoreModelDocument
@@ -5606,15 +5606,16 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
 
     private static Microsoft.EntityFrameworkCore.Metadata.IModel CreateWritableModel()
     {
-        var modelBuilder = new ModelBuilder(new Microsoft.EntityFrameworkCore.Metadata.Conventions.ConventionSet());
-        modelBuilder.Entity<WritableEntity>(entity =>
+        return JsonColdStoreTestModels.Build(modelBuilder =>
         {
-            entity.HasKey(value => value.Id);
-            entity.HasIndex(value => value.Value);
-            entity.HasIndex(value => value.Score);
-            entity.Property(value => value.AccessTokensInvalidatedAt);
+            modelBuilder.Entity<WritableEntity>(entity =>
+            {
+                entity.HasKey(value => value.Id);
+                entity.HasIndex(value => value.Value);
+                entity.HasIndex(value => value.Score);
+                entity.Property(value => value.AccessTokensInvalidatedAt);
+            });
         });
-        return modelBuilder.FinalizeModel();
     }
 
     private sealed class WritableDbContext(DbContextOptions<WritableDbContext> options) : DbContext(options)

@@ -220,13 +220,13 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         }
 
         var legacyRecords = new JsonColdStoreLegacyRecordStore(_options);
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model);
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context);
         return !modelDescriptor.Entities.Any(legacyRecords.HasAnyRecordFile);
     }
 
     private async Task EnsureStoreFilesAsync(JsonColdStoreDatabaseLock writerLock, CancellationToken cancellationToken)
     {
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model);
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context);
         await using var session = await JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(
             _options,
             writerLock,
@@ -294,7 +294,7 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             return false;
         }
 
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model);
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context);
         var legacyRecords = new JsonColdStoreLegacyRecordStore(_options);
         foreach (var descriptor in modelDescriptor.Entities)
         {
@@ -326,7 +326,7 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
                 _options,
                 metadata.Policy.EncryptionEnabled);
             return await modelCatalog.EnsureCompatibleAsync(
-                JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model),
+                JsonColdStoreModelDescriptor.Create(_currentDbContext.Context),
                 createIfMissing: false,
                 cancellationToken).ConfigureAwait(false);
         }

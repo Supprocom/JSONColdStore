@@ -20,14 +20,17 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
     private readonly JsonColdStoreOptions _options;
     private readonly JsonColdStoreTransactionManager _transactionManager;
+    private readonly ICurrentDbContext _currentContext;
     private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
 
     public JsonColdStoreDatabase(
         IDbContextOptions contextOptions,
         IDbContextTransactionManager transactionManager,
-        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger,
+        ICurrentDbContext currentContext)
     {
         ArgumentNullException.ThrowIfNull(contextOptions);
+        _currentContext = currentContext ?? throw new ArgumentNullException(nameof(currentContext));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
@@ -100,7 +103,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         if (entries.Count == 0 && deleteWithSave is null)
             return 0;
 
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(model ?? entries[0].Context.Model);
+        var context = entries.Count > 0 ? entries[0].Context : _currentContext.Context;
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(context, model ?? context.Model);
         if (deleteWithSave is null && _transactionManager.CurrentJsonColdStoreTransaction is not null)
         {
             var batch = CreateTransactionalSaveBatch(entries, entries[0].Context.Model, modelDescriptor);
