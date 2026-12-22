@@ -27,7 +27,7 @@ public sealed class JsonColdStoreInheritanceTests
     }
 
     [Theory, MemberData(nameof(Modes))]
-    public void FindIncludeAndTheDirectReadsFollowTheType(bool encrypted)
+    public async Task FindIncludeAndTheDirectReadsFollowTheType(bool encrypted)
     {
         using var context = Seeded(encrypted);
 
@@ -39,10 +39,10 @@ public sealed class JsonColdStoreInheritanceTests
         Assert.Equal("PUP", context.Entry(context.Animals.Single(a => a.Id == "p")).Property("Kind").CurrentValue);
 
         using var reader = Open(context.Directory, encrypted);
-        Assert.Equal("d:Dog", Describe(reader.Database.ReadJsonColdStoreAsync<Animal>("d").GetAwaiter().GetResult()!));
+        Assert.Equal("d:Dog", Describe((await reader.Database.ReadJsonColdStoreAsync<Animal>("d"))!));
         Assert.Equal(
             ["c:Cat", "d:Dog", "p:Puppy"],
-            reader.Database.ScanJsonColdStoreAsync<Animal>().GetAwaiter().GetResult().Select(Describe).OrderBy(x => x).ToArray());
+            (await reader.Database.ScanJsonColdStoreAsync<Animal>()).Select(Describe).OrderBy(x => x).ToArray());
     }
 
     [Theory, MemberData(nameof(Modes))]
