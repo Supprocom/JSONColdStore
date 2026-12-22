@@ -308,6 +308,12 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context));
+        await JsonColdStoreKeyGeneration.CreateMissingCountersAsync(
+            repairOptions,
+            context.Model,
+            JsonColdStoreModelDescriptor.Create(context),
+            session,
+            cancellationToken);
         var result = await session.Records.RepairAllRecordsAsync(cancellationToken);
         var rebuiltIndexRecordCount = await entityStore.RebuildIndexesAsync(cancellationToken);
         session.Records.Journal.ThrowIfUnfinished();

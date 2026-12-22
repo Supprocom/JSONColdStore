@@ -276,6 +276,100 @@ public sealed class JsonColdStoreGeneratedKeyTests
         Assert.Equal(4, AddBlog(after));
     }
 
+    private static string CounterFile(Stores stores) =>
+        System.IO.Path.Combine(stores.Path, "_transactions", "counters.json");
+
+    private static void AddTwoBlogsAndForgetTheCounter(Stores stores)
+    {
+        using (var c = stores.Jcs())
+        {
+            Assert.Equal(1, AddBlog(c));
+            Assert.Equal(2, AddBlog(c));
+        }
+
+        File.Delete(CounterFile(stores));
+    }
+
+    // ExecuteDelete is not supported: it stops before anything is removed, so no number leaves the store that way.
+    [Fact]
+    public void ExecuteDeleteInAStoreWithoutACounterRemovesNothing()
+    {
+        using var stores = new Stores();
+        AddTwoBlogsAndForgetTheCounter(stores);
+        using var after = stores.Jcs();
+        Assert.ThrowsAny<Exception>(() => after.Set<Blog>().Where(b => b.Id == 2).ExecuteDelete());
+        Assert.Equal(3, AddBlog(after));
+        Assert.Equal(3, after.Set<Blog>().AsNoTracking().Count());
+    }
+
+    [Fact]
+    public async Task ARecordThatRepairSetsAsideKeepsItsNumber()
+    {
+        using var stores = new Stores();
+        AddTwoBlogsAndForgetTheCounter(stores);
+        var record = Assert.Single(Directory.EnumerateFiles(stores.Path, "2.json", SearchOption.AllDirectories));
+        File.WriteAllText(record, "damaged");
+        using var after = stores.Jcs();
+        var result = await after.Database.RepairJsonColdStoreAsync();
+        Assert.Equal(1, result.QuarantinedRecords);
+        Assert.Equal(3, AddBlog(after));
+    }
+
+    public sealed class NeverCtx(DbContextOptions options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder b) =>
+            b.Entity<Big>().Property(x => x.Id).ValueGeneratedNever();
+    }
+
+    [Fact]
+    public void KeysTheApplicationSetsNeedNoCounter()
+    {
+        using var stores = new Stores();
+        using var c = new NeverCtx(new DbContextOptionsBuilder()
+            .UseJsonColdStoreDatabase(stores.Path, o => o.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .Options);
+        var big = new Big { Id = 7, Name = "a" };
+        c.Add(big);
+        c.SaveChanges();
+        c.Remove(big);
+        c.SaveChanges();
+        Assert.False(File.Exists(CounterFile(stores)));
+    }
+
+    public class Small { public short Id { get; set; } public string Name { get; set; } = ""; }
+
+    public sealed class SmallCtx(DbContextOptions options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder b) => b.Entity<Small>();
+    }
+
+    [Fact]
+    public void AKeyTypeWithNoNumberLeftIsNamedAndNothingIsSaved()
+    {
+        using var stores = new Stores();
+        SmallCtx Open() => new(new DbContextOptionsBuilder()
+            .UseJsonColdStoreDatabase(stores.Path, o => o.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .Options);
+        using (var c = Open())
+        {
+            c.Add(new Small { Id = short.MaxValue, Name = "last" });
+            c.SaveChanges();
+        }
+
+        var counters = File.ReadAllText(CounterFile(stores));
+        using (var c = Open())
+        {
+            c.Add(new Small { Name = "one more" });
+            var error = Assert.Throws<InvalidOperationException>(() => c.SaveChanges());
+            Assert.Contains("Small.Id", error.Message);
+            Assert.Contains("long", error.Message);
+        }
+
+        Assert.Equal(counters, File.ReadAllText(CounterFile(stores)));
+        using var read = Open();
+        Assert.Equal("last", Assert.Single(read.Set<Small>().AsNoTracking().ToList()).Name);
+    }
+
     public class Item { public string Name { get; set; } = ""; }
     public class Owner { public string Id { get; set; } = ""; public List<Item> Items { get; set; } = new(); }
 

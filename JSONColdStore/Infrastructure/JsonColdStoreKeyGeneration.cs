@@ -51,7 +51,9 @@ internal static class JsonColdStoreKeyGeneration
         var type = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
         return (type == typeof(int) || type == typeof(long) || type == typeof(short))
             && property.IsPrimaryKey()
-            && !property.IsForeignKey();
+            && !property.IsForeignKey()
+            // A key the application always sets (ValueGeneratedNever) has no counter and costs nothing.
+            && (property.ValueGenerated & ValueGenerated.OnAdd) != 0;
     }
 
     // Replaces the temporary key values of the added entries. Runs under the writer lock before anything is
@@ -117,14 +119,14 @@ internal static class JsonColdStoreKeyGeneration
         foreach (var (entry, property, _) in pending)
         {
             var name = CounterName(property);
-            var next = checked((long)counters[name] + 1);
+            var next = After((long)counters[name], entry, property);
             // The number is taken after all (a store that an older version wrote to since): read the names.
             if (!listed.Contains(name)
                 && await IsTakenAsync(model, store, entry, property, next, cancellationToken).ConfigureAwait(false))
             {
                 var stored = await HighestStoredAsync(model, store, entry, property, cancellationToken)
                     .ConfigureAwait(false);
-                next = checked(Math.Max(next, stored) + 1);
+                next = After(Math.Max(next, stored), entry, property);
                 listed.Add(name);
             }
 
@@ -137,6 +139,80 @@ internal static class JsonColdStoreKeyGeneration
             await JsonColdStoreCounters.WriteAsync(options, counters, cancellationToken).ConfigureAwait(false);
 
         ThrowIfATemporaryValueIsLeft(entries, pending.Select(item => item.Temporary).ToHashSet());
+    }
+
+    // A removal of records that doesn't come through a save (Repair sets damaged ones aside) would take their
+    // numbers with it in a store that has no counter yet. From the record names alone: a damaged record can't be
+    // opened.
+    internal static async Task CreateMissingCountersAsync(
+        JsonColdStoreOptions options,
+        IModel model,
+        JsonColdStoreModelDescriptor descriptors,
+        JsonColdStoreDatabaseSession session,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<string, ulong> counters;
+        try
+        {
+            counters = await JsonColdStoreCounters.ReadAsync(options, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidDataException)
+        {
+            // Repair writes an unreadable counter file anew.
+            return;
+        }
+
+        var changed = false;
+        foreach (var entityType in model.GetEntityTypes().Where(type => type.BaseType is null))
+        {
+            foreach (var property in entityType.FindPrimaryKey()?.Properties.Where(IsGenerated) ?? [])
+            {
+                var name = CounterName(property);
+                if (counters.ContainsKey(name))
+                    continue;
+
+                var highest = 0L;
+                foreach (var type in descriptors.TypesOfHierarchy(descriptors.FindEntity(entityType)))
+                {
+                    var count = type.Key.PropertyNames.Count;
+                    var part = type.Key.PropertyNames.ToList().IndexOf(property.Name);
+                    foreach (var recordId in session.Records.ListRecordIds(type.EntityName))
+                    {
+                        var parts = count == 1 ? [recordId] : recordId.Split('\u001F');
+                        if (parts.Length == count
+                            && long.TryParse(parts[part], NumberStyles.Integer, CultureInfo.InvariantCulture, out var number))
+                        {
+                            highest = Math.Max(highest, number);
+                        }
+                    }
+                }
+
+                if (highest > 0)
+                {
+                    counters[name] = (ulong)highest;
+                    changed = true;
+                }
+            }
+        }
+
+        if (changed)
+            await JsonColdStoreCounters.WriteAsync(options, counters, cancellationToken).ConfigureAwait(false);
+    }
+
+    // The number after the highest one, or an error that says what to do when the key's type has none.
+    private static long After(long highest, IUpdateEntry entry, IProperty property)
+    {
+        var type = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
+        var end = type == typeof(short) ? short.MaxValue : type == typeof(int) ? int.MaxValue : long.MaxValue;
+        if (highest < end)
+            return highest + 1;
+
+        var way = type == typeof(long)
+            ? "Set the keys in the application (ValueGeneratedNever)."
+            : "Use a key of type long, or set the keys in the application (ValueGeneratedNever).";
+        throw new InvalidOperationException(
+            $"JSONColdStore can't generate a key for '{entry.EntityType.DisplayName()}.{property.Name}': the highest "
+            + $"number given or stored is the last one of {type.Name}. {way} Nothing was saved.");
     }
 
     // A primary key is declared by the root of its hierarchy.
