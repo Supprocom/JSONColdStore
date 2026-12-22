@@ -298,6 +298,122 @@ public sealed class JsonColdStoreBoundFilesTests
         Assert.Equal(before, await File.ReadAllBytesAsync(storeFile));
     }
 
+    [Fact]
+    public async Task WithoutTheStoreFileAndTheHeadsAMinimumFormatRefusesAndWritesNothing()
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        File.Delete(Path.Combine(directory, "_store.json"));
+        File.Delete(Path.Combine(directory, JsonColdStoreHeads.FileName));
+        var before = Snapshot(directory);
+
+        await using var context = new StoreContext(directory, builder =>
+        {
+            Configure(Plain, key).Apply(builder);
+            builder.UseMinimumFileFormat(3);
+        });
+        context.Customers.Add(NewCustomer(20));
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+
+        Assert.Contains("minimum file format", exception.ToString());
+        Assert.Equal(before, Snapshot(directory));
+    }
+
+    [Fact]
+    public async Task WithoutTheStoreFileAndTheHeadsTheFilesAreTakenAndTheEventSaysSo()
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        File.Delete(Path.Combine(directory, "_store.json"));
+        File.Delete(Path.Combine(directory, JsonColdStoreHeads.FileName));
+
+        await using var context = Open(directory, key);
+        context.Customers.Add(NewCustomer(20));
+        await context.SaveChangesAsync();
+
+        var options = Options(directory, key);
+        var events = Directory.GetFiles(Path.Combine(directory, "_events"), "*.jsonl")
+            .SelectMany(file => File.ReadAllLines(file).Where(line => line.Length > 0).Select(line =>
+            {
+                var entry = System.Text.Json.JsonDocument.Parse(line).RootElement;
+                return entry.GetProperty("protected").GetBoolean()
+                    ? System.Text.Encoding.UTF8.GetString(JsonColdStorePayloadCodec.Decode(
+                        Convert.FromBase64String(entry.GetProperty("payload").GetString()!),
+                        options,
+                        JsonColdStoreFilePath.Of("_events", Path.GetFileName(file))))
+                    : line;
+            }));
+        Assert.Contains(events, text => text.Contains("store.taken-as-found", StringComparison.Ordinal));
+    }
+
+    // Every file below the folder but the locks, with its content.
+    private static SortedDictionary<string, string> Snapshot(string directory) =>
+        new(
+            Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
+                .Where(file => !Path.GetRelativePath(directory, file).StartsWith("_locks", StringComparison.Ordinal))
+                .ToDictionary(file => Path.GetRelativePath(directory, file), file => Convert.ToBase64String(File.ReadAllBytes(file))),
+            StringComparer.Ordinal);
+
+    [Theory]
+    [InlineData("model", false)]
+    [InlineData("model", true)]
+    [InlineData("hashes", false)]
+    [InlineData("hashes", true)]
+    [InlineData("index", false)]
+    [InlineData("index", true)]
+    public async Task ARepairTakesADocumentThatWasPutBackOrRemoved(string which, bool removed)
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        var file = which switch
+        {
+            "model" => Path.Combine(directory, "_model.json"),
+            "hashes" => Path.Combine(Entity(directory), "hashes.json"),
+            _ => Directory.GetFiles(Path.Combine(Entity(directory), "indexes")).Order(StringComparer.Ordinal).First(),
+        };
+        byte[] earlier;
+        if (which == "model")
+        {
+            // The model doesn't change between saves: the same content, written another time, is another file.
+            await using var session = await JsonColdStoreDatabaseSession.OpenAsync(Options(directory, key));
+            var place = JsonColdStoreFilePath.Of("_model.json");
+            earlier = JsonColdStorePayloadCodec.Encode(
+                JsonColdStorePayloadCodec.Decode(await File.ReadAllBytesAsync(file), session.Options, place),
+                session.Options,
+                place);
+        }
+        else
+        {
+            earlier = await File.ReadAllBytesAsync(file);
+        }
+
+        await using (var context = Open(directory, key))
+        {
+            foreach (var customer in await context.Customers.ToListAsync())
+            {
+                customer.City += "x";
+                customer.Code += "x";
+                customer.Name += "x";
+            }
+
+            await context.SaveChangesAsync();
+        }
+
+        if (removed)
+            File.Delete(file);
+        else
+            await File.WriteAllBytesAsync(file, earlier);
+
+        await using var repaired = Open(directory, key);
+        var result = await repaired.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
+
+        Assert.Contains(
+            removed ? result.MissingFiles : result.ChangedFiles,
+            path => Path.GetFileName(path) == Path.GetFileName(file));
+        Assert.Equal(3, (await repaired.Customers.ToListAsync()).Count);
+        _ = await repaired.Customers.Where(customer => customer.City == Marker("CITY1") + "x").ToListAsync();
+    }
+
     // The files as releases before this format wrote them: the same content in the first format.
     [Theory]
     [InlineData(true)]

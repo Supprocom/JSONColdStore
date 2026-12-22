@@ -50,11 +50,12 @@ internal sealed class JsonColdStoreCatalog
         // _store.json doesn't make them unreadable.
         var protects = _options.Encryption is not null || _options.Integrity.Key is not null;
         var found = protects ? FindBoundFile() : null;
+        var empty = !HoldsStoreContent();
+        var hasHeads = HasHeadsFile();
+        // Asked before anything is written: the new store file must not stand for more than the files show.
+        ThrowIfFoundFilesAreBelowMinimum(empty, found, hasHeads);
         if (protects)
         {
-            var empty = found is null && !FolderHoldsFilesBesidesLocks();
-            var hasHeads = JsonColdStoreFileSystem.FileExists(
-                JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, JsonColdStoreHeads.FileName));
             metadata = metadata with
             {
                 FileFormat = found is not null && !hasHeads
@@ -74,7 +75,49 @@ internal sealed class JsonColdStoreCatalog
             metadata = metadata with { EncryptionPending = true };
 
         await WriteMetadataAsync(metadata, cancellationToken);
+        if (protects && !empty && !hasHeads)
+        {
+            var files = new JsonColdStoreFileBinding();
+            files.Take(metadata);
+            await new JsonColdStoreEventLog(_options with { Files = files }, metadata.Policy.EncryptionEnabled)
+                .AppendAsync(
+                    "store.taken-as-found",
+                    detail: "_store.json and _heads.json were missing; the files were taken as they are.",
+                    cancellationToken: cancellationToken,
+                    evenIfDisabled: true);
+        }
+
         return metadata;
+    }
+
+    private bool HasHeadsFile() => JsonColdStoreFileSystem.FileExists(
+        JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, JsonColdStoreHeads.FileName));
+
+    // Locks and the mark of a creation that has not seeded yet are no content of a store.
+    private bool HoldsStoreContent() =>
+        JsonColdStoreFileSystem.DirectoryExists(_options.DatabaseDirectory)
+        && JsonColdStoreDirectoryWalker.EnumerateFiles(
+                _options.DatabaseDirectory,
+                shouldSkipDirectory: directory => string.Equals(
+                    Path.GetFileName(directory),
+                    "_locks",
+                    StringComparison.Ordinal))
+            .Any(file => !string.Equals(Path.GetFileName(file), "_seed-pending.json", StringComparison.Ordinal));
+
+    // Without a store file there is only what the files show, and the minimum format holds for them too.
+    private void ThrowIfFoundFilesAreBelowMinimum(bool empty, (Guid StoreId, bool Keyed)? found, bool hasHeads)
+    {
+        if (_options.MinimumFileFormat <= 1 || empty)
+            return;
+
+        var format = found is null ? 1 : hasHeads ? JsonColdStoreFileBinding.CheckedFormat : JsonColdStoreFileBinding.BoundFormat;
+        if (format < _options.MinimumFileFormat || (_options.Integrity.Key is not null && found is not { Keyed: true }))
+        {
+            throw new InvalidOperationException(
+                $"The configured minimum file format is {_options.MinimumFileFormat}, the folder has no _store.json, "
+                + "and its files don't show that they are all in that format. Nothing was written. Restore _store.json "
+                + "from a backup.");
+        }
     }
 
     private bool MayConvertFoundFiles() =>
@@ -161,9 +204,20 @@ internal sealed class JsonColdStoreCatalog
         JsonColdStoreDirectoryGuard.ThrowIfExistingDatabaseRootIsReparsePoint(_options.DatabaseDirectory);
 
         var storeFile = GetStoreFilePath();
-        return StoreFileExists(storeFile)
-            ? await LoadAndValidateAsync(cancellationToken)
-            : JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
+        if (StoreFileExists(storeFile))
+            return await LoadAndValidateAsync(cancellationToken);
+
+        // A reader of a folder without a store file holds it to the same minimum.
+        if (_options.MinimumFileFormat > 1)
+        {
+            var empty = !HoldsStoreContent();
+            var found = !empty && (_options.Encryption is not null || _options.Integrity.Key is not null)
+                ? FindBoundFile()
+                : null;
+            ThrowIfFoundFilesAreBelowMinimum(empty, found, !empty && HasHeadsFile());
+        }
+
+        return JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
     }
 
     internal async Task<JsonColdStoreStoreMetadata> LoadAndValidateAsync(
