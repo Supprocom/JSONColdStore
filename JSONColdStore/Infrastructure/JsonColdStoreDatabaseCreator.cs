@@ -1,8 +1,11 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
 
@@ -10,15 +13,25 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
 {
     private readonly JsonColdStoreOptions _options;
     private readonly ICurrentDbContext _currentDbContext;
+    private readonly IDatabase _database;
+    private readonly IUpdateAdapterFactory _updateAdapterFactory;
+
+    // Written before the store's files when the model has seed rows, and removed by the save that writes
+    // them. While it exists the store was created but its seed rows were not written (a kill in between).
+    private static readonly string[] SeedMarkerPath = ["_seed-pending.json"];
 
     public JsonColdStoreDatabaseCreator(
         IDbContextOptions contextOptions,
-        ICurrentDbContext currentDbContext)
+        ICurrentDbContext currentDbContext,
+        IDatabase database,
+        IUpdateAdapterFactory updateAdapterFactory)
     {
         ArgumentNullException.ThrowIfNull(contextOptions);
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
         _currentDbContext = currentDbContext ?? throw new ArgumentNullException(nameof(currentDbContext));
+        _database = database ?? throw new ArgumentNullException(nameof(database));
+        _updateAdapterFactory = updateAdapterFactory ?? throw new ArgumentNullException(nameof(updateAdapterFactory));
     }
 
     public bool EnsureDeleted()
@@ -48,6 +61,17 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             JsonColdStoreCatalog.StoreFileName);
         if (!JsonColdStoreCatalog.StoreFileExists(storeFilePath))
         {
+            // A creation that was stopped right after the seed marker leaves only that file.
+            var markerFilePath = JsonColdStorePathValidator.GetSafeChildPath(
+                _options.DatabaseDirectory,
+                [.. SeedMarkerPath]);
+            if (File.Exists(markerFilePath)
+                && Directory.EnumerateFileSystemEntries(databaseDirectory).Count() == 1)
+            {
+                File.Delete(markerFilePath);
+                return false;
+            }
+
             if (Directory.EnumerateFileSystemEntries(databaseDirectory).Any())
             {
                 throw new InvalidOperationException(
@@ -88,17 +112,44 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
 
     public bool EnsureCreated()
     {
-        return EnsureCreatedAsync()
-            .GetAwaiter()
-            .GetResult();
+        var seeder = _currentDbContext.Context.GetService<IDbContextOptions>().FindExtension<CoreOptionsExtension>();
+        if (seeder?.Seeder is null && seeder?.AsyncSeeder is not null)
+        {
+            throw new InvalidOperationException(
+                "A synchronous store management operation was performed and no synchronous seed delegate "
+                + "has been provided, however an asynchronous seed delegate was. Set 'UseSeeding' option with "
+                + "a delegate equivalent to the one supplied in 'UseAsyncSeeding'.");
+        }
+
+        var (existed, created) = CreateAsync(CancellationToken.None).GetAwaiter().GetResult();
+        seeder?.Seeder?.Invoke(_currentDbContext.Context, created);
+        return !existed;
     }
 
-    public Task<bool> EnsureCreatedAsync(CancellationToken cancellationToken = default)
+    public async Task<bool> EnsureCreatedAsync(CancellationToken cancellationToken = default)
     {
-        return EnsureCreatedInternalAsync(cancellationToken);
+        var seeder = _currentDbContext.Context.GetService<IDbContextOptions>().FindExtension<CoreOptionsExtension>();
+        if (seeder?.AsyncSeeder is null && seeder?.Seeder is not null)
+        {
+            throw new InvalidOperationException(
+                "An asynchronous store management operation was performed and no asynchronous seed delegate "
+                + "has been provided, however a synchronous seed delegate was. Set 'UseAsyncSeeding' option with "
+                + "a delegate equivalent to the one supplied in 'UseSeeding'.");
+        }
+
+        var (existed, created) = await CreateAsync(cancellationToken).ConfigureAwait(false);
+        if (seeder?.AsyncSeeder is not null)
+            await seeder.AsyncSeeder(_currentDbContext.Context, created, cancellationToken).ConfigureAwait(false);
+
+        return !existed;
     }
 
-    private async Task<bool> EnsureCreatedInternalAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Creates the store's files and, when this call is the one that creates the store, writes the model's
+    /// <c>HasData</c> rows in one save. <c>Created</c> is also true when an earlier call created the store but was
+    /// stopped before that save, so the rows are written now.
+    /// </summary>
+    private async Task<(bool Existed, bool Created)> CreateAsync(CancellationToken cancellationToken)
     {
         var storeFilePath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
@@ -109,6 +160,29 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         var existed = JsonColdStoreCatalog.StoreFileExists(storeFilePath)
             && JsonColdStoreModelCatalog.ModelFileExists(modelFilePath);
 
+        var designModel = _currentDbContext.Context.GetService<IDesignTimeModel>().Model;
+        var hasSeedData = designModel.GetEntityTypes().Any(entityType => entityType.GetSeedData().Any());
+        var markerFilePath = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. SeedMarkerPath]);
+        if (!existed && hasSeedData)
+        {
+            await JsonColdStoreAtomicFileWriter.WriteAsync(
+                _options,
+                SeedMarkerPath,
+                "{}"u8.ToArray(),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        await EnsureStoreFilesAsync(cancellationToken).ConfigureAwait(false);
+
+        var seedPending = hasSeedData && File.Exists(markerFilePath);
+        if (seedPending)
+            await SaveSeedDataAsync(designModel, cancellationToken).ConfigureAwait(false);
+
+        return (existed, !existed || seedPending);
+    }
+
+    private async Task EnsureStoreFilesAsync(CancellationToken cancellationToken)
+    {
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             _options,
             acquireWriterLock: true,
@@ -117,8 +191,27 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.ImportLegacyRecordsAsync(cancellationToken).ConfigureAwait(false);
+    }
 
-        return !existed;
+    // As EF's in-memory provider does it: the rows come from the design-time model, go through a standalone
+    // update adapter, and are saved by the provider's own save. That save also removes the marker.
+    private async Task SaveSeedDataAsync(IModel designModel, CancellationToken cancellationToken)
+    {
+        var adapter = _updateAdapterFactory.CreateStandalone(designModel);
+        var entries = new List<IUpdateEntry>();
+        foreach (var entityType in designModel.GetEntityTypes())
+        {
+            foreach (var seed in entityType.GetSeedData())
+            {
+                var entry = adapter.CreateEntry(seed, entityType);
+                entry.EntityState = EntityState.Added;
+                entries.Add(entry);
+            }
+        }
+
+        await ((JsonColdStoreDatabase)_database)
+            .SaveSeedAsync(entries, designModel, SeedMarkerPath, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public bool CanConnect()

@@ -74,15 +74,28 @@ internal sealed class JsonColdStoreDatabase : IDatabase
     private static NotSupportedException Unsupported(string message) =>
         new("JSONColdStore EF provider support is incomplete: " + message);
 
+    /// <summary>
+    /// Saves the seed rows of the model in one journal entry that also removes the pending-seed marker,
+    /// so a kill leaves all of the rows and no marker, or none of the rows and the marker.
+    /// </summary>
+    internal Task<int> SaveSeedAsync(
+        IList<IUpdateEntry> entries,
+        IModel model,
+        string[] markerPath,
+        CancellationToken cancellationToken) =>
+        SaveChangesInternalAsync(entries, cancellationToken, model, markerPath);
+
     private async Task<int> SaveChangesInternalAsync(
         IList<IUpdateEntry> entries,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IModel? model = null,
+        string[]? deleteWithSave = null)
     {
-        if (entries.Count == 0)
+        if (entries.Count == 0 && deleteWithSave is null)
             return 0;
 
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(entries[0].Context.Model);
-        if (_transactionManager.CurrentJsonColdStoreTransaction is not null)
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(model ?? entries[0].Context.Model);
+        if (deleteWithSave is null && _transactionManager.CurrentJsonColdStoreTransaction is not null)
         {
             var batch = CreateTransactionalSaveBatch(entries, entries[0].Context.Model, modelDescriptor);
             _transactionManager.EnqueueSaveBatch(batch);
@@ -93,10 +106,15 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             _options,
             acquireWriterLock: true,
             cancellationToken);
-        var entityStore = new JsonColdStoreEntityRecordStore(
-            session,
-            modelDescriptor,
-            new JsonColdStoreJournalBatch());
+        if (deleteWithSave is not null
+            && !File.Exists(JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. deleteWithSave])))
+        {
+            // Another process wrote the seed rows between the creator's check and the writer lock.
+            return 0;
+        }
+
+        var journalBatch = new JsonColdStoreJournalBatch();
+        var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, journalBatch);
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
         EnsureInsertedKeysAreNew(pendingChanges, entityStore);
         await ValidatePendingUniqueIndexesAsync(
@@ -141,6 +159,9 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                     break;
             }
         }
+
+        if (deleteWithSave is not null)
+            journalBatch.Delete(deleteWithSave);
 
         await entityStore.CommitAsync(cancellationToken);
         return saved;
