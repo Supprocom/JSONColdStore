@@ -1956,17 +1956,30 @@ internal static class JsonColdStoreQueryExecutor
         [typeof(float)] = [typeof(double)],
     };
 
+    // The value of an expression with every conversion in it applied: (int)d is 5 for d = 5.7, and (byte)i wraps.
+    // Only a conversion that changes no value is dropped: to object (boxing), or to the nullable form of the same type.
     internal static object? Evaluate(QueryContext queryContext, Expression expression)
     {
-        var unwrapped = UnwrapConvert(expression);
-        if (unwrapped is ConstantExpression constant)
+        var current = expression;
+        while (current.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked
+            && ((UnaryExpression)current).Method is null
+            && IsBoxingOrNullableLift(((UnaryExpression)current).Operand.Type, current.Type))
+        {
+            current = ((UnaryExpression)current).Operand;
+        }
+
+        if (current is ConstantExpression constant)
             return constant.Value;
-        if (unwrapped is QueryParameterExpression parameter)
+        if (current is QueryParameterExpression parameter)
             return queryContext.Parameters[parameter.Name];
 
-        var boxed = Expression.Convert(unwrapped, typeof(object));
+        var bound = new QueryParameterBindingVisitor(queryContext).Visit(current)!;
+        var boxed = Expression.Convert(bound, typeof(object));
         return Expression.Lambda<Func<object?>>(boxed).Compile().Invoke();
     }
+
+    private static bool IsBoxingOrNullableLift(Type from, Type to) =>
+        to == typeof(object) || Nullable.GetUnderlyingType(to) == from;
 
     private static Expression UnwrapConvert(Expression expression)
     {
