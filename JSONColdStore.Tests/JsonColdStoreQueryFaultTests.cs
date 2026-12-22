@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using JSONColdStore.Infrastructure;
 
 namespace JSONColdStore.Tests;
 
@@ -214,5 +215,27 @@ public sealed class JsonColdStorePlainSnapshotTests
 
         using var after = new RtDb<RtHolder<RtTimed>>(options);
         Assert.Equal("y", after.Set<RtHolder<RtTimed>>().Single().P!.Name);
+    }
+}
+
+// Half of a two-part character is found as deep as a record can hold a value.
+public sealed class JsonColdStoreHalfCharacterDepthTests
+{
+    [Fact]
+    public void HalfACharacterDeepInsideListsIsRefused()
+    {
+        var options = new DbContextOptionsBuilder()
+            .UseJsonColdStoreDatabase(QueryFaultContext.NewDirectory())
+            .Options;
+        using var db = new RtDb<RtText>(options);
+        var descriptor = JsonColdStoreModelDescriptor.Create(db).FindEntity(typeof(RtText));
+        object nested = "a\uD800b";
+        for (var level = 0; level < 40; level++)
+            nested = new List<object> { nested };
+
+        Assert.Throws<DbUpdateException>(() => JsonColdStoreHalfCharacters.ThrowIfAny(
+            descriptor,
+            new Dictionary<string, object?> { ["Text"] = nested },
+            null));
     }
 }
