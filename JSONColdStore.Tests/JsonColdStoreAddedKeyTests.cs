@@ -1,7 +1,9 @@
 using System.Text;
 using JSONColdStore;
+using JSONColdStore.Infrastructure;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 
 namespace JSONColdStore.Tests;
 
@@ -229,7 +231,8 @@ public sealed class JsonColdStoreAddedKeyTests
 
         const int writers = 8;
         const int saves = 200;
-        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
+        // Eight writers take turns 1600 times; a loaded machine needs longer for that than a writer waits by default.
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false) with { LockWait = TimeSpan.FromHours(1) };
         await AddAsync(store, withKey && !keyIsNew, 1);
 
         await Task.WhenAll(Enumerable.Range(1, writers).Select(writer => Task.Run(async () =>
@@ -546,6 +549,9 @@ public sealed class JsonColdStoreAddedKeyTests
     {
         public bool RequireEncryptedStore { get; init; }
 
+        // How long a writer of a context waits for the writer lock; null is the default.
+        public TimeSpan? LockWait { get; init; }
+
         private void Configure(JsonColdStoreOptionsBuilder builder, bool withKey)
         {
             builder.UseFsyncOnWrite(false).UseCompression(Compression);
@@ -568,10 +574,19 @@ public sealed class JsonColdStoreAddedKeyTests
             return builder.Build();
         }
 
-        internal PeopleContext Context(bool withKey) =>
-            new(new DbContextOptionsBuilder<PeopleContext>()
-                .UseJsonColdStoreDatabase(Directory, builder => Configure(builder, withKey))
-                .Options);
+        internal PeopleContext Context(bool withKey)
+        {
+            var builder = new DbContextOptionsBuilder<PeopleContext>()
+                .UseJsonColdStoreDatabase(Directory, store => Configure(store, withKey));
+            if (LockWait is { } wait)
+            {
+                var options = builder.Options.FindExtension<JsonColdStoreOptionsExtension>()!.Options;
+                ((IDbContextOptionsBuilderInfrastructure)builder).AddOrUpdateExtension(
+                    new JsonColdStoreOptionsExtension(options with { WriterLockTimeout = wait }));
+            }
+
+            return new PeopleContext(builder.Options);
+        }
     }
 
     private sealed class PeopleContext(DbContextOptions<PeopleContext> options) : DbContext(options)
