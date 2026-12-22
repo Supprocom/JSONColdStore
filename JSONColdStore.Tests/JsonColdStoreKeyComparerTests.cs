@@ -58,7 +58,9 @@ public sealed class JsonColdStoreKeyComparerTests
         {
             modelBuilder.Entity<KeyComparerRow<K>>().HasKey(x => x.Key);
             modelBuilder.Entity<KeyComparerRow<K>>().Property(x => x.Key).ValueGeneratedNever()
-                .HasConversion(k => toInt(k), i => make(i));
+                .HasConversion(k => toInt(k), i => make(i))
+                // A converter isn't applied yet, and has to be allowed on the property.
+                .HasAnnotation("JSONColdStore:StoreWithoutConverter", true);
         }
     }
 }
