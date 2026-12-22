@@ -133,14 +133,14 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, journalBatch);
         if (deleteWithSave is not null)
         {
-            // A seed row whose key is already stored (the app saved it itself after a stopped creation) stays
-            // as it is; only the missing rows are written.
+            // A seed row whose key is already stored, under any type of its hierarchy (the app saved it itself
+            // after a stopped creation), stays as it is; only the missing rows are written.
             entries = [.. entries.Where(entry =>
             {
                 var descriptor = modelDescriptor.FindEntity(entry.EntityType);
-                return !entityStore.RecordExists(
+                return !entityStore.TypesHoldingRecord(
                     descriptor,
-                    descriptor.CreateRecordIdFromEntity(entry.ToEntityEntry().Entity, entry));
+                    descriptor.CreateRecordIdFromEntity(entry.ToEntityEntry().Entity, entry)).Any();
             })];
         }
 
@@ -310,16 +310,13 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 continue;
 
             // The keys of all types of a hierarchy are one key space.
-            foreach (var type in entityStore.TypesOfHierarchy(write.Descriptor))
+            foreach (var type in entityStore.TypesHoldingRecord(write.Descriptor, write.RecordId))
             {
-                if (pendingChanges.DeletedRecordIdsByEntity.TryGetValue(type.EntityName, out var deleted)
-                    && deleted.Contains(write.RecordId))
+                if (!pendingChanges.DeletedRecordIdsByEntity.TryGetValue(type.EntityName, out var deleted)
+                    || !deleted.Contains(write.RecordId))
                 {
-                    continue;
-                }
-
-                if (entityStore.RecordExists(type, write.RecordId))
                     throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, write.Entry);
+                }
             }
         }
     }

@@ -1793,7 +1793,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                     ThrowUniqueIndexConflict(descriptor, index);
             }
 
-            await EnsureUniqueInOtherTypesAsync(descriptor, index, indexKey, cancellationToken);
+            await EnsureUniqueInOtherTypesAsync(descriptor, index, entity, indexKey, updateEntry, cancellationToken);
             await EnsureLegacyUniqueIndexAsync(
                 descriptor,
                 index,
@@ -1811,19 +1811,24 @@ internal sealed class JsonColdStoreEntityRecordStore
     private async Task EnsureUniqueInOtherTypesAsync(
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreIndexDescriptor index,
+        object entity,
         string indexKey,
+        IUpdateEntry? updateEntry,
         CancellationToken cancellationToken)
     {
         foreach (var other in _modelDescriptor.TypesOfHierarchy(descriptor))
         {
-            if (string.Equals(other.EntityName, descriptor.EntityName, StringComparison.Ordinal)
-                || !other.Indexes.Any(candidate => candidate.IsUnique
-                    && candidate.StorageName == index.StorageName
-                    && candidate.DeclaringEntityName == index.DeclaringEntityName))
+            var otherIndex = other.Indexes.FirstOrDefault(candidate => candidate.IsUnique
+                && candidate.StorageName == index.StorageName
+                && candidate.DeclaringEntityName == index.DeclaringEntityName);
+            if (otherIndex is null
+                || string.Equals(other.EntityName, descriptor.EntityName, StringComparison.Ordinal))
             {
                 continue;
             }
 
+            // As for the saved type itself: a missing index file is built from the records first.
+            await BuildMissingIndexFilesAsync(other, cancellationToken);
             var recordIds = await _indexStore.ReadRecordIdsAsync(
                 other.EntityName,
                 index.StorageName,
@@ -1841,6 +1846,16 @@ internal sealed class JsonColdStoreEntityRecordStore
                 if (_session.Records.RecordExists(other.EntityName, recordId, _batch))
                     ThrowUniqueIndexConflict(other, index);
             }
+
+            // Records of the other type still in the old layout. None of them is the record being saved.
+            await EnsureLegacyUniqueIndexAsync(
+                other,
+                otherIndex,
+                recordId: string.Empty,
+                indexKey,
+                index.Properties[0].GetValue(entity, updateEntry) ?? string.Empty,
+                ignored,
+                cancellationToken);
         }
     }
 
@@ -1971,6 +1986,13 @@ internal sealed class JsonColdStoreEntityRecordStore
 
     internal bool RecordExists(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
         _session.Records.RecordExists(descriptor.EntityName, recordId, _batch);
+
+    // The types of the hierarchy that hold a record under this name, in the current or in the old layout.
+    internal IEnumerable<JsonColdStoreEntityDescriptor> TypesHoldingRecord(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId) =>
+        TypesOfHierarchy(descriptor).Where(type =>
+            RecordExists(type, recordId) || _session.LegacyRecords.RecordExists(type, recordId));
 
     internal static DbUpdateException DuplicateKey(
         JsonColdStoreEntityDescriptor descriptor,
