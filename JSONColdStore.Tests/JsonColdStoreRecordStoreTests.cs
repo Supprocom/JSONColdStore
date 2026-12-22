@@ -466,7 +466,7 @@ public sealed class JsonColdStoreRecordStoreTests
 
         Assert.False(File.Exists(expiredFile));
         Assert.Empty(Directory.GetFiles(quarantineDirectory, "*.jcs"));
-        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "kept"), "*.jcs"));
+        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "kept"), "*.jcs", SearchOption.AllDirectories));
     }
 
     [Fact]
@@ -522,7 +522,7 @@ public sealed class JsonColdStoreRecordStoreTests
 
         await store.RepairAllRecordsAsync();
 
-        var quarantineFile = Assert.Single(Directory.GetFiles(quarantineDirectory, "*.jcs"));
+        var quarantineFile = Assert.Single(Directory.GetFiles(quarantineDirectory, "*.jcs", SearchOption.AllDirectories));
         Assert.True(File.GetLastWriteTimeUtc(quarantineFile) > DateTime.UtcNow.Subtract(TimeSpan.FromDays(1)));
     }
 
@@ -656,7 +656,7 @@ public sealed class JsonColdStoreRecordStoreTests
         Assert.Equal(0, result.VerifiedRecords);
         Assert.Equal(1, result.QuarantinedRecords);
         Assert.False(File.Exists(malformedPath));
-        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "kept"), "*.jcs"));
+        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "kept"), "*.jcs", SearchOption.AllDirectories));
     }
 
     [Fact]
@@ -709,7 +709,7 @@ public sealed class JsonColdStoreRecordStoreTests
         Assert.Equal(0, result.VerifiedRecords);
         Assert.Equal(1, result.QuarantinedRecords);
         Assert.False(File.Exists(malformedPath));
-        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "kept"), "*.jcs"));
+        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "kept"), "*.jcs", SearchOption.AllDirectories));
     }
 
     [Fact]

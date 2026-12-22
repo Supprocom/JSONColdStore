@@ -407,10 +407,6 @@ internal sealed class JsonColdStoreRecordStore
             {
                 tagFailures.Add(recordPath);
             }
-            catch (InvalidDataException) when (JsonColdStoreRecordFiles.IsPlainPath(recordPath) && !isEnvelope)
-            {
-                // A plain file that does not parse is left in place for its owner to fix.
-            }
             catch (InvalidDataException)
             {
                 damaged.Add(recordPath);
@@ -437,13 +433,13 @@ internal sealed class JsonColdStoreRecordStore
             damaged.AddRange(tagFailures);
         }
 
-        var movedFiles = new List<string>();
+        var movedFiles = new List<JsonColdStoreQuarantinedFile>();
         foreach (var recordPath in damaged.Order(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var movedTo = MoveRecordToKept(recordPath);
+            var movedTo = MoveRecordToKept(entitiesDirectory, recordPath);
             if (movedTo is not null)
-                movedFiles.Add(movedTo);
+                movedFiles.Add(new JsonColdStoreQuarantinedFile(recordPath, movedTo));
         }
 
         PruneExpiredQuarantineFiles(Path.Combine(_options.DatabaseDirectory, "_quarantine", "records"));
@@ -1115,7 +1111,7 @@ internal sealed class JsonColdStoreRecordStore
     }
 
     /// <summary>Moves a file that a repair found damaged into <c>_quarantine/kept</c>, which nothing deletes. Returns its new path.</summary>
-    private string? MoveRecordToKept(string recordPath)
+    private string? MoveRecordToKept(string entitiesDirectory, string recordPath)
     {
         if (!_allowStorageMutations)
             return null;
@@ -1123,10 +1119,17 @@ internal sealed class JsonColdStoreRecordStore
         if (!File.Exists(recordPath))
             return null;
 
+        // The entity's folder is the first part of the path below entities/: the file's name alone does not say whose it is.
+        var entityFolder = Path.GetRelativePath(entitiesDirectory, recordPath)
+            .Split(Path.DirectorySeparatorChar)[0];
+        if (string.IsNullOrEmpty(entityFolder) || entityFolder == Path.GetFileName(recordPath))
+            entityFolder = "_none";
+
         var keptDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
             _options.DatabaseDirectory,
             "_quarantine",
-            "kept");
+            "kept",
+            entityFolder);
 
         var quarantinedAt = DateTimeOffset.UtcNow;
         var keptFileName =
@@ -1153,7 +1156,12 @@ internal sealed class JsonColdStoreRecordStore
             return;
 
         var cutoff = DateTimeOffset.UtcNow.Subtract(_options.Quarantine.Retention).UtcDateTime;
-        foreach (var file in Directory.EnumerateFiles(quarantineDirectory).Where(JsonColdStoreRecordFiles.IsRecordFileName))
+        // 0.2.0 wrote the files flat; from 0.2.1 they are in one folder per entity.
+        var files = Directory.EnumerateFiles(quarantineDirectory)
+            .Concat(Directory.EnumerateDirectories(quarantineDirectory)
+                .Where(directory => !JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
+                .SelectMany(directory => Directory.EnumerateFiles(directory)));
+        foreach (var file in files.Where(JsonColdStoreRecordFiles.IsRecordFileName).ToArray())
         {
             try
             {
@@ -1256,7 +1264,7 @@ internal sealed record JsonColdStoreRecordRepairResult(
     int VerifiedRecords,
     int QuarantinedRecords)
 {
-    internal IReadOnlyList<string> MovedFiles { get; init; } = [];
+    internal IReadOnlyList<JsonColdStoreQuarantinedFile> MovedFiles { get; init; } = [];
 
     internal IReadOnlyList<string> WithoutChecksum { get; init; } = [];
 }

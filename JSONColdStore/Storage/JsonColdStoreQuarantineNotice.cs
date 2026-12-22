@@ -32,7 +32,19 @@ internal static class JsonColdStoreQuarantineNotice
 
             try
             {
-                foreach (var file in Directory.EnumerateFiles(directory).Where(JsonColdStoreRecordFiles.IsRecordFileName))
+                // 0.2.0 wrote the files flat; from 0.2.1 they are in one folder per entity.
+                var files = Directory.EnumerateFiles(directory)
+                    .Concat(Directory.EnumerateDirectories(directory)
+                        .Where(sub =>
+                        {
+                            if (!JsonColdStoreDirectoryWalker.IsReparsePoint(sub))
+                                return true;
+
+                            onUnsafePath?.Invoke(sub);
+                            return false;
+                        })
+                        .SelectMany(sub => Directory.EnumerateFiles(sub)));
+                foreach (var file in files.Where(JsonColdStoreRecordFiles.IsRecordFileName))
                 {
                     if (JsonColdStoreDirectoryWalker.IsReparsePoint(file))
                     {

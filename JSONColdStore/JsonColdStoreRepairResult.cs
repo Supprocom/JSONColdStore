@@ -8,9 +8,14 @@ public sealed record JsonColdStoreRepairResult(
     int QuarantinedRecords,
     int RebuiltIndexRecordCount = 0)
 {
-    /// <summary>Where each file that this repair moved now is, under <c>_quarantine/kept</c>.</summary>
-    public IReadOnlyList<string> QuarantinedFiles { get; init; } = [];
+    /// <summary>Each file that this repair moved: where it was and where it is now, under <c>_quarantine/kept/&lt;entity folder&gt;</c>.</summary>
+    public IReadOnlyList<JsonColdStoreQuarantinedFile> QuarantinedFiles { get; init; } = [];
 
     /// <summary>Record files that carry no checksum while checksums are on. They are not damaged and stay where they are.</summary>
     public IReadOnlyList<string> RecordsWithoutChecksum { get; init; } = [];
 }
+
+/// <summary>A file that a repair moved to quarantine.</summary>
+/// <param name="OriginalPath">The path the file had before it was moved.</param>
+/// <param name="QuarantinePath">The path it has now.</param>
+public sealed record JsonColdStoreQuarantinedFile(string OriginalPath, string QuarantinePath);
