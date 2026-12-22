@@ -111,7 +111,7 @@ internal sealed class JsonColdStoreIndexStore
             return pending is not null;
 
         var path = GetIndexPath(entityName, indexName);
-        return IndexDocumentFileExists(path);
+        return IndexDocumentFileExists(entityName, indexName, path);
     }
 
     internal async Task<IReadOnlyList<string>> ReadAllRecordIdsAsync(
@@ -162,7 +162,7 @@ internal sealed class JsonColdStoreIndexStore
         else
         {
             var path = GetIndexPath(entityName, indexName);
-            if (!IndexDocumentFileExists(path))
+            if (!IndexDocumentFileExists(entityName, indexName, path))
                 return new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
 
             bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
@@ -247,12 +247,18 @@ internal sealed class JsonColdStoreIndexStore
             _options.DatabaseDirectory,
             [.. GetIndexPathSegments(entityName, indexName)]);
 
-    private static bool IndexDocumentFileExists(string path)
+    private bool IndexDocumentFileExists(string entityName, string indexName, string path)
     {
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             path,
             "The JSONColdStore index document cannot be a reparse point.");
-        return JsonColdStoreFileSystem.FileExists(path);
+        if (!JsonColdStoreFileSystem.FileExists(path))
+            return false;
+
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(
+            _options.DatabaseDirectory,
+            GetIndexPathSegments(entityName, indexName));
+        return true;
     }
 
     private static string[] GetIndexPathSegments(string entityName, string indexName) =>
