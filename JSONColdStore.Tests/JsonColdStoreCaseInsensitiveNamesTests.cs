@@ -64,17 +64,30 @@ public sealed class JsonColdStoreCaseInsensitiveNamesTests
     }
 
     [Fact]
-    public async Task OnAFolderThatKeepsCaseTheSameTwoKeysAreTwoRecords()
+    public async Task TheSameTwoKeysAreTwoRecordsOnAFolderThatKeepsCaseAndRefusedOnOneThatIgnoresIt()
     {
-        var options = Options(NewDirectory());
+        var directory = NewDirectory();
+        var options = Options(directory);
+        await using (var created = new KeyDb<KeyRow<string>>(options))
+            await created.Database.EnsureCreatedAsync();
+
+        var ignoresCase = JsonColdStoreKeyCheck.FolderIgnoresCase(new JsonColdStoreOptionsBuilder(directory).Build());
         await using (var context = new KeyDb<KeyRow<string>>(options))
         {
             context.Add(new KeyRow<string> { Key = Low, Val = "low" });
             context.Add(new KeyRow<string> { Key = High, Val = "high" });
-            await context.SaveChangesAsync();
+            if (ignoresCase)
+            {
+                var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
+                Assert.Contains("would share one file", ex.Message);
+            }
+            else
+            {
+                await context.SaveChangesAsync();
+            }
         }
 
-        Assert.Equal([High, Low], Keys(options));
+        Assert.Equal(ignoresCase ? [] : new List<string> { High, Low }, Keys(options));
     }
 
     [Fact]

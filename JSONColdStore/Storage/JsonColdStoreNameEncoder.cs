@@ -70,7 +70,7 @@ internal static class JsonColdStoreNameEncoder
         return stem;
     }
 
-    private static bool IsReservedDeviceName(string value)
+    internal static bool IsReservedDeviceName(string value)
     {
         if (value.Length == 3)
         {
