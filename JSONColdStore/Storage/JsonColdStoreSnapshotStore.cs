@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 
 namespace JSONColdStore.Storage;
 
@@ -6,6 +7,10 @@ internal sealed class JsonColdStoreSnapshotStore
 {
     private const string SnapshotDirectoryName = "_snapshots";
     private const string LockDirectoryName = "_locks";
+    private const string MetadataFileName = "_snapshot.json";
+
+    /// <summary>A snapshot being copied. It is renamed to its final name when it is complete.</summary>
+    internal const string IncompletePrefix = ".incomplete-";
 
     private readonly JsonColdStoreOptions _options;
 
@@ -21,15 +26,19 @@ internal sealed class JsonColdStoreSnapshotStore
             _options.DatabaseDirectory,
             SnapshotDirectoryName);
 
+        // Only a snapshot's own writer lock holds this, so what is left here is from a snapshot that died.
+        foreach (var leftover in Directory.EnumerateDirectories(snapshotRoot, IncompletePrefix + "*"))
+            DeleteSnapshotDirectoryIfSafe(leftover);
+
         var snapshotName = DateTimeOffset.UtcNow.ToString(
             "yyyyMMddHHmmssfffffff",
             CultureInfo.InvariantCulture)
             + "-"
             + Guid.NewGuid().ToString("N");
-        var snapshotDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
+        var incompleteDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
             _options.DatabaseDirectory,
             SnapshotDirectoryName,
-            snapshotName);
+            IncompletePrefix + snapshotName);
 
         try
         {
@@ -42,15 +51,21 @@ internal sealed class JsonColdStoreSnapshotStore
                     Path.DirectorySeparatorChar,
                     Path.AltDirectorySeparatorChar);
                 var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
-                    snapshotDirectory,
+                    incompleteDirectory,
                     targetSegments);
 
-                CreateSafeSnapshotTargetDirectory(snapshotDirectory, targetSegments);
+                CreateSafeSnapshotTargetDirectory(incompleteDirectory, targetSegments);
                 await CopyFileAsync(sourceFile, targetPath, cancellationToken).ConfigureAwait(false);
                 copiedFiles++;
             }
 
-            var deletedSnapshots = PruneSnapshots(snapshotRoot, snapshotDirectory);
+            await WriteMetadataAsync(incompleteDirectory, copiedFiles, cancellationToken).ConfigureAwait(false);
+
+            // The rename is the commit point: before it there is no snapshot, after it a complete one.
+            var snapshotDirectory = Path.Combine(snapshotRoot, snapshotName);
+            Directory.Move(incompleteDirectory, snapshotDirectory);
+
+            var deletedSnapshots = PruneSnapshots(snapshotRoot);
             return new JsonColdStoreSnapshotResult(
                 snapshotDirectory,
                 copiedFiles,
@@ -58,9 +73,27 @@ internal sealed class JsonColdStoreSnapshotStore
         }
         catch
         {
-            DeleteIncompleteSnapshot(snapshotDirectory);
+            DeleteIncompleteSnapshot(incompleteDirectory);
             throw;
         }
+    }
+
+    private async Task WriteMetadataAsync(
+        string snapshotDirectory,
+        int files,
+        CancellationToken cancellationToken)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { files, created = DateTimeOffset.UtcNow });
+        await using var target = new FileStream(
+            Path.Combine(snapshotDirectory, MetadataFileName),
+            FileMode.CreateNew,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 4096,
+            FileOptions.Asynchronous);
+        await target.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+        if (_options.FsyncOnWrite)
+            target.Flush(flushToDisk: true);
     }
 
     private async Task CopyFileAsync(
@@ -68,7 +101,7 @@ internal sealed class JsonColdStoreSnapshotStore
         string targetPath,
         CancellationToken cancellationToken)
     {
-        if (JsonColdStoreDirectoryWalker.IsReparsePoint(sourcePath))
+        if (IsReparsePointStrict(sourcePath))
             throw new JsonColdStoreUnsafePathException("The snapshot source file cannot be a reparse point.");
 
         await using var source = new FileStream(
@@ -91,22 +124,35 @@ internal sealed class JsonColdStoreSnapshotStore
             target.Flush(flushToDisk: true);
     }
 
-    private int PruneSnapshots(string snapshotRoot, string currentSnapshotDirectory)
+    /// <summary>
+    /// Counts only folders with <c>_snapshot.json</c>: the newest N of them stay, and so does everything
+    /// newer than the Nth. Older folders go, those of 0.2.0 without the file too, so a folder that may
+    /// be incomplete never pushes out a complete one.
+    /// </summary>
+    private int PruneSnapshots(string snapshotRoot)
     {
-        var retentionCount = _options.Snapshots.RetentionCount;
-        var snapshotDirectories = Directory.EnumerateDirectories(snapshotRoot)
-            .Where(directory => !JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
-            .OrderByDescending(Path.GetFileName, StringComparer.Ordinal)
+        var folders = Directory.EnumerateDirectories(snapshotRoot)
+            .Where(directory => !Path.GetFileName(directory).StartsWith(IncompletePrefix, StringComparison.Ordinal)
+                && !JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
             .ToArray();
+        var complete = folders
+            .Where(directory => File.Exists(Path.Combine(directory, MetadataFileName)))
+            .Select(Path.GetFileName)
+            .OrderByDescending(name => name, StringComparer.Ordinal)
+            .ToArray();
+        var retentionCount = _options.Snapshots.RetentionCount;
+        if (complete.Length < retentionCount)
+            return 0;
+
+        var oldestKept = complete[retentionCount - 1]!;
         var deleted = 0;
-
-        foreach (var directory in snapshotDirectories.Skip(retentionCount))
+        foreach (var directory in folders)
         {
-            if (string.Equals(directory, currentSnapshotDirectory, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            if (DeleteSnapshotDirectoryIfSafe(directory))
+            if (string.CompareOrdinal(Path.GetFileName(directory), oldestKept) < 0
+                && DeleteSnapshotDirectoryIfSafe(directory))
+            {
                 deleted++;
+            }
         }
 
         return deleted;
@@ -144,12 +190,31 @@ internal sealed class JsonColdStoreSnapshotStore
 
     private static IEnumerable<string> EnumerateSnapshotSourceFiles(string directory)
     {
+        // What cannot be looked at stops the snapshot: a copy without it would look complete.
         foreach (var file in JsonColdStoreDirectoryWalker.EnumerateFiles(
                      directory,
-                     shouldSkipDirectory: IsSkippedSnapshotDirectory))
+                     "*",
+                     IsSkippedSnapshotDirectory,
+                     IsReparsePointStrict))
         {
-            if (!IsTemporaryFile(file))
+            var isMetadataOfRestoredStore = string.Equals(
+                Path.GetRelativePath(directory, file),
+                MetadataFileName,
+                StringComparison.Ordinal);
+            if (!IsTemporaryFile(file) && !isMetadataOfRestoredStore)
                 yield return file;
+        }
+    }
+
+    private static bool IsReparsePointStrict(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"The snapshot cannot look at '{path}': {exception.Message}", exception);
         }
     }
 

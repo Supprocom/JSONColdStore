@@ -466,8 +466,11 @@ internal sealed class JsonColdStoreEncryptionConversion
         foreach (var snapshot in Directory.EnumerateDirectories(snapshotsDirectory).Order(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (JsonColdStoreDirectoryWalker.IsReparsePoint(snapshot))
+            if (JsonColdStoreDirectoryWalker.IsReparsePoint(snapshot)
+                || Path.GetFileName(snapshot).StartsWith(JsonColdStoreSnapshotStore.IncompletePrefix, StringComparison.Ordinal))
+            {
                 continue;
+            }
 
             await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
                 _options with { DatabaseDirectory = snapshot },

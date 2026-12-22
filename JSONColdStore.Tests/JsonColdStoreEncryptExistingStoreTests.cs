@@ -149,7 +149,8 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
         {
             var documented = file.Contains($"{Path.DirectorySeparatorChar}_locks{Path.DirectorySeparatorChar}")
                 || file.EndsWith(".jsonl", StringComparison.Ordinal)
-                || Path.GetFileName(file) == "commits.json";
+                || Path.GetFileName(file) == "commits.json"
+                || Path.GetFileName(file) == "_snapshot.json";
             if (!documented)
                 Assert.True(JsonColdStorePayloadCodec.IsEnvelope(File.ReadAllBytes(file)), file);
         }
@@ -567,6 +568,20 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
         Assert.Empty(FindMarkers(store.Directory, store.Markers));
         Assert.True(JsonColdStorePayloadCodec.IsEnvelope(File.ReadAllBytes(Path.Combine(snapshot, "_store.json"))));
         Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(File.ReadAllBytes(Path.Combine(snapshot, "_model.json"))));
+    }
+
+    [Fact]
+    public async Task AnIncompleteSnapshotFolderIsLeftAlone()
+    {
+        var store = await BuildPlainStoreAsync(Variant.Plain);
+        var incomplete = Path.Combine(store.Directory, "_snapshots", ".incomplete-20000101000000000000000-x");
+        Directory.CreateDirectory(incomplete);
+        File.WriteAllText(Path.Combine(incomplete, "_store.json"), "{}");
+        using var key = NewKey();
+
+        await AddKeyAndSaveAsync(store, key);
+
+        Assert.Equal("{}", File.ReadAllText(Path.Combine(incomplete, "_store.json")));
     }
 
     // ----- batches, cancellation and interruptions ---------------------------------------------
