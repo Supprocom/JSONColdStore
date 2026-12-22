@@ -215,6 +215,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                     session,
                     JsonColdStoreModelDescriptor.Create(context.Model));
 
+                JsonColdStorePartialSaves.ThrowIfAny(verificationOptions);
                 var result = await entityStore.VerifyEntitiesAsync(token);
                 return new JsonColdStoreVerificationResult(
                     result.VerifiedRecords,
@@ -263,6 +264,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         var result = await session.Records.RepairAllRecordsAsync(cancellationToken);
         var rebuiltIndexRecordCount = await entityStore.RebuildIndexesAsync(cancellationToken);
         session.Records.Journal.ThrowIfUnfinished();
+        _ = JsonColdStorePartialSaves.MarkHandled(repairOptions);
 
         return new JsonColdStoreRepairResult(
             result.VerifiedRecords,
