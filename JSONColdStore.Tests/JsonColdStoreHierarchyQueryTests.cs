@@ -3,7 +3,8 @@ using static JSONColdStore.Tests.JsonColdStoreInheritanceTests;
 
 namespace JSONColdStore.Tests;
 
-// OfType, `is` and casts over a hierarchy answer what EF Core's InMemory provider answers.
+// OfType, `is` and casts over a hierarchy answer what EF Core's InMemory provider answers, except where that is not
+// what the expression means in .NET.
 public sealed class JsonColdStoreHierarchyQueryTests
 {
     private static readonly (string Name, Func<ZooContext, IEnumerable<object?>> Query)[] Cases =
@@ -68,6 +69,9 @@ public sealed class JsonColdStoreHierarchyQueryTests
                 actual.Add(name + ": " + exception.GetType().Name + " " + exception.Message);
             }
         }
+
+        // InMemory answers "as, not null" with every animal; only the two dogs are a Dog.
+        expected[expected.FindIndex(line => line.StartsWith("as, not null:", StringComparison.Ordinal))] = "as, not null: d,p";
 
         Assert.Equal(expected, actual);
     }
