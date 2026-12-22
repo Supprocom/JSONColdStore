@@ -35,6 +35,7 @@ internal sealed class JsonColdStoreEncryptionConversion
     private readonly JsonColdStoreLegacyRecordStore _legacy;
     private readonly string _root;
     private readonly HashSet<string> _legacyFolders;
+    private readonly List<string> _undecryptable = [];
 
     private JsonColdStoreEncryptionConversion(
         JsonColdStoreOptions options,
@@ -65,11 +66,8 @@ internal sealed class JsonColdStoreEncryptionConversion
         var metadata = await new JsonColdStoreCatalog(options)
             .LoadIfExistsOrCreateTransientAsync(cancellationToken)
             .ConfigureAwait(false);
-        // A bound store file has compared the key already, unless the integrity key is being added. Without a store
-        // file the other files are compared, so a wrong key doesn't write a new one.
-        var storeFile = Path.Combine(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName);
-        if (JsonColdStoreCatalog.StoreFileExists(storeFile)
-            && metadata.FileFormat >= JsonColdStoreFileBinding.BoundFormat
+        // A bound store file has compared the key already, unless the integrity key is being added.
+        if (metadata.FileFormat >= JsonColdStoreFileBinding.BoundFormat
             && (options.Integrity.Key is null || metadata.KeyedChecksums)
             && (options.Encryption is null || metadata.Policy.EncryptionEnabled))
         {
@@ -216,6 +214,16 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         var conversion = new JsonColdStoreEncryptionConversion(options, settings, legacyFolders);
         var files = await conversion.ConvertAsync(cancellationToken).ConfigureAwait(false);
+        if (conversion._undecryptable.Count > 0)
+        {
+            // Written also with the event log off: nothing else tells that files were left as they were.
+            await new JsonColdStoreEventLog(options, protectEvents: true).AppendAsync(
+                "store.kept-undecryptable-files",
+                detail: string.Join(", ", conversion._undecryptable.Order(StringComparer.Ordinal)),
+                cancellationToken: cancellationToken,
+                evenIfDisabled: true).ConfigureAwait(false);
+        }
+
         metadata = metadata with
         {
             EncryptionPending = false,
@@ -598,6 +606,12 @@ internal sealed class JsonColdStoreEncryptionConversion
         catch (InvalidDataException)
         {
             return JsonColdStorePayloadCodec.Encode(bytes, _options, place);
+        }
+        catch (CryptographicException)
+        {
+            // Damaged without a checksum, or another key id: it stays as it is, and every other file is converted.
+            _undecryptable.Add(place.Value);
+            return null;
         }
     }
 

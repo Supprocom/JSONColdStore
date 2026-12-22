@@ -29,6 +29,46 @@ internal static class JsonColdStorePayloadCodec
 
     private static ReadOnlySpan<byte> ContextMagic => "JCS2"u8;
 
+    private const string NotConvertedMessage =
+        "The file couldn't be decrypted with the store's key and wasn't converted.";
+
+    /// <summary>
+    /// Whether the error is for a file a conversion left as it was. A read leaves it in place; Repair quarantines it.
+    /// </summary>
+    internal static bool IsNotConverted(InvalidDataException exception) =>
+        exception.Message.StartsWith(NotConvertedMessage, StringComparison.Ordinal);
+
+    /// <summary>Whether the bytes are an encrypted envelope that the configured key decrypts.</summary>
+    internal static bool CanDecrypt(
+        ReadOnlySpan<byte> encoded,
+        JsonColdStoreEncryptionOptions encryption,
+        JsonColdStoreFilePath file)
+    {
+        try
+        {
+            var envelope = ReadEnvelope(encoded);
+            if (!envelope.Encrypted
+                || (!string.IsNullOrEmpty(envelope.KeyId)
+                    && !string.IsNullOrEmpty(encryption.KeyId)
+                    && !string.Equals(envelope.KeyId, encryption.KeyId, StringComparison.Ordinal)))
+            {
+                return false;
+            }
+
+            _ = Decrypt(
+                envelope.Payload.Span,
+                envelope.Nonce.Span,
+                envelope.Tag.Span,
+                encryption.Key,
+                envelope.Version == BoundVersion ? Context(envelope, file) : []);
+            return true;
+        }
+        catch (Exception exception) when (exception is CryptographicException or InvalidDataException)
+        {
+            return false;
+        }
+    }
+
     internal static bool IsEnvelope(ReadOnlySpan<byte> encoded) =>
         encoded.Length >= 4 && encoded[..4].SequenceEqual(Magic);
 
@@ -194,6 +234,16 @@ internal static class JsonColdStorePayloadCodec
             throw new InvalidOperationException("The store requires encrypted payloads.");
 
         var bound = envelope.Version == BoundVersion;
+
+        // A conversion leaves a file it can't decrypt as it was: older, or bound without a keyed checksum.
+        if (options.Files is { Strict: true } converted
+            && envelope.Encrypted
+            && (!bound || (converted.Keyed && !envelope.HasKeyedIntegrity))
+            && !CanDecrypt(encoded, options.Encryption!, file))
+        {
+            throw new InvalidDataException($"{NotConvertedMessage} File: {file.Value}");
+        }
+
         if (!bound && options.Files is { Strict: true })
             throw new InvalidDataException("The payload is in an older file format than the store's.");
 

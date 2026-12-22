@@ -33,6 +33,30 @@ internal sealed class JsonColdStoreCatalog
 
         ThrowIfFormat3LostItsStoreFile();
 
+        var metadata = NewStoreMetadata();
+        await WriteMetadataAsync(metadata, cancellationToken);
+        return metadata;
+    }
+
+    /// <summary>
+    /// Refuses what opening for writing would refuse, before anything in the folder changes.
+    /// </summary>
+    internal async Task ThrowIfRefusedAsync(CancellationToken cancellationToken)
+    {
+        if (StoreFileExists(GetStoreFilePath()))
+        {
+            _ = await LoadAndValidateAsync(cancellationToken);
+            return;
+        }
+
+        ThrowIfFormat3LostItsStoreFile();
+        if (Directory.Exists(_options.DatabaseDirectory))
+            _ = NewStoreMetadata();
+    }
+
+    // The metadata of a folder without _store.json. It refuses a folder that must not get one.
+    private JsonColdStoreStoreMetadata NewStoreMetadata()
+    {
         // A lost _store.json of a store that was encrypted: without the key nothing is written, not even a new plain
         // _store.json that would make the right key fail afterwards.
         var wasEncrypted = FilesAreEncrypted();
@@ -42,6 +66,7 @@ internal sealed class JsonColdStoreCatalog
                 "This JSONColdStore database is encrypted and requires a configured encryption key.");
         }
 
+        ThrowIfNoEncryptedFileDecrypts();
         var metadata = JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
 
         // A store with a key has bound files from the start. Files already bound keep their store id, so a lost
@@ -67,8 +92,74 @@ internal sealed class JsonColdStoreCatalog
             && !wasEncrypted && FolderHoldsFilesBesidesLocks())
             metadata = metadata with { EncryptionPending = true };
 
-        await WriteMetadataAsync(metadata, cancellationToken);
+        // A folder with files has to pass the minimum format like a loaded store. An unfinished temporary file,
+        // which the next opening deletes, is not one.
+        if (JsonColdStoreDirectoryWalker.EnumerateFiles(
+                _options.DatabaseDirectory,
+                shouldSkipDirectory: directory => Path.GetFileName(directory) == "_locks")
+            .Any(file => !Path.GetFileName(file).Contains(".tmp-", StringComparison.Ordinal)))
+        {
+            ThrowIfBelowMinimum(metadata);
+        }
+
         return metadata;
+    }
+
+    private void ThrowIfBelowMinimum(JsonColdStoreStoreMetadata metadata)
+    {
+        if (_options.MinimumFileFormat > 1
+            && (metadata.FileFormat < _options.MinimumFileFormat
+                || metadata.FileFormatPending
+                || metadata.EncryptionPending
+                || (_options.Integrity.Key is not null && !metadata.KeyedChecksums)))
+        {
+            throw new InvalidOperationException(
+                $"The configured minimum file format is {_options.MinimumFileFormat}, and the store's files are not "
+                + "all in it. To convert a store, open it once without MinimumFileFormat, then set it.");
+        }
+    }
+
+    // Without _store.json nothing else says that the configured key is the store's: one file has to.
+    private void ThrowIfNoEncryptedFileDecrypts()
+    {
+        if (_options.Encryption is null)
+            return;
+
+        var files = new List<string>();
+        var modelFile = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "_model.json");
+        if (File.Exists(modelFile))
+            files.Add(modelFile);
+
+        var entities = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "entities");
+        if (Directory.Exists(entities))
+        {
+            files.AddRange(JsonColdStoreDirectoryWalker.EnumerateFiles(entities)
+                .Where(file => file.EndsWith(".jcs", StringComparison.Ordinal)
+                    || file.EndsWith(".json", StringComparison.Ordinal)));
+        }
+
+        var encrypted = false;
+        foreach (var file in files)
+        {
+            JsonColdStoreFileGuard.ThrowIfReparsePoint(file, "The JSONColdStore file cannot be a reparse point.");
+            var bytes = File.ReadAllBytes(file);
+            if (!JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
+                continue;
+
+            var place = JsonColdStoreFilePath.In(_options.DatabaseDirectory, file);
+            if (JsonColdStorePayloadCodec.CanDecrypt(bytes, _options.Encryption, place))
+                return;
+
+            encrypted = true;
+        }
+
+        if (encrypted)
+        {
+            throw new InvalidOperationException(
+                "This JSONColdStore folder has no _store.json, and none of its encrypted files can be decrypted "
+                + "with the configured key. Nothing was changed. Configure the store's key, or restore _store.json "
+                + "from a backup.");
+        }
     }
 
     private bool MayConvertFoundFiles() =>
@@ -243,16 +334,7 @@ internal sealed class JsonColdStoreCatalog
     {
         var bound = metadata.FileFormat == JsonColdStoreFileBinding.BoundFormat;
         var keyConfigured = _options.Integrity.Key is not null;
-        if (_options.MinimumFileFormat > 1
-            && (metadata.FileFormat < _options.MinimumFileFormat
-                || metadata.FileFormatPending
-                || metadata.EncryptionPending
-                || (keyConfigured && !metadata.KeyedChecksums)))
-        {
-            throw new InvalidOperationException(
-                $"The configured minimum file format is {_options.MinimumFileFormat}, and the store's files are not "
-                + "all in it. To convert a store, open it once without MinimumFileFormat, then set it.");
-        }
+        ThrowIfBelowMinimum(metadata);
 
         if (!bound)
             return;

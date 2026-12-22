@@ -100,7 +100,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             // A store file that is refused (a later format, a missing key) is refused before anything changes.
             var catalog = new JsonColdStoreCatalog(options);
             if (acquireWriterLock)
-                _ = await catalog.LoadIfExistsOrCreateTransientAsync(cancellationToken);
+                await catalog.ThrowIfRefusedAsync(cancellationToken);
 
             var deletedTemporaryFiles = acquireWriterLock
                 ? JsonColdStoreTemporaryFileCleaner.DeleteOrphanedAtomicTempFiles(options.DatabaseDirectory)

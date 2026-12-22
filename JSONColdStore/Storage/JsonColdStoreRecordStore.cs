@@ -134,7 +134,7 @@ internal sealed class JsonColdStoreRecordStore
         {
             return JsonColdStorePayloadCodec.Decode(payload, _options, PlaceOf(activeRecordPath));
         }
-        catch (InvalidDataException)
+        catch (InvalidDataException exception) when (!JsonColdStorePayloadCodec.IsNotConverted(exception))
         {
             QuarantineRecordPath(activeRecordPath);
             throw;
@@ -197,7 +197,7 @@ internal sealed class JsonColdStoreRecordStore
             {
                 decoded = JsonColdStorePayloadCodec.Decode(payload, _options, PlaceOf(recordPath));
             }
-            catch (InvalidDataException)
+            catch (InvalidDataException exception) when (!JsonColdStorePayloadCodec.IsNotConverted(exception))
             {
                 QuarantineRecordPath(recordPath);
                 throw;
@@ -254,7 +254,7 @@ internal sealed class JsonColdStoreRecordStore
             {
                 _ = JsonColdStorePayloadCodec.Decode(payload, verificationOptions, PlaceOf(recordPath));
             }
-            catch (InvalidDataException)
+            catch (InvalidDataException exception) when (!JsonColdStorePayloadCodec.IsNotConverted(exception))
             {
                 QuarantineRecordPath(recordPath);
                 throw;

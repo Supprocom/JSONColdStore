@@ -1,4 +1,9 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using JSONColdStore.Infrastructure;
+using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 
 namespace JSONColdStore.Tests;
 
@@ -116,7 +121,138 @@ public sealed class JsonColdStoreBoundFilesTests
         Assert.Equal(before, Snapshot(directory));
     }
 
+    [Fact]
+    public async Task AFileThatCannotBeDecryptedIsKeptAndTheOthersAreConverted()
+    {
+        var directory = NewDirectory();
+        await AddAsync(directory, Keys.Encryption, "a", checksums: false);
+        await AddAsync(directory, Keys.Encryption, "b", checksums: false);
+        MakeVersion1(directory);
+        var records = Records(directory);
+        var damaged = File.ReadAllBytes(records[1]);
+        damaged[^1] ^= 1;
+        File.WriteAllBytes(records[1], damaged);
+        var name = Path.GetFileName(records[1]);
+
+        await AddAsync(directory, Keys.Encryption, "c", checksums: false);
+
+        Assert.Equal(damaged, File.ReadAllBytes(records[1]));
+        Assert.All(Records(directory).Where(file => file != records[1]), file => Assert.Equal(2, File.ReadAllBytes(file)[4]));
+        var read = await Assert.ThrowsAnyAsync<Exception>(() => ReadIdsAsync(directory, Keys.Encryption));
+        Assert.Contains("couldn't be decrypted with the store's key and wasn't converted", read.ToString(), StringComparison.Ordinal);
+        Assert.Contains(name, read.ToString(), StringComparison.Ordinal);
+        Assert.Equal(damaged, File.ReadAllBytes(records[1]));
+        var named = Assert.Single(Events(directory), line => line.Contains("store.kept-undecryptable-files", StringComparison.Ordinal));
+        Assert.Contains(name, named, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AWrongEncryptionKeyWritesNoNewStoreFile()
+    {
+        var directory = NewDirectory();
+        await AddAsync(directory, Keys.Encryption, "a");
+        File.Delete(Path.Combine(directory, "_store.json"));
+        var before = Snapshot(directory);
+
+        await using (var context = new BoundContext(directory, Keys.Encryption, encryptionByte: 2))
+        {
+            context.Notes.Add(new Note { Id = "b" });
+            var save = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+            Assert.Contains("no _store.json", save.ToString(), StringComparison.Ordinal);
+        }
+
+        Assert.False(File.Exists(Path.Combine(directory, "_store.json")));
+        Assert.Equal(before, Snapshot(directory));
+        await AddAsync(directory, Keys.Encryption, "b");
+        Assert.Equal(["a", "b"], await ReadIdsAsync(directory, Keys.Encryption));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ALostStoreFileDoesNotGoAroundTheMinimumFileFormat(bool planted)
+    {
+        var directory = NewDirectory();
+        await AddAsync(directory, Keys.Integrity, "a");
+        File.Delete(Path.Combine(directory, "_store.json"));
+        if (planted)
+        {
+            var model = Path.Combine(directory, "_model.json");
+            var options = Options(directory, Keys.Integrity);
+            var place = JsonColdStoreFilePath.Of("_model.json");
+            var json = JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(model), options, place);
+            File.WriteAllBytes(model, JsonColdStorePayloadCodec.Encode(json, options with
+            {
+                Integrity = options.Integrity with { Key = null },
+                Files = new JsonColdStoreFileBinding { Format = 2, StoreId = Guid.NewGuid() },
+            }, place));
+        }
+
+        var before = Snapshot(directory);
+        await using var context = new BoundContext(directory, Keys.Integrity, minimumFormat: 2);
+        context.Notes.Add(new Note { Id = "b" });
+
+        if (!planted)
+        {
+            await context.SaveChangesAsync();
+            Assert.Equal(["a", "b"], await ReadIdsAsync(directory, Keys.Integrity));
+            return;
+        }
+
+        var save = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+        Assert.Contains("minimum file format", save.ToString(), StringComparison.Ordinal);
+        Assert.Equal(before, Snapshot(directory));
+    }
+
     // ----- helpers ------------------------------------------------------------------------------
+
+    private static JsonColdStoreOptions Options(string directory, Keys keys, bool checksums = true)
+    {
+        using var context = new BoundContext(directory, keys, checksums: checksums);
+        return context.GetService<IDbContextOptions>().FindExtension<JsonColdStoreOptionsExtension>()!.Options;
+    }
+
+    // The store as a version before file format 2 wrote it: envelopes of version 1 and no format in _store.json.
+    private static void MakeVersion1(string directory)
+    {
+        var options = Options(directory, Keys.Encryption, checksums: false);
+        var storeFile = Path.Combine(directory, "_store.json");
+        foreach (var file in Records(directory).Append(Path.Combine(directory, "_model.json")).Append(storeFile))
+        {
+            var place = JsonColdStoreFilePath.In(directory, file);
+            var plain = JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(file), options, place);
+            if (file == storeFile)
+            {
+                var metadata = JsonNode.Parse(plain)!.AsObject();
+                metadata.Remove("fileFormat");
+                metadata.Remove("keyedChecksums");
+                plain = Encoding.UTF8.GetBytes(metadata.ToJsonString());
+            }
+
+            File.WriteAllBytes(file, JsonColdStorePayloadCodec.Encode(plain, options));
+        }
+    }
+
+    // The event log's lines, decoded.
+    private static List<string> Events(string directory)
+    {
+        var options = Options(directory, Keys.Encryption, checksums: false);
+        var events = new List<string>();
+        foreach (var file in Directory.GetFiles(Path.Combine(directory, "_events"), "*.jsonl"))
+        {
+            var place = JsonColdStoreFilePath.Of("_events", Path.GetFileName(file));
+            foreach (var line in File.ReadAllLines(file))
+            {
+                var payload = (string?)JsonNode.Parse(line.TrimStart('\uFEFF'))!["payload"];
+                events.Add(payload is null
+                    ? line
+                    : Encoding.UTF8.GetString(
+                        JsonColdStorePayloadCodec.Decode(Convert.FromBase64String(payload), options, place)));
+            }
+        }
+
+        return events;
+    }
 
     private static string NewDirectory()
     {
@@ -152,9 +288,9 @@ public sealed class JsonColdStoreBoundFilesTests
             .Select(path => Path.GetRelativePath(directory, path) + " " + Convert.ToBase64String(File.ReadAllBytes(path)))
             .ToArray();
 
-    private static async Task AddAsync(string directory, Keys keys, string id)
+    private static async Task AddAsync(string directory, Keys keys, string id, bool checksums = true)
     {
-        await using var context = new BoundContext(directory, keys);
+        await using var context = new BoundContext(directory, keys, checksums: checksums);
         context.Notes.Add(new Note { Id = id });
         await context.SaveChangesAsync();
     }
@@ -165,7 +301,13 @@ public sealed class JsonColdStoreBoundFilesTests
         return (await context.Notes.AsNoTracking().ToListAsync()).Select(note => note.Id).Order(StringComparer.Ordinal).ToArray();
     }
 
-    private sealed class BoundContext(string directory, Keys keys, int minimumFormat = 1, byte integrityByte = 1)
+    private sealed class BoundContext(
+        string directory,
+        Keys keys,
+        int minimumFormat = 1,
+        byte integrityByte = 1,
+        byte encryptionByte = 0,
+        bool checksums = true)
         : DbContext
     {
         public DbSet<Note> Notes => Set<Note>();
@@ -175,8 +317,14 @@ public sealed class JsonColdStoreBoundFilesTests
             {
                 builder.UseFsyncOnWrite(false);
                 builder.UseMinimumFileFormat(minimumFormat);
+                if (!checksums)
+                    builder.DisableChecksums();
                 if (keys is Keys.Encryption or Keys.Both)
-                    builder.UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(new byte[32]));
+                {
+                    var key = new byte[32];
+                    key[0] = encryptionByte;
+                    builder.UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(key));
+                }
                 if (keys is Keys.Integrity or Keys.Both)
                 {
                     var key = new byte[32];
