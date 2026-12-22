@@ -339,15 +339,40 @@ internal sealed class JsonColdStoreRecordStore
             ThrowIfNotAsSaved(activeRecordPath, recordId, payload);
         }
 
+        return DecodeRecord(activeRecordPath, payload, _options);
+    }
+
+    // A damaged file goes to quarantine when a writer meets it. One that only a key doesn't fit stays where it is:
+    // the setting may be wrong and the file right. With hashes a read never moves a file: it would no longer be
+    // what was saved.
+    private byte[] DecodeRecord(string recordPath, byte[] payload, JsonColdStoreOptions options)
+    {
+        var place = PlaceOf(recordPath);
         try
         {
-            return JsonColdStorePayloadCodec.Decode(payload, _options, PlaceOf(activeRecordPath));
+            return JsonColdStorePayloadCodec.Decode(payload, options, place);
         }
-        // With hashes a read never moves a file: it would no longer be what was saved.
-        catch (InvalidDataException exception) when (!JsonColdStorePayloadCodec.IsNotConverted(exception) && !Checked)
+        catch (InvalidDataException exception)
         {
-            QuarantineRecordPath(activeRecordPath);
-            throw;
+            if (!Checked
+                && !JsonColdStorePayloadCodec.IsNotConverted(exception)
+                && !JsonColdStorePayloadCodec.IsKeyedMismatch(exception))
+            {
+                QuarantineRecordPath(recordPath);
+            }
+
+            throw new InvalidDataException($"Record file '{place.Value}': {exception.Message}", exception);
+        }
+        catch (AuthenticationTagMismatchException exception)
+        {
+            throw new AuthenticationTagMismatchException(
+                $"Record file '{place.Value}' can't be decrypted with the store's key: it is damaged, or was written "
+                + "with another key or for another place.",
+                exception);
+        }
+        catch (CryptographicException exception)
+        {
+            throw new CryptographicException($"Record file '{place.Value}': {exception.Message}", exception);
         }
     }
 
@@ -417,18 +442,7 @@ internal sealed class JsonColdStoreRecordStore
             var recordId = DecodeCurrentRecordId(recordPath, names);
             var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
             ThrowIfNotAsSaved(recordPath, recordId, payload);
-            byte[] decoded;
-            try
-            {
-                decoded = JsonColdStorePayloadCodec.Decode(payload, _options, PlaceOf(recordPath));
-            }
-            catch (InvalidDataException exception) when (!JsonColdStorePayloadCodec.IsNotConverted(exception) && !Checked)
-            {
-                QuarantineRecordPath(recordPath);
-                throw;
-            }
-
-            yield return new JsonColdStoreRecord(recordId, decoded);
+            yield return new JsonColdStoreRecord(recordId, DecodeRecord(recordPath, payload, _options));
         }
     }
 
@@ -488,16 +502,7 @@ internal sealed class JsonColdStoreRecordStore
             var recordId = DecodeCurrentRecordId(recordPath);
             var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
             ThrowIfNotAsSaved(recordPath, recordId, payload);
-            try
-            {
-                _ = JsonColdStorePayloadCodec.Decode(payload, verificationOptions, PlaceOf(recordPath));
-            }
-            catch (InvalidDataException exception) when (!JsonColdStorePayloadCodec.IsNotConverted(exception) && !Checked)
-            {
-                QuarantineRecordPath(recordPath);
-                throw;
-            }
-
+            _ = DecodeRecord(recordPath, payload, verificationOptions);
             verifiedRecords++;
         }
 
@@ -530,7 +535,6 @@ internal sealed class JsonColdStoreRecordStore
             },
         };
         var verifiedRecords = 0;
-        var quarantinedRecords = 0;
         var recordPaths = EnumerateCurrentRecordPathsForMaintenance(entitiesDirectory)
             .ToArray();
 
@@ -549,37 +553,103 @@ internal sealed class JsonColdStoreRecordStore
             }
         }
 
+        // First decide, then move: with a wrong key every record looks damaged.
+        var damaged = new List<string>();
+        var undecryptable = new List<string>();
+        var otherKeyIds = new List<string>();
+        var keyedMismatches = new List<string>();
+        var keyedMatches = 0;
+        var anyDecrypted = false;
+
         foreach (var recordPath in recordPaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!File.Exists(recordPath))
                 continue;
 
-            if (!TryDecodeCurrentRecordIdForRepair(recordPath, NamesOfFile(recordPath, named)))
+            if (!HasRecordName(recordPath, NamesOfFile(recordPath, named)))
             {
-                if (Checked)
-                    await QuarantineAndUnlistAsync(recordPath, cancellationToken);
-                quarantinedRecords++;
+                damaged.Add(recordPath);
                 continue;
             }
 
             var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
+            var place = PlaceOf(recordPath);
+            var isEncrypted = JsonColdStorePayloadCodec.IsEncryptedEnvelope(payload);
+            if (_options.Files is { Strict: true, Encrypted: true } && !isEncrypted)
+            {
+                // Not written by this store.
+                damaged.Add(recordPath);
+                continue;
+            }
+
+            if (JsonColdStorePayloadCodec.IsOfAnotherKeyId(payload, _options, place))
+            {
+                otherKeyIds.Add(place.Value);
+                continue;
+            }
+
             try
             {
-                _ = JsonColdStorePayloadCodec.Decode(payload, repairOptions, PlaceOf(recordPath));
+                _ = JsonColdStorePayloadCodec.Decode(payload, repairOptions, place);
                 verifiedRecords++;
+                anyDecrypted |= isEncrypted;
+                if (repairOptions.Integrity.VerifyOnRead && JsonColdStorePayloadCodec.HasKeyedChecksum(payload))
+                    keyedMatches++;
             }
-            catch (InvalidDataException)
+            catch (InvalidDataException exception)
             {
-                if (Checked)
-                    await QuarantineAndUnlistAsync(recordPath, cancellationToken);
-                else
-                    QuarantineRecordPath(recordPath);
-                quarantinedRecords++;
+                (JsonColdStorePayloadCodec.IsNotConverted(exception) ? undecryptable
+                    : JsonColdStorePayloadCodec.IsKeyedMismatch(exception) ? keyedMismatches
+                    : damaged).Add(recordPath);
+            }
+            catch (CryptographicException)
+            {
+                undecryptable.Add(recordPath);
+            }
+            catch (InvalidOperationException exception)
+            {
+                // A key that isn't configured: the settings decide, not the file.
+                throw new InvalidOperationException(
+                    $"Record file '{place.Value}': {exception.Message} Nothing was changed.",
+                    exception);
             }
         }
 
-        return new JsonColdStoreRecordRepairResult(verifiedRecords, quarantinedRecords);
+        if (otherKeyIds.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"{otherKeyIds.Count} records were written with this encryption key under another key id. Nothing was changed. "
+                + "Configure that key id, or none. First files: " + string.Join(", ", otherKeyIds.Take(5)) + ".");
+        }
+
+        // The store file is encrypted like the records: opened with this key, it shows that the key is right.
+        if (undecryptable.Count > 0 && !anyDecrypted && _options.Files is not { Strict: true, Encrypted: true })
+        {
+            throw new InvalidOperationException(
+                "No record and not the store's own file can be decrypted with this encryption key. Nothing was changed.");
+        }
+
+        if ((keyedMismatches.Count >= 2 && keyedMatches <= keyedMismatches.Count)
+            || (keyedMismatches.Count == 1 && keyedMatches == 0 && _options.Files is not { Strict: true, Keyed: true }))
+        {
+            throw new InvalidOperationException(
+                $"{keyedMismatches.Count} of {keyedMismatches.Count + keyedMatches} records don't match the integrity key. "
+                + "The store was probably written with another key. Nothing was changed. "
+                + "If the key is right, these records are damaged: restore them from a backup, or delete their files, then repair again. "
+                + "First files: " + string.Join(", ", keyedMismatches.Take(5).Select(path => PlaceOf(path).Value)) + ".");
+        }
+
+        string[] toMove = [.. damaged, .. undecryptable, .. keyedMismatches];
+        foreach (var recordPath in toMove)
+        {
+            if (Checked)
+                await QuarantineAndUnlistAsync(recordPath, cancellationToken);
+            else
+                QuarantineRecordPath(recordPath);
+        }
+
+        return new JsonColdStoreRecordRepairResult(verifiedRecords, toMove.Length);
     }
 
     // A copy is kept first; the record and its entry in hashes.json then go in one save.
@@ -676,7 +746,7 @@ internal sealed class JsonColdStoreRecordStore
         }
     }
 
-    private bool TryDecodeCurrentRecordIdForRepair(string recordPath, JsonColdStoreRecordNames names)
+    private static bool HasRecordName(string recordPath, JsonColdStoreRecordNames names)
     {
         try
         {
@@ -686,8 +756,6 @@ internal sealed class JsonColdStoreRecordStore
         }
         catch (InvalidDataException)
         {
-            if (!Checked)
-                QuarantineRecordPath(recordPath);
             return false;
         }
     }

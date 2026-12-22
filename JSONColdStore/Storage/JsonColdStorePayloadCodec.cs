@@ -69,6 +69,21 @@ internal static class JsonColdStorePayloadCodec
         }
     }
 
+    /// <summary>
+    /// Whether the store's key decrypts the bytes, but they name another key id than the configured one: a setting,
+    /// not damage.
+    /// </summary>
+    internal static bool IsOfAnotherKeyId(
+        ReadOnlySpan<byte> encoded,
+        JsonColdStoreOptions options,
+        JsonColdStoreFilePath file)
+    {
+        if (options.Encryption is not { KeyId.Length: > 0 } encryption || !IsEncryptedEnvelope(encoded))
+            return false;
+
+        return !CanDecrypt(encoded, encryption, file) && CanDecrypt(encoded, encryption with { KeyId = null }, file);
+    }
+
     internal static bool IsEnvelope(ReadOnlySpan<byte> encoded) =>
         encoded.Length >= 4 && encoded[..4].SequenceEqual(Magic);
 
@@ -296,7 +311,7 @@ internal static class JsonColdStorePayloadCodec
                 ? ComputeRequiredIntegrityTag([.. context, .. payload], options.Integrity.Key)
                 : SHA256.HashData([.. context, .. payload]);
             if (!CryptographicOperations.FixedTimeEquals(actualChecksum, envelope.Checksum.Span))
-                throw new InvalidDataException("The payload checksum is invalid.");
+                throw ChecksumMismatch(envelope.HasKeyedIntegrity);
         }
 
         if (envelope.Encrypted)
@@ -333,6 +348,20 @@ internal static class JsonColdStorePayloadCodec
         return payload;
     }
 
+    private const string KeyedMismatchKey = "JSONColdStore.ChecksumMismatchKeyed";
+
+    private static InvalidDataException ChecksumMismatch(bool keyed)
+    {
+        var exception = new InvalidDataException("The payload checksum is invalid.");
+        exception.Data[KeyedMismatchKey] = keyed;
+        return exception;
+    }
+
+    /// <summary>
+    /// Whether a checksum made with an integrity key doesn't match: damage and another configured key look the same.
+    /// </summary>
+    internal static bool IsKeyedMismatch(InvalidDataException exception) => exception.Data[KeyedMismatchKey] is true;
+
     private static bool ShouldTryCompression(JsonColdStoreCompression compression, int byteCount) =>
         compression switch
         {
@@ -358,7 +387,15 @@ internal static class JsonColdStorePayloadCodec
         using var source = new MemoryStream(input.ToArray());
         using var brotli = new BrotliStream(source, CompressionMode.Decompress);
         using var output = new MemoryStream();
-        brotli.CopyTo(output);
+        try
+        {
+            brotli.CopyTo(output);
+        }
+        catch (InvalidOperationException exception)
+        {
+            throw new InvalidDataException("The payload's compressed content is damaged.", exception);
+        }
+
         return output.ToArray();
     }
 
