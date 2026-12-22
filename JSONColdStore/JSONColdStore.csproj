@@ -33,11 +33,13 @@ Fixed: records changed by hand are found by queries and not overwritten by saves
 Fixed: no other process saves into a store that EnsureDeleted is deleting, and a stopped deletion can be done again.
 Fixed: a store isn't converted while another key id than the one of its files is configured.
 Fixed: loading a record again with Include overwrote relationships that were changed and not saved yet, and could empty a reference.
-Fixed: Contains over a collection with its own comparer, a filter that compares two properties of a record, and an Include whose filter reads an owned object gave wrong rows.
+Fixed: Contains over a collection with its own comparer, and an Include whose filter reads an owned object, gave wrong rows. Records dropped by a filtered relationship stayed in HashSet navigations.
+Fixed: a filter that compares two properties of a record failed when one of them was the key or indexed.
 Fixed: records of the old layout could be left out or lost when an index file lacked them, when a file's name wasn't the key it holds, or when two files held one key. Two that differ now stop the import with an error that names both.
 Fixed: a repair that also had to write the counter file anew could give a key number twice.
 Fixed: ReadJsonColdStoreIndexAsync missed records after an index changed in the model, until the next save.
 Fixed: a change inside an own class that is written differently each time was not saved, and a stored null in a nullable struct came back as a value.
+Fixed: half of a two-part character was only refused down to 16 levels of nesting.
 Changed: if one decimal, double, float or own-comparer key is stored under two spellings, an error names both files; move one out and rebuild the indexes.
 Repair: one damaged record is set aside, however it is damaged; takeFilesAsTheyAre: true keeps the files as they are after a save that is only partly in place, after hashes.json or _heads.json is lost or damaged, or after a single file was restored.
 Changed: with a key, and DbContexts with different models on one store, old-layout files of a type unknown to the converting context are refused; repair with takeFilesAsTheyAre: true from a context that knows it.
