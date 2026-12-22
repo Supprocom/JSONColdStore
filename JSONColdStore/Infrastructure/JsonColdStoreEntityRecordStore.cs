@@ -30,6 +30,7 @@ internal sealed class JsonColdStoreEntityRecordStore
     private readonly JsonColdStoreJournalBatch _batch;
     private readonly bool _commitEachOperation;
     private readonly HashSet<string> _staleIndexes = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _entitiesWithCheckedIndexFiles = new(StringComparer.Ordinal);
     private bool _modelCatalogValidatedForReads;
     private bool _modelCatalogValidatedForWrites;
 
@@ -135,6 +136,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(descriptor);
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
+        await BuildMissingIndexFilesAsync(descriptor, cancellationToken);
         var recordId = descriptor.CreateRecordIdFromEntity(entity, updateEntry);
         await EnsureUniqueIndexesAsync(
             descriptor,
@@ -162,6 +164,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(write);
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
+        await BuildMissingIndexFilesAsync(write.Descriptor, cancellationToken);
         await EnsureUniqueIndexesAsync(
             write.Descriptor,
             write.RecordId,
@@ -224,6 +227,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(descriptor);
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
+        await BuildMissingIndexFilesAsync(descriptor, cancellationToken);
         var recordId = descriptor.CreateRecordIdFromEntity(entity, updateEntry);
         await EnsureUniqueIndexesAsync(
             descriptor,
@@ -242,6 +246,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(write);
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
+        await BuildMissingIndexFilesAsync(write.Descriptor, cancellationToken);
         await EnsureUniqueIndexesAsync(
             write.Descriptor,
             write.RecordId,
@@ -1026,6 +1031,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(descriptor);
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
+        await BuildMissingIndexFilesAsync(descriptor, cancellationToken);
         var recordId = descriptor.CreateRecordIdFromEntity(entity);
 
         _session.Records.StageRecordDelete(_batch, descriptor.EntityName, recordId);
@@ -1042,6 +1048,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(delete);
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
+        await BuildMissingIndexFilesAsync(delete.Descriptor, cancellationToken);
         _session.Records.StageRecordDelete(_batch, delete.Descriptor.EntityName, delete.RecordId);
         await _hashStore.RemoveAsync(delete.Descriptor.EntityName, delete.RecordId, cancellationToken);
         await RemoveIndexesAsync(delete.Descriptor, delete.RecordId, cancellationToken);
@@ -1139,6 +1146,25 @@ internal sealed class JsonColdStoreEntityRecordStore
                 recorded.IsUnique == index.IsUnique
                 && recorded.PropertyNames.SequenceEqual(index.PropertyNames, StringComparer.Ordinal)
                 && recorded.PropertyTypeNames.SequenceEqual(types, StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// An index file that is gone while the entity has records is built whole from them, in this
+    /// save's journal entry and before the save touches the entity, so the save never starts a new
+    /// file with its own record alone. A duplicate in a unique index refuses the save.
+    /// </summary>
+    private async Task BuildMissingIndexFilesAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        CancellationToken cancellationToken)
+    {
+        if (!_entitiesWithCheckedIndexFiles.Add(descriptor.EntityName))
+            return;
+
+        var missing = descriptor.Indexes
+            .Where(index => !_indexStore.DocumentExists(descriptor.EntityName, index.StorageName))
+            .ToArray();
+        if (missing.Length > 0 && _session.Records.EntityHasRecords(descriptor.EntityName))
+            await BuildIndexesAsync(descriptor, missing, enforceUnique: true, cancellationToken);
     }
 
     private bool IndexNeedsBuilding(
@@ -1270,7 +1296,6 @@ internal sealed class JsonColdStoreEntityRecordStore
         foreach (var index in descriptor.Indexes.Where(index => index.IsUnique))
         {
             var indexKey = index.CreateIndexKeyFromEntity(entity, updateEntry);
-            EnsureCurrentIndexAvailable(descriptor, index);
             var currentRecordIds = await _indexStore.ReadRecordIdsAsync(
                 descriptor.EntityName,
                 index.StorageName,
@@ -1312,7 +1337,6 @@ internal sealed class JsonColdStoreEntityRecordStore
         foreach (var indexValue in indexValues.Where(value => value.Index.IsUnique))
         {
             var index = indexValue.Index;
-            EnsureCurrentIndexAvailable(descriptor, index);
             var currentRecordIds = await _indexStore.ReadRecordIdsAsync(
                 descriptor.EntityName,
                 index.StorageName,
