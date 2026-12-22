@@ -195,6 +195,10 @@ internal sealed class JsonColdStoreLegacyRecordStore
         ArgumentNullException.ThrowIfNull(descriptor);
         ArgumentNullException.ThrowIfNull(index);
 
+        // The old layout's index files are plain. With RequireEncryptedStore the records answer instead.
+        if (_options.Encryption?.RequireEncryptedStore == true)
+            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
+
         var entityDirectory = GetEntityDirectory(descriptor);
         if (!LegacyDirectoryExistsAndIsSafe(entityDirectory))
             return JsonColdStoreLegacyIndexLookup.FallbackToScan;
