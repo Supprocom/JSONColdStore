@@ -56,10 +56,11 @@ public sealed class JsonColdStoreRelatedKeyTests
     }
 
     [Fact]
-    public void ExecuteUpdateHoldsOtherWritersOffBetweenItsReads()
+    public async Task ExecuteUpdateHoldsOtherWritersOffBetweenItsReads()
     {
         using var directory = new TempDir();
         using var db = Seeded(directory.Path);
+        using var saved = new ManualResetEventSlim();
         Task? save = null;
 
         var updated = WithOneSaveBetweenTheReads(
@@ -71,12 +72,13 @@ public sealed class JsonColdStoreRelatedKeyTests
                     using var other = new KeyDb(directory.Path);
                     other.Orders.Add(new KeyOrder { Id = 4, CustomerId = 2 });
                     other.SaveChanges();
+                    saved.Set();
                 });
-                Assert.False(save.Wait(TimeSpan.FromMilliseconds(500)));
+                Assert.False(saved.Wait(TimeSpan.FromMilliseconds(500)));
             });
 
         Assert.Equal(1, updated);
-        save!.GetAwaiter().GetResult();
+        await save!;
         Assert.Equal(4, db.Orders.Count());
     }
 

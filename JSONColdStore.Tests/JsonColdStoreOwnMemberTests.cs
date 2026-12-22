@@ -16,7 +16,7 @@ public sealed class JsonColdStoreOwnMemberTests
         protected void SetInherited(string value) => Inherited = value;
     }
 
-    public sealed class Part : BasePart
+    public class Part : BasePart
     {
         public string Private { get; private set; } = "-";
 

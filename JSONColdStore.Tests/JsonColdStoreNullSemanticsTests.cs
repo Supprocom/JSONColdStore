@@ -17,7 +17,8 @@ public sealed class JsonColdStoreNullSemanticsTests
         Assert.Equal(2, people.Count(p => p.Name!.Length > 0));
         Assert.Equal([2], people.Where(p => !p.Name!.StartsWith("A")).AsEnumerable().Select(p => p.Id).ToArray());
         Assert.Equal([1], people.Where(p => p.Name!.Equals("A")).AsEnumerable().Select(p => p.Id).ToArray());
-        Assert.Equal(["a", "b", null], people.OrderBy(p => p.Id).Select(p => p.Name!.ToLower()).ToArray());
+        IEnumerable<string?> lower = ["a", "b", null];
+        Assert.Equal(lower, people.OrderBy(p => p.Id).Select(p => p.Name!.ToLower()));
         Assert.Throws<InvalidOperationException>(() => people.Select(p => p.Name!.Length).ToList());
     }
 
