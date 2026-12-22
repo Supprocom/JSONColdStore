@@ -749,10 +749,13 @@ internal sealed record JsonColdStoreReferenceNavigationDescriptor(
     IReadOnlyList<JsonColdStorePropertyDescriptor> ForeignKeyProperties,
     IReadOnlyList<string> PrincipalKeyPropertyNames)
 {
-    internal object? CreateTargetKeyValue(object entity)
+    internal object? CreateTargetKeyValue(object entity) =>
+        CreateTargetKeyValueFrom(property => property.GetValue(entity));
+
+    internal object? CreateTargetKeyValueFrom(Func<JsonColdStorePropertyDescriptor, object?> read)
     {
         var keyValues = ForeignKeyProperties
-            .Select(property => property.GetValue(entity))
+            .Select(read)
             .ToArray();
         return keyValues.Any(value => value is null)
             ? null
@@ -777,10 +780,14 @@ internal sealed record JsonColdStoreCollectionNavigationDescriptor(
 {
     internal object? CreateSourceKeyValue(
         JsonColdStoreEntityDescriptor targetDescriptor,
-        object targetEntity)
+        object targetEntity) =>
+        CreateSourceKeyValueFrom(
+            propertyName => targetDescriptor.FindProperty(propertyName).GetValue(targetEntity));
+
+    internal object? CreateSourceKeyValueFrom(Func<string, object?> read)
     {
         var keyValues = ForeignKeyPropertyNames
-            .Select(propertyName => targetDescriptor.FindProperty(propertyName).GetValue(targetEntity))
+            .Select(read)
             .ToArray();
         return keyValues.Any(value => value is null)
             ? null
