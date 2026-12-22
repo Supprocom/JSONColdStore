@@ -2182,8 +2182,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 indexKey,
                 cancellationToken);
             IReadOnlySet<string>? ignored = null;
-            if (PendingDeletedRecordIds?.TryGetValue(other.EntityName, out var deleted) == true)
-                ignored = deleted;
+            if (PendingReplacedRecordIds?.TryGetValue(other.EntityName, out var replaced) == true)
+                ignored = replaced;
 
             foreach (var recordId in recordIds)
             {
@@ -2324,8 +2324,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     private static bool IsIgnoredRecord(string recordId, IReadOnlySet<string>? ignoredRecordIds) =>
         ignoredRecordIds?.Contains(recordId) == true;
 
-    // The records this save deletes, per entity type: a unique value one of them held is free for another type.
-    internal IReadOnlyDictionary<string, HashSet<string>>? PendingDeletedRecordIds { get; set; }
+    // The records this save deletes or writes, per entity type: a unique value one of them held is free for another type.
+    internal IReadOnlyDictionary<string, HashSet<string>>? PendingReplacedRecordIds { get; set; }
 
     // The types whose keys share one key space with this type: every type of its hierarchy.
     internal IReadOnlyList<JsonColdStoreEntityDescriptor> TypesOfHierarchy(JsonColdStoreEntityDescriptor descriptor) =>

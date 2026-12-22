@@ -621,7 +621,7 @@ internal static class JsonColdStoreQueryExecutor
                 group => group.Select(update => update.RecordId).ToHashSet(StringComparer.Ordinal),
                 StringComparer.Ordinal);
         // The values the updated records hold now do not count, in whichever type of the hierarchy they are.
-        entityStore.PendingDeletedRecordIds = updatedRecordIds;
+        entityStore.PendingReplacedRecordIds = updatedRecordIds;
         await ValidateExecuteUpdateUniqueIndexesAsync(
                 entityStore,
                 updates,
