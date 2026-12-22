@@ -311,6 +311,11 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             StartupMode = takeFilesAsTheyAre ? JsonColdStoreStartupMode.MetadataOnly : storeOptions.StartupMode,
         };
 
+        // With heads, a partly applied save is taken only when that is asked for. Refused before the store is
+        // opened, so that nothing changes.
+        if (!takeFilesAsTheyAre && JsonColdStorePartialSaves.HasHeads(repairOptions))
+            JsonColdStorePartialSaves.ThrowIfAny(repairOptions);
+
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             repairOptions,
             acquireWriterLock: true,
@@ -319,6 +324,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                 JsonColdStoreModelDescriptor.Create(context)),
             onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
         JsonColdStoreWriterOpenLog.Report(session, database);
+        // Again under the writer lock: a save may have been set aside since, also by this open.
+        if (!takeFilesAsTheyAre && JsonColdStorePartialSaves.HasHeads(session.Options))
+            JsonColdStorePartialSaves.ThrowIfAny(session.Options);
 
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,

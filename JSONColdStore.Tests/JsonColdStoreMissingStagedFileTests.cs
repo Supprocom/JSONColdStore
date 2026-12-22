@@ -236,6 +236,9 @@ public sealed class JsonColdStoreMissingStagedFileTests
         Assert.Contains("Done: ", error.Message, StringComparison.Ordinal);
         Assert.Contains("Not applied: ", error.Message, StringComparison.Ordinal);
         Assert.Contains("can't be restored", error.Message, StringComparison.Ordinal);
+        const string takeThem = "call RepairJsonColdStoreAsync(takeFilesAsTheyAre: true) to keep the files as they are "
+            + "now, or restore the whole store from a backup";
+        Assert.Equal(encrypted, error.Message.Contains(takeThem, StringComparison.Ordinal));
         AssertSetAside(root, entry);
 
         // The note beside the manifest is not a second save: the diagnostics count one.
@@ -250,11 +253,31 @@ public sealed class JsonColdStoreMissingStagedFileTests
         {
             var verify = await Assert.ThrowsAsync<InvalidDataException>(() => context.Database.VerifyJsonColdStoreAsync());
             Assert.Contains("only partly in the store", verify.Message, StringComparison.Ordinal);
+            Assert.Equal(encrypted, verify.Message.Contains(takeThem, StringComparison.Ordinal));
         }
 
-        // Repair rebuilds the indexes over what is there and keeps the save in handled/.
-        await using (var context = NewContext(root, encrypted))
+        // Repair rebuilds the indexes over what is there and keeps the save in handled/. A store with a key has
+        // heads: there the plain Repair changes nothing, and the files are taken only when that is asked for.
+        if (encrypted)
         {
+            var before = Snapshot(root);
+            await using (var context = NewContext(root, encrypted))
+            {
+                var refused = await Assert.ThrowsAsync<InvalidDataException>(() => context.Database.RepairJsonColdStoreAsync());
+                Assert.Contains(takeThem, refused.Message, StringComparison.Ordinal);
+            }
+
+            Assert.Equal(before, Snapshot(root));
+            await using (var context = NewContext(root, encrypted))
+            {
+                var result = await context.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
+                Assert.Contains(result.AddedFiles, path => Path.GetFileName(path) == Path.GetFileName(TargetOf(root, entry, 0)));
+                Assert.Contains(result.ChangedFiles, path => Path.GetFileName(path) == Path.GetFileName(TargetOf(root, entry, 1)));
+            }
+        }
+        else
+        {
+            await using var context = NewContext(root, encrypted);
             _ = await context.Database.RepairJsonColdStoreAsync();
         }
 
@@ -377,6 +400,14 @@ public sealed class JsonColdStoreMissingStagedFileTests
         var verify = await Assert.ThrowsAsync<InvalidDataException>(() => context.Database.VerifyJsonColdStoreAsync());
         Assert.Contains("only partly in the store", verify.Message, StringComparison.Ordinal);
     }
+
+    // Every file of the store but the lock files, with its bytes.
+    private static string[] Snapshot(string root) =>
+        Directory.GetFiles(root, "*", SearchOption.AllDirectories)
+            .Where(path => !Path.GetRelativePath(root, path).StartsWith("_locks", StringComparison.Ordinal))
+            .Order(StringComparer.Ordinal)
+            .Select(path => Path.GetRelativePath(root, path) + " " + Convert.ToBase64String(File.ReadAllBytes(path)))
+            .ToArray();
 
     private static void CopyTree(string from, string to)
     {

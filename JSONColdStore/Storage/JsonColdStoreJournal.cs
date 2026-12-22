@@ -499,7 +499,9 @@ internal sealed class JsonColdStoreJournal
         var state = done.Count == 0
             ? "Nothing of this save is in place, so the store holds the state before it."
             : "This save is only partly in place: some records are new and some are old, and what was replaced can't be restored. "
-              + "Verify says so and names it, and Repair rebuilds the hashes and indexes over what is there.";
+              + (JsonColdStorePartialSaves.HasHeads(_options)
+                  ? "Verify says so and names it. " + JsonColdStorePartialSaves.TakeOrRestore
+                  : "Verify says so and names it, and Repair rebuilds the hashes and indexes over what is there.");
         throw new JsonColdStoreJournalContentMissingException(
             $"The save {manifest.JournalId:N} counted, but its content is gone for: {string.Join(", ", missing.Select(look => look.Name + look.Why))}. "
             + $"Done: {(done.Count == 0 ? "none" : string.Join(", ", done))}. "

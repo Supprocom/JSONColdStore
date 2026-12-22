@@ -1483,7 +1483,8 @@ internal sealed class JsonColdStoreRecordStore
                 $"The save {journal.JournalId:N} counted, but it names a file the file system can't hold: "
                 + $"{string.Join(", ", missing)}. Done: {string.Join(", ", done)}. "
                 + $"Not applied: {(notApplied.Count == 0 ? "none" : string.Join(", ", notApplied))}. "
-                + "This save is only partly in place: some records are new and some are old.",
+                + "This save is only partly in place: some records are new and some are old."
+                + (JsonColdStorePartialSaves.HasHeads(_options) ? " " + JsonColdStorePartialSaves.TakeOrRestore : ""),
                 done.Count)
             {
                 Done = done,

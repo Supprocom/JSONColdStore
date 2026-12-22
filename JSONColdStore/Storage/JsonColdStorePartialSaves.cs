@@ -9,11 +9,21 @@ namespace JSONColdStore.Storage;
 /// between leaves the manifest pending, so the next start sets it aside again and writes the note again. A note that can't be read
 /// counts as "partly in place" too (its name is the id), never as an error of its own. As long as a note lies in failed/, Verify
 /// fails and names the save, and every start of a writer warns. A Repair rebuilds the indexes over what is there and moves the save
-/// to <c>_transactions/handled/</c>, so that it is kept but no longer reported.
+/// to <c>_transactions/handled/</c>, so that it is kept but no longer reported. In a store with <c>_heads.json</c> the files
+/// are not what was saved, so only a Repair that is asked to take them does that; a plain one stops before it changes anything.
 /// </summary>
 internal static class JsonColdStorePartialSaves
 {
     internal const string NoteSuffix = ".note";
+
+    /// <summary>What to do about a partly applied save in a store with <c>_heads.json</c>.</summary>
+    internal const string TakeOrRestore =
+        "To go on, call RepairJsonColdStoreAsync(takeFilesAsTheyAre: true) to keep the files as they are now, "
+        + "or restore the whole store from a backup.";
+
+    internal static bool HasHeads(JsonColdStoreOptions options) =>
+        JsonColdStoreFileSystem.FileExists(
+            JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, JsonColdStoreHeads.FileName));
 
     private static readonly JsonSerializerOptions NoteJsonOptions = new()
     {
@@ -82,7 +92,9 @@ internal static class JsonColdStorePartialSaves
                     + $"not applied: {(note.NotApplied.Length == 0 ? "none" : string.Join(", ", note.NotApplied))}."))
             + " What was replaced can't be restored, and the content of the missing files is gone. "
             + $"Their files are in '{Path.Combine(options.DatabaseDirectory, "_transactions", "failed")}'. "
-            + "Run Repair to rebuild the indexes over what is there; it moves the save to _transactions/handled.");
+            + (HasHeads(options)
+                ? TakeOrRestore
+                : "Run Repair to rebuild the indexes over what is there; it moves the save to _transactions/handled."));
     }
 
     /// <summary>After a repair has rebuilt the indexes: the partly applied saves are kept in handled/ and no longer reported.</summary>
