@@ -31,6 +31,30 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
                 $"The entity type '{clrType.FullName ?? clrType.Name}' is not part of the JSONColdStore model.");
     }
 
+    // The one place that lists the types a read of this type looks into.
+    internal IReadOnlyList<JsonColdStoreEntityDescriptor> TypesToRead(JsonColdStoreEntityDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (descriptor.DerivedEntityNames.Count == 0)
+            return [descriptor];
+
+        // A stop until the reading is proven: it names the derived types instead of answering with a part of the records.
+        throw new NotSupportedException(
+            "JSONColdStore EF provider support is incomplete: reading '" + descriptor.ClrType.Name
+            + "', a type that has derived types (" + string.Join(", ", descriptor.DerivedEntityNames)
+            + "), is not supported yet. Query each type on its own. Planned for 0.2.2.");
+    }
+
+    // Every type of the hierarchy the type belongs to: the keys of all of them share one key space.
+    internal IReadOnlyList<JsonColdStoreEntityDescriptor> TypesOfHierarchy(JsonColdStoreEntityDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (descriptor.HierarchyEntityNames.Count <= 1)
+            return [descriptor];
+
+        return descriptor.HierarchyEntityNames.Select(FindEntity).ToArray();
+    }
+
     internal JsonColdStoreEntityDescriptor FindEntity(IEntityType entityType)
     {
         ArgumentNullException.ThrowIfNull(entityType);
@@ -115,7 +139,11 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             indexes,
             referenceNavigations,
             collectionNavigations,
-            skipCollectionNavigations);
+            skipCollectionNavigations)
+        {
+            DerivedEntityNames = entityType.GetDerivedTypes().Select(GetStorageEntityName).ToArray(),
+            HierarchyEntityNames = entityType.GetRootType().GetDerivedTypesInclusive().Select(GetStorageEntityName).ToArray(),
+        };
     }
 
     private static JsonColdStorePropertyDescriptor CreatePropertyDescriptor(
@@ -216,6 +244,12 @@ internal sealed record JsonColdStoreEntityDescriptor(
     IReadOnlyList<JsonColdStoreCollectionNavigationDescriptor> CollectionNavigations,
     IReadOnlyList<JsonColdStoreSkipCollectionNavigationDescriptor> SkipCollectionNavigations)
 {
+    // The storage names of the entity types derived from this one, and of every type of its hierarchy
+    // (the root, and all types derived from the root). A record is stored under the name of its own type.
+    internal IReadOnlyList<string> DerivedEntityNames { get; init; } = [];
+
+    internal IReadOnlyList<string> HierarchyEntityNames { get; init; } = [];
+
     internal string CreateRecordId(object? keyValue) => Key.CreateRecordId(keyValue);
 
     internal string CreateRecordIdFromEntity(object entity, IUpdateEntry? updateEntry = null)

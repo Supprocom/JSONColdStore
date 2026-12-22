@@ -293,6 +293,21 @@ internal sealed class JsonColdStoreEntityRecordStore
     {
         ArgumentNullException.ThrowIfNull(descriptor);
 
+        foreach (var type in _modelDescriptor.TypesToRead(descriptor))
+        {
+            var entity = await ReadOwnEntityAsync(type, keyValue, cancellationToken).ConfigureAwait(false);
+            if (entity is not null)
+                return entity;
+        }
+
+        return null;
+    }
+
+    private async Task<object?> ReadOwnEntityAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        object keyValue,
+        CancellationToken cancellationToken)
+    {
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         var keyValues = descriptor.Key.ToKeyValues(keyValue);
         var recordId = descriptor.Key.CreateRecordIdFromValues(keyValues);
@@ -394,7 +409,32 @@ internal sealed class JsonColdStoreEntityRecordStore
         int? maxResults = null)
         where TEntity : class
     {
-        var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
+        var results = new List<TEntity>();
+        foreach (var type in _modelDescriptor.TypesToRead(_modelDescriptor.FindEntity(typeof(TEntity))))
+        {
+            var remaining = maxResults is null ? (int?)null : maxResults.Value - results.Count;
+            if (remaining <= 0)
+                break;
+
+            results.AddRange(await ReadOwnEntitiesByIndexAsync<TEntity>(
+                type,
+                propertyName,
+                indexValue,
+                cancellationToken,
+                remaining).ConfigureAwait(false));
+        }
+
+        return results;
+    }
+
+    private async Task<IReadOnlyList<TEntity>> ReadOwnEntitiesByIndexAsync<TEntity>(
+        JsonColdStoreEntityDescriptor descriptor,
+        string propertyName,
+        object indexValue,
+        CancellationToken cancellationToken,
+        int? maxResults)
+        where TEntity : class
+    {
         var index = descriptor.FindSinglePropertyIndex(propertyName);
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         if (maxResults <= 0)
@@ -452,7 +492,19 @@ internal sealed class JsonColdStoreEntityRecordStore
         CancellationToken cancellationToken = default)
         where TEntity : class
     {
-        var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
+        var results = new List<TEntity>();
+        foreach (var type in _modelDescriptor.TypesToRead(_modelDescriptor.FindEntity(typeof(TEntity))))
+            results.AddRange(await ReadOwnEntitiesByIndexedPropertyAsync<TEntity>(type, propertyName, cancellationToken).ConfigureAwait(false));
+
+        return results;
+    }
+
+    private async Task<IReadOnlyList<TEntity>> ReadOwnEntitiesByIndexedPropertyAsync<TEntity>(
+        JsonColdStoreEntityDescriptor descriptor,
+        string propertyName,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
         var index = descriptor.FindSinglePropertyIndex(propertyName);
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         EnsureCurrentIndexAvailable(descriptor, index);
@@ -477,7 +529,20 @@ internal sealed class JsonColdStoreEntityRecordStore
         if (constraints.Count == 0)
             throw new ArgumentException("At least one range constraint is required.", nameof(constraints));
 
-        var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
+        var results = new List<TEntity>();
+        foreach (var type in _modelDescriptor.TypesToRead(_modelDescriptor.FindEntity(typeof(TEntity))))
+            results.AddRange(await ReadOwnEntitiesByIndexedRangeAsync<TEntity>(type, propertyName, constraints, cancellationToken).ConfigureAwait(false));
+
+        return results;
+    }
+
+    private async Task<IReadOnlyList<TEntity>> ReadOwnEntitiesByIndexedRangeAsync<TEntity>(
+        JsonColdStoreEntityDescriptor descriptor,
+        string propertyName,
+        IReadOnlyList<JsonColdStoreRangeConstraint> constraints,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
         var index = descriptor.FindSinglePropertyIndex(propertyName);
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         EnsureCurrentIndexAvailable(descriptor, index);
@@ -508,6 +573,17 @@ internal sealed class JsonColdStoreEntityRecordStore
     {
         ArgumentNullException.ThrowIfNull(descriptor);
 
+        foreach (var type in _modelDescriptor.TypesToRead(descriptor))
+        {
+            await foreach (var entity in ScanOwnEntitiesAsync(type, cancellationToken))
+                yield return entity;
+        }
+    }
+
+    private async IAsyncEnumerable<object> ScanOwnEntitiesAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
         await foreach (var record in _session.Records.ReadAllNamedRecordsAsync(
