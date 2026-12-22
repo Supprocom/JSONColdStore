@@ -63,12 +63,16 @@ cat > "$app/nuget.config" <<'XML'
 </configuration>
 XML
 
-args=(-c Release -r "$rid" --self-contained -p:PublishSingleFile=true -o "$(native "$published")" --packages "$(native "$work/restored")")
+# The page's command, run in the app's folder; the package folder comes from the environment.
+args=(-c Release -r "$rid" --self-contained -p:PublishSingleFile=true)
 if [ -n "$invariant" ]; then args+=(-p:InvariantGlobalization=true); fi
-dotnet publish "$(native "$app/app.csproj")" "${args[@]}"
+(cd "$app" && NUGET_PACKAGES="$(native "$work/restored")" dotnet publish "${args[@]}")
 
-exe="$published/NotesApp"
+exe="NotesApp"
 case "$rid" in win-*) exe="$exe.exe" ;; esac
-[ -f "$exe" ] || { echo "$exe was not produced."; exit 1; }
+built="$app/bin/Release/net10.0/$rid/publish/$exe"
+[ -f "$built" ] || { echo "$built was not produced."; exit 1; }
+cp "$built" "$published/"
+exe="$published/$exe"
 [ -d "$work/restored/supprocom.jsoncoldstore/$version" ] || { echo "The app did not restore $version from the local folder."; exit 1; }
 echo "Published $exe ($(wc -c < "$exe") bytes) from Supprocom.JSONColdStore $version"

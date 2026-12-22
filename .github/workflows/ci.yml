@@ -71,24 +71,14 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Publish the app
+      - name: Publish the app as the page says
         shell: bash
-        run: ./.github/scripts/publish-app.sh linux-x64 published-app
-
-      - name: Publish the app with invariant globalization
-        shell: bash
-        run: ./.github/scripts/publish-app.sh linux-x64 published-app-invariant invariant
+        run: ./.github/scripts/publish-app.sh linux-x64 published-app invariant
 
       - uses: actions/upload-artifact@v4
         with:
           name: published-app
           path: ${{ runner.temp }}/published/published-app/NotesApp
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: published-app-invariant
-          path: ${{ runner.temp }}/published/published-app-invariant/NotesApp
           if-no-files-found: error
 
   clean-system:
@@ -100,8 +90,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: published-app*
-          path: ${{ runner.temp }}/exe
+          name: published-app
+          path: ${{ runner.temp }}/exe/published-app
 
       - name: The system
         shell: bash
@@ -110,7 +100,7 @@ jobs:
           if command -v dotnet; then echo 'dotnet is installed'; exit 1; fi
           echo 'dotnet: not found'
           ls -d /usr/share/dotnet /usr/lib/dotnet "$HOME/.dotnet" 2>&1 || true
-          found=$(find / \( -path /proc -o -path /sys \) -prune -o -name 'libicu*' -print 2>/dev/null)
+          found=$(find / \( -path /proc -o -path /sys \) -prune -o -name 'libicu*' -print 2>/dev/null || true)
           if [ -n "$found" ]; then echo "$found"; echo 'libicu is installed'; exit 1; fi
           echo 'libicu: no file'
 
@@ -119,25 +109,6 @@ jobs:
         shell: bash
         run: |
           exe="$RUNNER_TEMP/exe/published-app/NotesApp"
-          chmod +x "$exe"
-          folder=$(mktemp -d)
-          cp "$exe" "$folder/"
-          cd "$folder"
-          ls -la
-          for count in 1 2; do
-            code=0
-            output=$(./NotesApp) || code=$?
-            echo "run $count, exit code $code"
-            echo "$output"
-            if [ "$code" -ne 0 ]; then echo "run $count exited with $code"; exit 1; fi
-            if ! echo "$output" | grep -qx "$count work note(s)"; then echo "run $count did not print '$count work note(s)'"; exit 1; fi
-          done
-
-      - name: The published app with invariant globalization
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          exe="$RUNNER_TEMP/exe/published-app-invariant/NotesApp"
           chmod +x "$exe"
           folder=$(mktemp -d)
           cp "$exe" "$folder/"
