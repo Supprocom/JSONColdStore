@@ -16,7 +16,7 @@ internal static class JsonColdStoreOwnedCleanup
 {
     internal static bool NeedsCleanup(JsonColdStoreEntityDescriptor descriptor, IUpdateEntry entry) =>
         descriptor.OwnedNavigations.Count > 0
-        && (entry.EntityState == EntityState.Deleted || JsonColdStoreDatabase.IsInsert(entry));
+        && (entry.EntityState is EntityState.Deleted or EntityState.Added);
 
     internal static async Task<List<JsonColdStoreOwnedRecord>> FindAsync(
         JsonColdStoreEntityRecordStore store,

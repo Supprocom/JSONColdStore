@@ -39,6 +39,10 @@ internal sealed record JsonColdStoreOwnedNavigationDescriptor(
 // the owner's key as foreign key. They belong to their owner: every read of an owner loads them, as EF does.
 internal static class JsonColdStoreOwnedLoader
 {
+    // The owned objects that were read from the store. An object the class made itself (a default
+    // `Part = new Part()`) was never stored, and is not tracked, as in EF Core.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, object> Loaded = new();
+
     internal static async Task LoadAsync(
         JsonColdStoreEntityRecordStore store,
         JsonColdStoreModelDescriptor model,
@@ -77,7 +81,7 @@ internal static class JsonColdStoreOwnedLoader
             }
             else
             {
-                var groups = new Dictionary<string, List<object>>(StringComparer.Ordinal);
+                var groups = new Dictionary<object?[], List<object>>(new KeyValuesComparer());
                 await foreach (var owned in store.ScanEntitiesAsync(target, cancellationToken).ConfigureAwait(false))
                 {
                     var values = navigation.ForeignKeyPropertyNames
@@ -86,9 +90,8 @@ internal static class JsonColdStoreOwnedLoader
                     if (values.Any(value => value is null))
                         continue;
 
-                    var text = KeyText(values);
-                    if (!groups.TryGetValue(text, out var group))
-                        groups[text] = group = [];
+                    if (!groups.TryGetValue(values, out var group))
+                        groups[values] = group = [];
                     group.Add(owned);
                 }
 
@@ -99,7 +102,7 @@ internal static class JsonColdStoreOwnedLoader
                 {
                     var values = OwnerKey(descriptor, navigation, owner);
                     var group = values.Any(value => value is null)
-                        || !groups.TryGetValue(KeyText(values), out var found)
+                        || !groups.TryGetValue(values, out var found)
                             ? []
                             : found;
                     if (navigation.IsCollection)
@@ -114,6 +117,9 @@ internal static class JsonColdStoreOwnedLoader
                     }
                 }
             }
+
+            foreach (var instance in loaded)
+                Loaded.TryAdd(instance, instance);
 
             await LoadAsync(store, model, target, loaded, cancellationToken).ConfigureAwait(false);
         }
@@ -132,6 +138,8 @@ internal static class JsonColdStoreOwnedLoader
                 return false;
             if (node.Entry.State != EntityState.Detached)
                 return true;
+            if (!Loaded.TryGetValue(node.Entry.Entity, out _))
+                return false;
 
             foreach (var property in node.Entry.Metadata.GetProperties().Where(property => property.IsShadowProperty()))
             {
@@ -175,12 +183,26 @@ internal static class JsonColdStoreOwnedLoader
             .Select(name => descriptor.FindProperty(name).GetValue(owner))
             .ToArray();
 
-    private static string KeyText(object?[] values) =>
-        string.Join(
-            "\u001F",
-            values.Select(value => value switch
+    // Values are the same by what EF Core's key comparison says, not by their text (a DateTime's text has no milliseconds).
+    private sealed class KeyValuesComparer : IEqualityComparer<object?[]>
+    {
+        public bool Equals(object?[]? left, object?[]? right) =>
+            left is not null && right is not null && left.Length == right.Length
+            && left.Zip(right).All(pair => JsonColdStoreValueComparer.ValuesEqual(pair.First, pair.Second));
+
+        public int GetHashCode(object?[] values)
+        {
+            var hash = new HashCode();
+            foreach (var value in values)
             {
-                byte[] bytes => Convert.ToHexString(bytes),
-                _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,
-            }));
+                hash.Add(value is null
+                    ? 0
+                    : JsonColdStoreKeyDescriptor.ReadsBackExactly(value.GetType())
+                        ? System.Collections.StructuralComparisons.StructuralEqualityComparer.GetHashCode(value)
+                        : Convert.ToString(value, CultureInfo.InvariantCulture)?.GetHashCode() ?? 0);
+            }
+
+            return hash.ToHashCode();
+        }
+    }
 }

@@ -162,12 +162,22 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
         if (node.NodeType is ExpressionType.AndAlso or ExpressionType.OrElse
             && (left.Type == typeof(bool?) || right.Type == typeof(bool?)))
         {
-            return Expression.Call(
+            // Three-valued, and the right side is only evaluated when the left one does not decide: a false
+            // left side of && (a true one of ||) never reaches an expression that would throw for a missing object.
+            var isAnd = node.NodeType == ExpressionType.AndAlso;
+            var decisive = Expression.Constant(!isAnd, typeof(bool?));
+            var variable = Expression.Variable(typeof(bool?));
+            var rest = Expression.Call(
                 typeof(JsonColdStoreOwnedNullPropagation).GetMethod(
-                    node.NodeType == ExpressionType.AndAlso ? nameof(And3) : nameof(Or3),
+                    isAnd ? nameof(And3) : nameof(Or3),
                     System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!,
-                Expression.Convert(left, typeof(bool?)),
+                variable,
                 Expression.Convert(right, typeof(bool?)));
+            return Expression.Block(
+                typeof(bool?),
+                [variable],
+                Expression.Assign(variable, Expression.Convert(left, typeof(bool?))),
+                Expression.Condition(Expression.Equal(variable, decisive), decisive, rest));
         }
 
         if (left.Type != right.Type)

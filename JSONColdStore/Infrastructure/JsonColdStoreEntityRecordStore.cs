@@ -86,9 +86,9 @@ internal sealed class JsonColdStoreEntityRecordStore
 
     private bool? _folderIgnoresCase;
 
-    /// <summary>Asked once per store instance, and only when a key with an encoded name needs it.</summary>
     internal JsonColdStoreModelDescriptor ModelDescriptor => _modelDescriptor;
 
+    /// <summary>Asked once per store instance, and only when a key with an encoded name needs it.</summary>
     internal bool FolderIgnoresCase => _folderIgnoresCase ??= JsonColdStoreKeyCheck.FolderIgnoresCase(_session.Options);
 
     /// <summary>The stored SHA-256 of a record's file bytes, or null when none is stored.</summary>

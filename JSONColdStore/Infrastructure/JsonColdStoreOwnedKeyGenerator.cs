@@ -7,7 +7,7 @@ using Microsoft.EntityFrameworkCore.ValueGeneration;
 namespace JSONColdStore.Infrastructure;
 
 // An OwnsMany without a key of its own has a shadow key (the owner's key and an Id) that EF generates. The
-// provider does not generate keys yet (planned for 0.2.2): an item gets Id 0, which is what older versions
+// provider does not generate keys for these: an item gets Id 0, which is what older versions
 // stored for one item per owner, and a second item of the same owner is refused with a message that says
 // what to do, where EF's own message names no way out.
 internal sealed class JsonColdStoreValueGeneratorSelector(ValueGeneratorSelectorDependencies dependencies)
@@ -20,7 +20,9 @@ internal sealed class JsonColdStoreValueGeneratorSelector(ValueGeneratorSelector
             && owned.IsOwned()
             && owned.FindOwnership() is { IsUnique: false } ownership
             && !ownership.Properties.Contains(property)
-            && property.IsPrimaryKey())
+            && property.IsPrimaryKey()
+            && (Nullable.GetUnderlyingType(clrType) ?? clrType) is var type
+            && (type == typeof(int) || type == typeof(long) || type == typeof(short)))
         {
             return new JsonColdStoreOwnedKeyGenerator(property, ownership, clrType);
         }
@@ -50,7 +52,7 @@ internal sealed class JsonColdStoreOwnedKeyGenerator(IProperty property, IForeig
                 var navigation = ownership.PrincipalToDependent?.Name ?? property.DeclaringType.DisplayName();
                 throw new InvalidOperationException(
                     $"The owned collection '{ownership.PrincipalEntityType.DisplayName()}.{navigation}' has items without a key "
-                    + "of their own, and JSONColdStore does not generate keys for them yet (planned for 0.2.2): a second "
+                    + "of their own, and JSONColdStore does not generate keys for them: a second "
                     + "item of one owner would get the same key as the first. Give the items a key that the application "
                     + $"sets, for example OwnsMany(x => x.{navigation}, b => {{ b.WithOwner().HasForeignKey(\"OwnerId\"); "
                     + "b.HasKey(\"OwnerId\", \"Sku\"); })");

@@ -143,7 +143,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         }
 
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
-        var orphans = await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
+        await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
         // Keys that may share a record name: refused before anything is written.
         var keyedOperations = JsonColdStoreKeyCheck.Collect(entries, modelDescriptor);
         var checkedOperations = JsonColdStoreKeyCheck.Select(keyedOperations, () => entityStore.FolderIgnoresCase).ToList();
@@ -199,7 +199,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
         await entityStore.CommitAsync(cancellationToken);
         JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
-        return saved + orphans;
+        return saved;
     }
 
     private static JsonColdStoreTransactionalSaveBatch CreateTransactionalSaveBatch(
@@ -266,14 +266,13 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
     // Stages the removal of the owned records of every owner this save removes or inserts, except those
     // the save removes itself. Done before anything else is staged, so that an insert may take their place.
-    private static async Task<int> RemoveOwnedRecordsAsync(
+    private static async Task RemoveOwnedRecordsAsync(
         IEnumerable<IUpdateEntry> entries,
         JsonColdStoreModelDescriptor modelDescriptor,
         JsonColdStoreEntityRecordStore entityStore,
         JsonColdStorePendingChanges pendingChanges,
         CancellationToken cancellationToken)
     {
-        var removed = 0;
         foreach (var entry in entries)
         {
             var descriptor = modelDescriptor.FindEntity(entry.EntityType);
@@ -295,11 +294,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                     continue;
 
                 await entityStore.DeleteEntityAsync(record.Instance, record.Descriptor, cancellationToken);
-                removed++;
             }
         }
-
-        return removed;
     }
 
     // An owned object replaced by another with the same key is an Added entry that shares its identity with
