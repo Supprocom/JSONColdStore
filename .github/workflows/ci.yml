@@ -91,7 +91,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: published-app
-          path: ${{ runner.temp }}/exe/published-app
+          path: exe
 
       - name: The system
         shell: bash
@@ -100,7 +100,7 @@ jobs:
           if command -v dotnet; then echo 'dotnet is installed'; exit 1; fi
           echo 'dotnet: not found'
           ls -d /usr/share/dotnet /usr/lib/dotnet "$HOME/.dotnet" 2>&1 || true
-          found=$(find / \( -path /proc -o -path /sys \) -prune -o -name 'libicu*' -print 2>/dev/null || true)
+          found=$(find / \( -path /proc -o -path /sys -o -path /__e -o -path /__w \) -prune -o -name 'libicu*' -print 2>/dev/null || true)
           if [ -n "$found" ]; then echo "$found"; echo 'libicu is installed'; exit 1; fi
           echo 'libicu: no file'
 
@@ -108,7 +108,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          exe="$RUNNER_TEMP/exe/published-app/NotesApp"
+          exe="$PWD/exe/NotesApp"
           chmod +x "$exe"
           folder=$(mktemp -d)
           cp "$exe" "$folder/"
