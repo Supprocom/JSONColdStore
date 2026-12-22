@@ -1,4 +1,6 @@
 using System.ComponentModel.DataAnnotations.Schema;
+using System.Linq.Expressions;
+using JSONColdStore.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
@@ -193,6 +195,93 @@ public sealed class JsonColdStoreQueryGuardTests
             {
             }
         }
+    }
+
+    // The guard alone, on the model: a cast within a class hierarchy stands for the queried record.
+    [Fact]
+    public void CastsToADerivedTypeAreFollowedAndTheMemberIsCheckedOnThatType()
+    {
+        using var directory = new TempDir();
+        using var db = new GuardPetDb(directory.Path);
+        var model = db.Model;
+
+        void Check(Expression<Func<GuardPet, bool>> filter) =>
+            JsonColdStoreQueryGuard.CheckLambda(
+                model, "The filter", filter, mode: JsonColdStoreQueryGuard.ModeFor(model, typeof(GuardPet)));
+
+        // A derived type has a navigation, so the base type is read strictly.
+        Assert.Equal(JsonColdStoreQueryGuard.WalkMode.Strict, JsonColdStoreQueryGuard.ModeFor(model, typeof(GuardPet)));
+
+        Check(p => p is GuardDog && ((GuardDog)p).Barks > 1);
+        Check(p => (p as GuardDog) != null && (p as GuardDog)!.Barks > 1);
+        Check(p => p is GuardDog);
+
+        Assert.Throws<NotSupportedException>(() => Check(p => ((GuardDog)p).Unstored > 1));
+        Assert.Throws<NotSupportedException>(() => Check(p => ((GuardDog)p).Twice > 1));
+        Assert.Throws<NotSupportedException>(() => Check(p => ((GuardDog)p).Toys.Count > 0));
+        Assert.Throws<NotSupportedException>(() => Check(p => (p as GuardDog)!.Toys.Count > 0));
+
+        // Without navigations anywhere in the hierarchy a computed member is there, a [NotMapped] one is not.
+        Assert.Equal(JsonColdStoreQueryGuard.WalkMode.Lenient, JsonColdStoreQueryGuard.ModeFor(model, typeof(GuardShape)));
+        Expression<Func<GuardShape, bool>> computed = x => x is GuardSquare && ((GuardSquare)x).Area > 1;
+        Expression<Func<GuardShape, bool>> unstored = x => x is GuardSquare && ((GuardSquare)x).Unstored > 1;
+        JsonColdStoreQueryGuard.CheckLambda(model, "The filter", computed, mode: JsonColdStoreQueryGuard.WalkMode.Lenient);
+        Assert.Throws<NotSupportedException>(() => JsonColdStoreQueryGuard.CheckLambda(
+            model, "The filter", unstored, mode: JsonColdStoreQueryGuard.WalkMode.Lenient));
+    }
+
+    private sealed class GuardPetDb(string path) : DbContext
+    {
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(path, store => store.UseFsyncOnWrite(false));
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<GuardPet>().Property(p => p.Id).ValueGeneratedNever();
+            modelBuilder.Entity<GuardDog>().HasMany(d => d.Toys).WithOne().HasForeignKey(t => t.DogId);
+            modelBuilder.Entity<GuardToy>().Property(t => t.Id).ValueGeneratedNever();
+            modelBuilder.Entity<GuardShape>().Property(x => x.Id).ValueGeneratedNever();
+            modelBuilder.Entity<GuardSquare>().Property(x => x.Side);
+        }
+    }
+
+    private class GuardPet
+    {
+        public int Id { get; set; }
+    }
+
+    private sealed class GuardDog : GuardPet
+    {
+        public int Barks { get; set; }
+
+        public int Twice => Barks * 2;
+
+        [NotMapped]
+        public int Unstored { get; set; }
+
+        public List<GuardToy> Toys { get; set; } = [];
+    }
+
+    private sealed class GuardToy
+    {
+        public int Id { get; set; }
+
+        public int DogId { get; set; }
+    }
+
+    private class GuardShape
+    {
+        public int Id { get; set; }
+    }
+
+    private sealed class GuardSquare : GuardShape
+    {
+        public int Side { get; set; }
+
+        public int Area => Side * Side;
+
+        [NotMapped]
+        public int Unstored { get; set; }
     }
 
     private class GuardDb(string path, bool filterOnNavigation) : DbContext

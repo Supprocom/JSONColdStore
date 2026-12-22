@@ -73,8 +73,7 @@ internal static class JsonColdStoreQueryGuard
     // The mode for a filter or ordering over this entity type.
     internal static WalkMode ModeFor(IModel model, Type entityClrType) =>
         model.FindEntityType(entityClrType) is { } entity
-        && !entity.GetNavigations().Any()
-        && !entity.GetSkipNavigations().Any()
+        && !entity.GetDerivedTypesInclusive().Any(type => type.GetNavigations().Any() || type.GetSkipNavigations().Any())
             ? WalkMode.Lenient
             : WalkMode.Strict;
 
@@ -226,7 +225,7 @@ internal static class JsonColdStoreQueryGuard
 
             if (mode != WalkMode.Strict
                 && node.NodeType is ExpressionType.Equal or ExpressionType.NotEqual
-                && (ReferenceEquals(node.Left, root) || ReferenceEquals(node.Right, root)))
+                && (IsRoot(node.Left) || IsRoot(node.Right)))
             {
                 throw Refuse(
                     what,
@@ -238,6 +237,31 @@ internal static class JsonColdStoreQueryGuard
 
             return base.VisitBinary(node);
         }
+
+        // `record is Derived`: a record is read as the type it was saved as.
+        protected override Expression VisitTypeBinary(TypeBinaryExpression node) =>
+            node.NodeType is ExpressionType.TypeIs
+            && Resolve(node.Expression) is { Type: IEntityType from }
+            && InSameHierarchy(from, node.TypeOperand) is not null
+                ? node
+                : base.VisitTypeBinary(node);
+
+        // The model type of `type` when it belongs to the hierarchy of `from`.
+        private IEntityType? InSameHierarchy(IEntityType from, Type type) =>
+            model.FindEntityType(type) is { } to && to.GetRootType() == from.GetRootType() ? to : null;
+
+        // The record that a cast within its hierarchy (`(Derived)record`, `record as Derived`) stands for.
+        private Ref? ResolveCast(UnaryExpression cast) =>
+            Resolve(cast.Operand) is { Type: IEntityType from } reference && InSameHierarchy(from, cast.Type) is { } to
+                ? reference with { Type = to }
+                : null;
+
+        private bool IsRoot(Expression? expression) =>
+            root is not null
+            && (ReferenceEquals(expression, root)
+                || expression is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.TypeAs } cast
+                && ResolveCast(cast) is not null
+                && IsRoot(cast.Operand));
 
         private static bool IsNullComparable(Ref? reference) =>
             reference is { } found
@@ -299,7 +323,7 @@ internal static class JsonColdStoreQueryGuard
             if (ComplexTypesAreLoaded && owner.Type.FindComplexProperty(name) is { IsCollection: true })
                 return node;
 
-            if (mode != WalkMode.Strict && ReferenceEquals(node.Expression, root)
+            if (mode != WalkMode.Strict && IsRoot(node.Expression)
                 && node.Member is PropertyInfo or FieldInfo
                 && owner.Type is IEntityType { } rootType
                 && rootType.FindNavigation(name) is null
@@ -484,6 +508,9 @@ internal static class JsonColdStoreQueryGuard
 
             if (expression is ParameterExpression parameter)
                 return bound.GetValueOrDefault(parameter);
+
+            if (expression is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.TypeAs } cast)
+                return ResolveCast(cast);
 
             if (expression is MemberExpression { Expression: { } inner } member
                 && Resolve(inner) is { } owner)
