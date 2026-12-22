@@ -36,6 +36,7 @@ Fixed: two records of the old layout with one key and different content stop Ens
 Fixed: a file of the old layout whose name isn't the key it holds is kept and brought over. Until now, a save of the record with that name as its key, or EnsureCreated, deleted it.
 Fixed: Contains over a collection with its own comparer, such as a case-insensitive set, matches what the collection matches, also on a key or an indexed property.
 Fixed: a record that a required, filtered relationship drops is removed from HashSet navigations too.
+Fixed: a second OrderBy replaces the one before it, as in EF Core; it was added to it like a ThenBy.
 Changed: only one process writes at a time, on Linux and macOS as well. A save that counted but couldn't be put in place yet is logged as a warning.
 A store encrypted under one key id isn't converted while another is configured.
 Updating: update all programs that share a store together, because earlier versions can't read a converted store. 0.2.2 opens it without another conversion; once 0.2.2 has saved to it, 0.1.3.2 no longer opens it.

@@ -2415,6 +2415,10 @@ internal sealed record JsonColdStoreQueryPlan(
                 if (builder.Skip is not null || builder.Take is not null)
                     throw Unsupported("Ordering after paging is not supported.");
 
+                // Another OrderBy replaces the one before it, as in EF Core; only ThenBy adds to it.
+                if (methodName is nameof(Queryable.OrderBy) or nameof(Queryable.OrderByDescending))
+                    builder.Orderings.Clear();
+
                 builder.Orderings.Add(new JsonColdStoreQueryOrdering(
                     UnquoteLambda(call.Arguments[1]),
                     methodName is nameof(Queryable.OrderByDescending) or nameof(Queryable.ThenByDescending)));
