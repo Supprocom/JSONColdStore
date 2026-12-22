@@ -132,6 +132,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
         var journalBatch = transaction is not null ? transaction.Batch.Clone() : new JsonColdStoreJournalBatch();
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, journalBatch);
+        // Before any record name of this save is built: values stored before converters were applied are converted.
+        await entityStore.ConvertStoredValuesAsync(cancellationToken);
         // Before anything reads a key of an added entry.
         await JsonColdStoreKeyGeneration.AssignAsync(_options, entries, modelDescriptor, entityStore, cancellationToken);
         if (deleteWithSave is not null)

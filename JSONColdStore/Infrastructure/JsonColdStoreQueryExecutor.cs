@@ -525,6 +525,7 @@ internal static class JsonColdStoreQueryExecutor
         var updateBatch = transaction is not null ? transaction.Batch.Clone() : new JsonColdStoreJournalBatch();
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, updateBatch);
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
+        await entityStore.ConvertStoredValuesAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         var candidates = await ReadCandidatesAsync<TEntity>(
                 options,
@@ -1786,8 +1787,7 @@ internal static class JsonColdStoreQueryExecutor
         {
             if (IsSinglePropertyKeySeek(entityDescriptor, seek))
             {
-                var keyLookup = JsonColdStoreIndexLookup.ForKey(
-                    FindPropertyType(entityDescriptor, seek.PropertyName),
+                var keyLookup = JsonColdStoreIndexLookup.ForKey(entityDescriptor.FindProperty(seek.PropertyName),
                     seek.Value)!;
                 if (keyLookup.Kind == JsonColdStoreLookupKind.None)
                     return [];
@@ -1799,8 +1799,7 @@ internal static class JsonColdStoreQueryExecutor
                 return entity is null ? [] : [entity];
             }
 
-            var lookup = JsonColdStoreIndexLookup.ForIndex(
-                FindPropertyType(entityDescriptor, seek.PropertyName),
+            var lookup = JsonColdStoreIndexLookup.ForIndex(entityDescriptor.FindProperty(seek.PropertyName),
                 seek.Value);
             var maxResults = TryCreateUnorderedPureSeekLimit(queryContext, entityDescriptor, plan, seek, lookup);
             return await ReadIndexLookupAsync<TEntity>(
@@ -2019,8 +2018,7 @@ internal static class JsonColdStoreQueryExecutor
             return false;
         }
 
-        var filterLookup = JsonColdStoreIndexLookup.ForIndex(
-            FindPropertyType(entityDescriptor, seek.PropertyName),
+        var filterLookup = JsonColdStoreIndexLookup.ForIndex(entityDescriptor.FindProperty(seek.PropertyName),
             filterSeek.Value);
         return filterLookup.Kind == JsonColdStoreLookupKind.Key
             && filterLookup.ExactText
@@ -2069,7 +2067,8 @@ internal static class JsonColdStoreQueryExecutor
             var comparer = property.GetValueComparer() is IJsonColdStoreChangeComparer
                 ? ValueComparer.CreateDefault(property.ClrType, favorStructuralComparisons: false)
                 : property.GetValueComparer();
-            if (!comparer.Equals(value, JsonColdStoreEntityRecordStore.ReadBack(value)))
+            if (JsonColdStorePropertyConversion.For(property) is null
+                && !comparer.Equals(value, JsonColdStoreEntityRecordStore.ReadBack(value)))
             {
                 throw Unsupported(
                     $"A record can't be found by a value of type {value.GetType().Name}: stored, it is not read back as a value "
@@ -2094,12 +2093,12 @@ internal static class JsonColdStoreQueryExecutor
             return null;
 
         var keyName = descriptor.Key.PropertyNames[0];
-        var keyType = FindPropertyType(descriptor, keyName);
+        var keyProperty = descriptor.FindProperty(keyName);
         foreach (var filter in plan.Filters)
         {
             var seek = TryCreateSeek(queryContext, filter);
             if (seek is not null && string.Equals(seek.PropertyName, keyName, StringComparison.Ordinal) && seek.Value is not null)
-                return new JsonColdStoreKeyEqualityAccess(JsonColdStoreIndexLookup.KeyNameMatcher(keyType, seek.Value));
+                return new JsonColdStoreKeyEqualityAccess(JsonColdStoreIndexLookup.KeyNameMatcher(keyProperty, seek.Value));
 
             var contains = TryCreateContains(queryContext, filter);
             if (contains is not null && string.Equals(contains.PropertyName, keyName, StringComparison.Ordinal))
@@ -2108,10 +2107,10 @@ internal static class JsonColdStoreQueryExecutor
                 var unjudged = false;
                 foreach (var value in contains.Values.Where(value => value is not null))
                 {
-                    if (JsonColdStoreIndexLookup.ForKey(keyType, value) is { Kind: JsonColdStoreLookupKind.None })
+                    if (JsonColdStoreIndexLookup.ForKey(keyProperty, value) is { Kind: JsonColdStoreLookupKind.None })
                         continue;
 
-                    var matcher = JsonColdStoreIndexLookup.KeyNameMatcher(keyType, value!);
+                    var matcher = JsonColdStoreIndexLookup.KeyNameMatcher(keyProperty, value!);
                     if (matcher is null)
                         unjudged = true;
                     else
@@ -2148,9 +2147,6 @@ internal static class JsonColdStoreQueryExecutor
         return IsMember(binary.Left, filter.Parameters[0], propertyName)
             || IsMember(binary.Right, filter.Parameters[0], propertyName);
     }
-
-    private static Type FindPropertyType(JsonColdStoreEntityDescriptor descriptor, string propertyName) =>
-        descriptor.FindProperty(propertyName).ClrType;
 
     private static async Task<List<TEntity>> ReadIndexLookupAsync<TEntity>(
         JsonColdStoreEntityRecordStore entityStore,
@@ -2197,7 +2193,7 @@ internal static class JsonColdStoreQueryExecutor
             return results;
 
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
-        var propertyType = FindPropertyType(entityDescriptor, contains.PropertyName);
+        var property = entityDescriptor.FindProperty(contains.PropertyName);
         if (IsSinglePropertyKeyContains(entityDescriptor, contains))
         {
             foreach (var value in contains.Values)
@@ -2206,7 +2202,7 @@ internal static class JsonColdStoreQueryExecutor
                 if (value is null)
                     continue;
 
-                var keyLookup = JsonColdStoreIndexLookup.ForKey(propertyType, value)!;
+                var keyLookup = JsonColdStoreIndexLookup.ForKey(property, value)!;
                 if (keyLookup.Kind == JsonColdStoreLookupKind.None)
                     continue;
 
@@ -2226,7 +2222,7 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         var lookups = contains.Values
-            .Select(value => JsonColdStoreIndexLookup.ForIndex(propertyType, value))
+            .Select(value => JsonColdStoreIndexLookup.ForIndex(property, value))
             .ToArray();
         if (lookups.Any(lookup => lookup.Kind == JsonColdStoreLookupKind.All))
         {
@@ -2267,7 +2263,7 @@ internal static class JsonColdStoreQueryExecutor
             return false;
 
         if (IsSinglePropertyKeySeek(descriptor, seek))
-            return JsonColdStoreIndexLookup.ForKey(FindPropertyType(descriptor, seek.PropertyName), seek.Value) is not null;
+            return JsonColdStoreIndexLookup.ForKey(descriptor.FindProperty(seek.PropertyName), seek.Value) is not null;
 
         return descriptor.Indexes.Any(index =>
             index.PropertyNames.Length == 1
@@ -2283,9 +2279,9 @@ internal static class JsonColdStoreQueryExecutor
 
         if (IsSinglePropertyKeyContains(descriptor, contains))
         {
-            var keyType = FindPropertyType(descriptor, contains.PropertyName);
+            var keyProperty = descriptor.FindProperty(contains.PropertyName);
             return contains.Values.All(value =>
-                value is null || JsonColdStoreIndexLookup.ForKey(keyType, value) is not null);
+                value is null || JsonColdStoreIndexLookup.ForKey(keyProperty, value) is not null);
         }
 
         return descriptor.Indexes.Any(index =>

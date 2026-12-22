@@ -41,6 +41,9 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
         return new JsonColdStoreModelDescriptor(entities);
     }
 
+    internal bool HasConversions =>
+        Entities.Any(entity => entity.Properties.Any(property => property.Conversion is not null));
+
     internal JsonColdStoreEntityDescriptor FindEntity(Type clrType)
     {
         ArgumentNullException.ThrowIfNull(clrType);
@@ -208,7 +211,10 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             property.ClrType,
             propertyInfo,
             property,
-            isShadowProperty);
+            isShadowProperty)
+        {
+            Conversion = JsonColdStorePropertyConversion.For(property),
+        };
     }
 
     private static string GetStorageEntityName(IEntityType entityType) =>
@@ -334,10 +340,25 @@ internal sealed record JsonColdStoreEntityDescriptor(
                 $"The entity instance is not assignable to '{ClrType.FullName ?? ClrType.Name}'.");
         }
 
-        var payload = Properties.ToDictionary(
-            property => property.Name,
-            property => property.GetValue(entity, updateEntry),
-            StringComparer.Ordinal);
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var property in Properties)
+        {
+            try
+            {
+                payload[property.Name] = property.ToStored(property.GetValue(entity, updateEntry));
+            }
+            catch (InvalidOperationException exception) when (property.IsConverted)
+            {
+                var key = string.Join(
+                    ", ",
+                    Key.GetKeyValues(entity, updateEntry)
+                        .Select(value => Convert.ToString(value, CultureInfo.InvariantCulture)));
+                throw new InvalidOperationException(
+                    $"The value converter of '{EntityName}.{property.Name}' failed for the record with key ({key}). "
+                    + "Nothing was saved.",
+                    exception);
+            }
+        }
         if (EntityType is not null)
             JsonColdStoreComplexValues.AddTo(EntityType, entity, payload);
 
@@ -383,6 +404,33 @@ internal sealed record JsonColdStorePropertyDescriptor(
     IProperty? Metadata = null,
     bool IsShadowProperty = false)
 {
+    internal JsonColdStorePropertyConversion? Conversion { get; init; }
+
+    internal bool IsConverted => Conversion is { Applied: true };
+
+    // The type of the values as the files hold them.
+    internal Type StoredType
+    {
+        get
+        {
+            if (!IsConverted)
+                return ClrType;
+
+            var provider = Conversion!.Converter.ProviderClrType;
+            return Nullable.GetUnderlyingType(ClrType) is not null && provider.IsValueType
+                && Nullable.GetUnderlyingType(provider) is null
+                    ? typeof(Nullable<>).MakeGenericType(provider)
+                    : provider;
+        }
+    }
+
+    internal object? ToStored(object? value) => IsConverted ? Conversion!.ToProvider(value) : value;
+
+    internal object? FromStored(System.Text.Json.JsonElement json, string entityName) =>
+        IsConverted
+            ? Conversion!.FromStored(json, ClrType, entityName, Name)
+            : JsonColdStoreEntityRecordStore.ConvertJsonValue(json, ClrType, entityName, Name);
+
     internal object? GetValue(object entity, IUpdateEntry? updateEntry = null)
     {
         ArgumentNullException.ThrowIfNull(entity);
@@ -526,7 +574,7 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
     internal string CreateRecordId(object? keyValue)
     {
         if (Properties.Count == 1)
-            return CreateRecordIdPart(Properties[0].Name, keyValue);
+            return CreateRecordIdPart(0, keyValue);
 
         if (keyValue is IEnumerable<object?> keyValues)
             return CreateRecordIdCore(keyValues.ToArray());
@@ -562,12 +610,17 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
         return HasExactText(type) || ReadBackTypes.Contains(type);
     }
 
-    internal bool ReadsBackExactly() => Properties.All(property => ReadsBackExactly(property.ClrType));
+    // A converted key is compared by its stored text: the converter need not give the same value back.
+    internal bool ReadsBackExactly() =>
+        Properties.All(property => !property.IsConverted && ReadsBackExactly(property.ClrType));
+
+    // The value of one key part as the files hold it. The value given is the model's.
+    internal object? ToProviderKeyValue(int index, object? value) => Properties[index].ToStored(value);
 
     // A key of one integer or Guid always has a readable record name (digits, hyphen, lowercase hex).
     internal bool NeverEncodedName =>
         Properties.Count == 1
-        && (Nullable.GetUnderlyingType(Properties[0].ClrType) ?? Properties[0].ClrType) is var type
+        && (Nullable.GetUnderlyingType(Properties[0].StoredType) ?? Properties[0].StoredType) is var type
         && (type == typeof(Guid) || type == typeof(byte) || type == typeof(sbyte) || type == typeof(short)
             || type == typeof(ushort) || type == typeof(int) || type == typeof(uint) || type == typeof(long)
             || type == typeof(ulong));
@@ -583,25 +636,26 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
 
     // False for a key that can never need the check, so that its saves cost nothing extra.
     internal bool CanNeedCheck =>
-        !(_allPartsExact ??= Properties.All(property => HasExactText(property.ClrType)))
+        !(_allPartsExact ??= Properties.All(property => HasExactText(property.StoredType)))
         || (Properties.Count > 1
             && (_hasTextPart ??= Properties.Any(property =>
-                (Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType) == typeof(string)
-                || property.ClrType == typeof(char))));
+                (Nullable.GetUnderlyingType(property.StoredType) ?? property.StoredType) == typeof(string)
+                || property.StoredType == typeof(char))));
 
     // Whether the record name of these values may be shared with another key. A key with another
     // type than the allow-list does, and so does a composite key with a text part holding the
     // separator U+001F ("a\u001Fb","c" and "a","b\u001Fc" have one name).
     internal bool NeedsCheck(IReadOnlyList<object?> keyValues)
     {
-        if (!(_allPartsExact ??= Properties.All(property => HasExactText(property.ClrType))))
+        if (!(_allPartsExact ??= Properties.All(property => HasExactText(property.StoredType))))
             return true;
 
         if (Properties.Count == 1)
             return false;
 
-        foreach (var value in keyValues)
+        for (var index = 0; index < keyValues.Count; index++)
         {
+            var value = ToProviderKeyValue(index, keyValues[index]);
             if (value is string text ? text.Contains('\u001F') : value is char character && character == '\u001F')
                 return true;
         }
@@ -629,7 +683,7 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
     internal string CreateRecordIdPrefix(IReadOnlyList<object?> firstKeyValues) =>
         string.Join(
             "\u001F",
-            firstKeyValues.Select((value, index) => CreateRecordIdPart(Properties[index].Name, value)));
+            firstKeyValues.Select((value, index) => CreateRecordIdPart(index, value)));
 
     // The same key means what EF Core's key comparer says, not equal text.
     internal bool KeysEqual(IReadOnlyList<object?> left, IReadOnlyList<object?> right)
@@ -720,9 +774,32 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
 
         return string.Join(
             "\u001F",
-            keyValues.Select((value, index) => CreateRecordIdPart(Properties[index].Name, value)));
+            keyValues.Select((value, index) => CreateRecordIdPart(index, value)));
     }
 
+    private string CreateRecordIdPart(int index, object? modelValue)
+    {
+        var propertyName = Properties[index].Name;
+        object? keyValue;
+        try
+        {
+            if (Properties[index].IsConverted && !Properties[index].Conversion!.IsStable(modelValue))
+                throw Properties[index].Conversion!.Unstable("a key");
+
+            keyValue = ToProviderKeyValue(index, modelValue);
+        }
+        catch (InvalidOperationException exception) when (exception.InnerException is not null)
+        {
+            throw new InvalidOperationException(
+                $"{exception.Message} The key: {Convert.ToString(modelValue, CultureInfo.InvariantCulture)}.",
+                exception);
+        }
+        return CreateRecordIdPart(
+            propertyName,
+            Properties[index].IsConverted && keyValue is byte[] bytes ? Convert.ToHexString(bytes) : keyValue);
+    }
+
+    /// <summary>The text of one key part, of the value as the files hold it.</summary>
     internal static string CreateRecordIdPart(string propertyName, object? keyValue)
     {
         if (keyValue is null)
@@ -766,10 +843,25 @@ internal sealed record JsonColdStoreIndexDescriptor(
         return CreateIndexKey(values);
     }
 
-    private static string CreateIndexKey(IEnumerable<object?> values) =>
+    private string CreateIndexKey(IEnumerable<object?> values) =>
         string.Join(
             "\u001F",
-            values.Select(value => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "<null>"));
+            values.Select((value, position) =>
+            {
+                var property = Properties[position];
+                if (IsUnique && property.IsConverted && !property.Conversion!.IsStable(value))
+                    throw property.Conversion!.Unstable("a unique index");
+
+                return IndexText(property, value);
+            }));
+
+    private static string IndexText(JsonColdStorePropertyDescriptor property, object? modelValue)
+    {
+        var value = property.ToStored(modelValue);
+        return property.IsConverted && value is byte[] bytes
+            ? Convert.ToHexString(bytes)
+            : Convert.ToString(value, CultureInfo.InvariantCulture) ?? "<null>";
+    }
 }
 
 internal sealed record JsonColdStoreReferenceNavigationDescriptor(

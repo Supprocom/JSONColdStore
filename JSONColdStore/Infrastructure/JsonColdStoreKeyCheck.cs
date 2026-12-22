@@ -160,7 +160,7 @@ internal static class JsonColdStoreKeyCheck
 
         for (var index = 0; index < operation.KeyValues.Count; index++)
         {
-            if (operation.KeyValues[index] is { } value
+            if (operation.Descriptor.Key.ToProviderKeyValue(index, operation.KeyValues[index]) is { } value
                 && !JsonColdStoreKeyDescriptor.ReadsBackExactly(value.GetType())
                 && JsonColdStoreEntityRecordStore.ToJson(value) is "{}" or "[]")
             {

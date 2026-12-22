@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using JSONColdStore.Storage;
 
 namespace JSONColdStore.Infrastructure;
@@ -76,6 +77,15 @@ internal sealed class JsonColdStoreModelCatalog
         var stored = await ReadAsync(cancellationToken);
         Validate(stored);
         return stored;
+    }
+
+    /// <summary>The model document a save has staged and not yet committed.</summary>
+    internal JsonColdStoreModelDocument ReadStaged(byte[] bytes)
+    {
+        var document = JsonSerializer.Deserialize<JsonColdStoreModelDocument>(DecodeDocument(bytes), CatalogJsonOptions)
+            ?? throw new InvalidDataException("The JSONColdStore model catalog file is empty.");
+        Validate(document);
+        return document;
     }
 
     /// <summary>The bytes of <c>_model.json</c> for the given model, as plain indented JSON.</summary>
@@ -357,6 +367,7 @@ internal sealed record JsonColdStoreModelSnapshot
                         {
                             Name = property.Name,
                             ClrTypeName = property.ClrType.FullName ?? property.ClrType.Name,
+                            Converted = property.IsConverted,
                         })
                         .ToArray(),
                     Indexes = entity.Indexes
@@ -400,6 +411,10 @@ internal sealed record JsonColdStorePropertySnapshot
     public required string Name { get; init; }
 
     public required string ClrTypeName { get; init; }
+
+    /// <summary>Whether the records hold the property's values converted. Left out when false, as in older stores.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Converted { get; init; }
 }
 
 internal sealed record JsonColdStoreIndexSnapshot

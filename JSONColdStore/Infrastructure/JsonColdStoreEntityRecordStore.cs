@@ -12,7 +12,7 @@ using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
 
-internal sealed class JsonColdStoreEntityRecordStore
+internal sealed partial class JsonColdStoreEntityRecordStore
 {
     private static readonly JsonSerializerOptions EntityWriteJsonOptions = new()
     {
@@ -70,6 +70,8 @@ internal sealed class JsonColdStoreEntityRecordStore
             session.Options,
             session.Metadata.Policy.EncryptionEnabled,
             _batch);
+        if (_modelDescriptor.HasConversions)
+            ResolveStoredForms();
     }
 
     /// <summary>Whether the store's indexes still wait for their one-time rebuild (a store written before 0.2.0).</summary>
@@ -635,7 +637,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         IReadOnlyList<object?> requested) =>
         descriptor.Key.ReadsBackExactly()
             ? descriptor.Key.KeysEqual(stored.Values, requested)
-            : Enumerable.Range(0, stored.Json.Count).All(i => ToJson(requested[i]) == stored.Json[i]);
+            : Enumerable.Range(0, stored.Json.Count)
+                .All(i => ToJson(descriptor.Key.ToProviderKeyValue(i, requested[i])) == stored.Json[i]);
 
     internal static string ToJson(object? value) =>
         value is null ? "null" : JsonSerializer.Serialize(value, value.GetType(), EntityWriteJsonOptions);
@@ -1651,6 +1654,10 @@ internal sealed class JsonColdStoreEntityRecordStore
         string bucketKey,
         IReadOnlyList<JsonColdStoreRangeConstraint> constraints)
     {
+        // A converter need not keep the order of the values, so a converted index names every record for a range.
+        if (index.Properties.Any(property => property.IsConverted))
+            return true;
+
         if (string.Equals(bucketKey, "<null>", StringComparison.Ordinal))
             return false;
 
@@ -1868,6 +1875,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             if (_modelCatalogValidatedForWrites)
                 return;
 
+            await ConvertStoredValuesAsync(cancellationToken);
             await RebuildIndexesOfOldStoreAsync(cancellationToken);
             if (_batch.ModelCatalogInLine)
             {
@@ -1893,6 +1901,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         var live = JsonColdStoreModelSnapshot.FromDescriptor(_modelDescriptor);
         var stored = await _modelCatalog.ReadStoredAsync(cancellationToken);
         var catalogExists = stored is not null;
+        if (stored is not null)
+            ThrowIfConvertedValuesLostTheirConverter(stored.Model);
         if (stored is null)
         {
             if (createIfMissing)
@@ -2576,11 +2586,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 continue;
             }
 
-            entity[property.Name] = ConvertJsonValue(
-                value,
-                property.ClrType,
-                descriptor.EntityName,
-                property.Name);
+            entity[property.Name] = property.FromStored(value, descriptor.EntityName);
         }
 
         return entity;
@@ -2617,7 +2623,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             var property = properties[index];
             if (TryGetJsonProperty(root, property.Name, out var json))
             {
-                values[index] = ConvertJsonValue(json, property.ClrType, descriptor.EntityName, property.Name);
+                values[index] = descriptor.FindProperty(property.Name).FromStored(json, descriptor.EntityName);
                 present[index] = true;
             }
             else if (plan.ConstructorDefaults.TryGetValue(index, out var parameterDefault))
@@ -2701,7 +2707,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             JsonColdStoreShadowPropertyStore.Set(
                 entity,
                 property.Name,
-                ConvertJsonValue(value, property.ClrType, descriptor.EntityName, property.Name));
+                property.FromStored(value, descriptor.EntityName));
         }
     }
 
