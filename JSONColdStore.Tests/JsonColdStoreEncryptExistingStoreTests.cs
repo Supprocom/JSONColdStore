@@ -584,7 +584,8 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
             Configure(store.Variant, key).Build(store.Directory),
             acquireWriterLock: true,
             cancellationToken,
-            settings);
+            settings,
+            ["Customer", "Ticket", "Note"]);
     }
 
     /// <summary>The names and decoded contents of the records, indexes and the model: what a batch size must not change.</summary>

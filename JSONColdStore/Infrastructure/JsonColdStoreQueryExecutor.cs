@@ -383,13 +383,14 @@ internal static class JsonColdStoreQueryExecutor
         if (plan.UpdateAssignments.Count == 0)
             throw Unsupported("ExecuteUpdate requires at least one SetProperty assignment.");
 
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context.Model);
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
                 options,
                 acquireWriterLock: true,
-                cancellationToken)
+                cancellationToken,
+                legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor))
             .ConfigureAwait(false);
         JsonColdStoreEncryptionLog.Report(session, queryContext.Context);
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context.Model);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             modelDescriptor,

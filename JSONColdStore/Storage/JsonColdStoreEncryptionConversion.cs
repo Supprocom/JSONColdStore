@@ -17,7 +17,10 @@ internal sealed record JsonColdStoreEncryptionConversionSettings
 }
 
 /// <summary>What one open of a store did to turn a plain store into an encrypted one.</summary>
-internal sealed record JsonColdStoreEncryptionConversionResult(int Files, string Directory);
+internal sealed record JsonColdStoreEncryptionConversionResult(
+    int Files,
+    string Directory,
+    IReadOnlyList<string> NotEncrypted);
 
 internal sealed record JsonColdStoreEncryptionOutcome(
     JsonColdStoreStoreMetadata Metadata,
@@ -44,6 +47,8 @@ internal sealed class JsonColdStoreEncryptionConversion
     private readonly JsonColdStoreLegacyRecordStore _legacy;
     private readonly JsonColdStoreJournalBatch _batch = new();
     private readonly string _root;
+    private readonly HashSet<string> _legacyFolders;
+    private readonly List<string> _notEncrypted = [];
     private long _batchBytes;
     private Dictionary<string, string>? _hashes;
     private string? _hashesEntity;
@@ -52,8 +57,10 @@ internal sealed class JsonColdStoreEncryptionConversion
     private JsonColdStoreEncryptionConversion(
         JsonColdStoreOptions options,
         JsonColdStoreRecordStore records,
-        JsonColdStoreEncryptionConversionSettings settings)
+        JsonColdStoreEncryptionConversionSettings settings,
+        IReadOnlyCollection<string>? legacyFolders)
     {
+        _legacyFolders = new HashSet<string>(legacyFolders ?? [], StringComparer.Ordinal);
         _options = options;
         _records = records;
         _settings = settings;
@@ -72,6 +79,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         JsonColdStoreStoreMetadata metadata,
         JsonColdStoreRecordStore records,
         JsonColdStoreEncryptionConversionSettings? settings,
+        IReadOnlyCollection<string>? legacyFolders,
         CancellationToken cancellationToken)
     {
         settings ??= new JsonColdStoreEncryptionConversionSettings();
@@ -97,9 +105,8 @@ internal sealed class JsonColdStoreEncryptionConversion
         if (!metadata.EncryptionPending)
             return new JsonColdStoreEncryptionOutcome(metadata, records, null);
 
-        var files = await new JsonColdStoreEncryptionConversion(options, records, settings)
-            .ConvertAsync(cancellationToken)
-            .ConfigureAwait(false);
+        var conversion = new JsonColdStoreEncryptionConversion(options, records, settings, legacyFolders);
+        var files = await conversion.ConvertAsync(cancellationToken).ConfigureAwait(false);
         metadata = metadata with
         {
             EncryptionPending = false,
@@ -116,7 +123,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         return new JsonColdStoreEncryptionOutcome(
             metadata,
             records,
-            new JsonColdStoreEncryptionConversionResult(files, options.DatabaseDirectory));
+            new JsonColdStoreEncryptionConversionResult(files, options.DatabaseDirectory, conversion._notEncrypted));
     }
 
     private async Task<int> ConvertAsync(CancellationToken cancellationToken)
@@ -394,11 +401,21 @@ internal sealed class JsonColdStoreEncryptionConversion
         foreach (var directory in Directory.EnumerateDirectories(_root).Order(StringComparer.Ordinal).ToArray())
         {
             var name = Path.GetFileName(directory);
-            if (name.StartsWith('_') || string.Equals(name, "entities", StringComparison.Ordinal))
+            if (name.StartsWith('_') || name.StartsWith('.') || string.Equals(name, "entities", StringComparison.Ordinal))
                 continue;
 
             if (JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
                 continue;
+
+            // Only the folders the old-layout reader reads for this model are ours; any other folder
+            // (a project's Properties or obj folder, a type that left the model) is not touched, only named.
+            if (!_legacyFolders.Contains(name))
+            {
+                if (Directory.EnumerateFiles(directory, "*.json").Any())
+                    _notEncrypted.Add(name);
+
+                continue;
+            }
 
             foreach (var child in Directory.EnumerateDirectories(directory).Order(StringComparer.Ordinal).ToArray())
             {
@@ -473,8 +490,11 @@ internal sealed class JsonColdStoreEncryptionConversion
                 _options with { DatabaseDirectory = snapshot },
                 acquireWriterLock: true,
                 cancellationToken,
-                _settings).ConfigureAwait(false);
+                _settings,
+                _legacyFolders).ConfigureAwait(false);
             files += session.EncryptionConversion?.Files ?? 0;
+            foreach (var name in session.EncryptionConversion?.NotEncrypted ?? [])
+                _notEncrypted.Add($"_snapshots/{Path.GetFileName(snapshot)}/{name}");
         }
 
         return files;

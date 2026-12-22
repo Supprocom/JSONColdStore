@@ -50,7 +50,8 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         JsonColdStoreOptions options,
         bool acquireWriterLock = true,
         CancellationToken cancellationToken = default,
-        JsonColdStoreEncryptionConversionSettings? conversionSettings = null)
+        JsonColdStoreEncryptionConversionSettings? conversionSettings = null,
+        IReadOnlyCollection<string>? legacyFolders = null)
     {
         return await OpenCoreAsync(
             options,
@@ -58,6 +59,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             existingWriterLock: null,
             ownsWriterLock: acquireWriterLock,
             conversionSettings,
+            legacyFolders,
             cancellationToken);
     }
 
@@ -65,7 +67,8 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         JsonColdStoreOptions options,
         JsonColdStoreDatabaseLock writerLock,
         CancellationToken cancellationToken = default,
-        JsonColdStoreEncryptionConversionSettings? conversionSettings = null)
+        JsonColdStoreEncryptionConversionSettings? conversionSettings = null,
+        IReadOnlyCollection<string>? legacyFolders = null)
     {
         ArgumentNullException.ThrowIfNull(writerLock);
 
@@ -75,6 +78,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             existingWriterLock: writerLock,
             ownsWriterLock: false,
             conversionSettings,
+            legacyFolders,
             cancellationToken);
     }
 
@@ -84,6 +88,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         JsonColdStoreDatabaseLock? existingWriterLock,
         bool ownsWriterLock,
         JsonColdStoreEncryptionConversionSettings? conversionSettings,
+        IReadOnlyCollection<string>? legacyFolders,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -125,6 +130,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
                     metadata,
                     records,
                     conversionSettings,
+                    legacyFolders,
                     cancellationToken);
                 metadata = encrypted.Metadata;
                 records = encrypted.Records;

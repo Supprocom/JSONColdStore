@@ -620,6 +620,10 @@ internal sealed class JsonColdStoreLegacyRecordStore
         descriptor.IsSharedType
             ? descriptor.EntityName
             : descriptor.ClrType.Name;
+
+    /// <summary>The old-layout folders this reader would read for the model; the only ones a conversion may touch.</summary>
+    internal static string[] GetLegacyFolderNames(JsonColdStoreModelDescriptor model) =>
+        [.. model.Entities.Select(GetLegacyEntityDirectoryName).Distinct(StringComparer.Ordinal)];
 }
 
 internal sealed record JsonColdStoreLegacyRecord(string RecordId, byte[] Payload);

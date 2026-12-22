@@ -13,6 +13,7 @@ namespace JSONColdStore.Infrastructure;
 internal static class JsonColdStoreEncryptionLog
 {
     internal static readonly EventId EncryptedExistingStore = new(63001, "JsonColdStore.EncryptedExistingStore");
+    internal static readonly EventId NotEncryptedFolders = new(63002, "JsonColdStore.NotEncryptedFolders");
 
     internal static void Report(
         JsonColdStoreDatabaseSession session,
@@ -21,25 +22,52 @@ internal static class JsonColdStoreEncryptionLog
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(logger);
 
-        // A conversion that found nothing to encrypt has nothing to warn about.
-        if (session.EncryptionConversion is not { Files: > 0 } conversion)
+        if (session.EncryptionConversion is not { } conversion)
             return;
 
-        // Through EF's own event path, so DbContextOptionsBuilder.LogTo and ConfigureWarnings see it.
-        var definition = new EventDefinition<int, string>(
-            logger.Options,
-            EncryptedExistingStore,
-            LogLevel.Warning,
-            "JsonColdStore.EncryptedExistingStore",
-            level => LoggerMessage.Define<int, string>(level, EncryptedExistingStore, Message));
+        // A conversion that found nothing to encrypt has nothing to warn about.
+        if (conversion.Files > 0)
+        {
+            Log(
+                logger,
+                new EventDefinition<int, string>(
+                    logger.Options,
+                    EncryptedExistingStore,
+                    LogLevel.Warning,
+                    "JsonColdStore.EncryptedExistingStore",
+                    level => LoggerMessage.Define<int, string>(level, EncryptedExistingStore, Message)),
+                conversion.Files,
+                conversion.Directory);
+        }
+
+        if (conversion.NotEncrypted.Count > 0)
+        {
+            Log(
+                logger,
+                new EventDefinition<string, string>(
+                    logger.Options,
+                    NotEncryptedFolders,
+                    LogLevel.Warning,
+                    "JsonColdStore.NotEncryptedFolders",
+                    level => LoggerMessage.Define<string, string>(level, NotEncryptedFolders, NotEncryptedMessage)),
+                string.Join(", ", conversion.NotEncrypted),
+                conversion.Directory);
+        }
+    }
+
+    // Through EF's own event path, so DbContextOptionsBuilder.LogTo and ConfigureWarnings see it.
+    private static void Log<T1, T2>(
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger,
+        EventDefinition<T1, T2> definition,
+        T1 first,
+        T2 second)
+    {
         if (logger.ShouldLog(definition))
-            definition.Log(logger, conversion.Files, conversion.Directory);
+            definition.Log(logger, first, second);
 
         if (logger.NeedsEventData(definition, out var diagnosticSourceEnabled, out var simpleLogEnabled))
         {
-            var eventData = new EventData(
-                definition,
-                (_, _) => definition.GenerateMessage(conversion.Files, conversion.Directory));
+            var eventData = new EventData(definition, (_, _) => definition.GenerateMessage(first, second));
             logger.DispatchEventData(definition, eventData, diagnosticSourceEnabled, simpleLogEnabled);
         }
     }
@@ -47,6 +75,9 @@ internal static class JsonColdStoreEncryptionLog
     private const string Message =
         "JSONColdStore encrypted an existing plain store: {Files} files in {Directory}. "
         + "Copies and backups made before may still hold plain text.";
+
+    private const string NotEncryptedMessage =
+        "Not encrypted, because it doesn't belong to the model: {Folders} (in {Directory})";
 
     /// <summary>For callers that reach EF's services through the context or the database facade.</summary>
     internal static void Report(JsonColdStoreDatabaseSession session, IInfrastructure<IServiceProvider> services) =>

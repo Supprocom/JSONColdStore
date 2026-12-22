@@ -217,7 +217,11 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
             {
                 var operations = BuildFinalOperations();
                 await using var session = await JsonColdStoreDatabaseSession
-                    .OpenWithExistingWriterLockAsync(_options, _writerLock, cancellationToken)
+                    .OpenWithExistingWriterLockAsync(
+                        _options,
+                        _writerLock,
+                        cancellationToken,
+                        legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(_modelDescriptor))
                     .ConfigureAwait(false);
                 JsonColdStoreEncryptionLog.Report(session, _logger);
                 var entityStore = new JsonColdStoreEntityRecordStore(
