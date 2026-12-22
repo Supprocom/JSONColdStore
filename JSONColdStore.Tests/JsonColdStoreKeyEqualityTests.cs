@@ -100,6 +100,105 @@ public sealed class JsonColdStoreKeyEqualityTests
     }
 
     [Fact]
+    public void AnEmptyOrWhiteSpaceKeyFindsNothing()
+    {
+        var directory = NewDirectory();
+        using (var seed = new KeyContext(directory))
+        {
+            seed.Database.EnsureCreated();
+            seed.Strings.Add(new StringKey { Id = "a", Name = "a" });
+            seed.SaveChanges();
+        }
+
+        using var context = new KeyContext(directory);
+        var empty = "";
+        Assert.Null(context.Strings.FirstOrDefault(row => row.Id == empty));
+        Assert.Null(context.Strings.FirstOrDefault(row => row.Id == "   "));
+        Assert.False(context.Strings.Any(row => row.Id == ""));
+        var keys = new[] { "", "a" };
+        Assert.Equal(["a"], context.Strings.Where(row => keys.Contains(row.Id)).Select(row => row.Name).ToArray());
+        Assert.Equal(0, context.Strings.Where(row => row.Id == "").ExecuteUpdate(update => update.SetProperty(row => row.Name, "x")));
+        Assert.Null(context.Strings.Find(""));
+    }
+
+    [Fact]
+    public void ADecimalKeyIsFoundInAnEncryptedStoreToo()
+    {
+        var directory = NewDirectory();
+        using (var seed = new KeyContext(directory, encrypted: true))
+        {
+            seed.Database.EnsureCreated();
+            seed.Decimals.AddRange(new DecimalKey { Id = 1.0m, Name = "one" }, new DecimalKey { Id = 2.5m, Name = "two" });
+            seed.SaveChanges();
+        }
+
+        using var context = new KeyContext(directory, encrypted: true);
+        Assert.Equal("one", context.Decimals.Single(row => row.Id == 1.00m).Name);
+        Assert.Null(context.Decimals.FirstOrDefault(row => row.Id == 3m));
+    }
+
+    [Fact]
+    public void ADecimalKeyIsFoundInsideATransactionAfterAddRemoveAndChange()
+    {
+        var directory = NewDirectory();
+        using (var seed = new KeyContext(directory))
+        {
+            seed.Database.EnsureCreated();
+            seed.Decimals.AddRange(new DecimalKey { Id = 1.0m, Name = "one" }, new DecimalKey { Id = 2.5m, Name = "two" });
+            seed.SaveChanges();
+        }
+
+        using (var context = new KeyContext(directory))
+        {
+            using var transaction = context.Database.BeginTransaction();
+            context.Decimals.Add(new DecimalKey { Id = 7.50m, Name = "added" });
+            context.SaveChanges();
+            context.ChangeTracker.Clear();
+            Assert.Equal("added", context.Decimals.Single(row => row.Id == 7.5m).Name);
+
+            context.Decimals.Remove(context.Decimals.Single(row => row.Id == 2.50m));
+            context.SaveChanges();
+            context.ChangeTracker.Clear();
+            Assert.Null(context.Decimals.FirstOrDefault(row => row.Id == 2.500m));
+
+            var one = context.Decimals.Single(row => row.Id == 1.00m);
+            one.Name = "changed";
+            context.SaveChanges();
+            context.ChangeTracker.Clear();
+            Assert.Equal("changed", context.Decimals.Single(row => row.Id == 1.000m).Name);
+            var wanted = new[] { 1.0000m, 7.500m, 2.5m };
+            Assert.Equal(["added", "changed"], context.Decimals.Where(row => wanted.Contains(row.Id)).OrderBy(row => row.Name).Select(row => row.Name).ToArray());
+
+            transaction.Rollback();
+        }
+
+        using var after = new KeyContext(directory);
+        Assert.Equal("one", after.Decimals.Single(row => row.Id == 1.00m).Name);
+        Assert.Equal("two", after.Decimals.Single(row => row.Id == 2.50m).Name);
+        Assert.Null(after.Decimals.FirstOrDefault(row => row.Id == 7.5m));
+    }
+
+    [Fact]
+    public void AKeyFilterOnTheBaseTypeFindsTheRecordOfADerivedType()
+    {
+        var directory = NewDirectory();
+        using (var seed = new KeyContext(directory))
+        {
+            seed.Database.EnsureCreated();
+            seed.Bases.Add(new DecimalBase { Id = 1.0m, Name = "base" });
+            seed.Add(new DecimalDerived { Id = 2.50m, Name = "derived", Extra = "x" });
+            seed.SaveChanges();
+        }
+
+        using var context = new KeyContext(directory);
+        Assert.Equal("derived", context.Bases.Single(row => row.Id == 2.5m).Name);
+        Assert.IsType<DecimalDerived>(context.Bases.Single(row => row.Id == 2.500m));
+        Assert.Equal("base", context.Bases.Single(row => row.Id == 1.00m).Name);
+        Assert.Null(context.Set<DecimalDerived>().FirstOrDefault(row => row.Id == 1.0m));
+        Assert.Equal(1, context.Bases.Where(row => row.Id == 2.5m).ExecuteUpdate(update => update.SetProperty(row => row.Name, "changed")));
+    }
+
+    [Fact]
     public void ARecordOfTheOldLayoutIsFoundToo()
     {
         var directory = NewDirectory();
@@ -159,8 +258,31 @@ public sealed class JsonColdStoreKeyEqualityTests
         public string Name { get; set; } = "";
     }
 
-    private sealed class KeyContext(string directory) : DbContext
+    private sealed class StringKey
     {
+        public string Id { get; set; } = "";
+
+        public string Name { get; set; } = "";
+    }
+
+    private class DecimalBase
+    {
+        public decimal Id { get; set; }
+
+        public string Name { get; set; } = "";
+    }
+
+    private sealed class DecimalDerived : DecimalBase
+    {
+        public string Extra { get; set; } = "";
+    }
+
+    private sealed class KeyContext(string directory, bool encrypted = false) : DbContext
+    {
+        public DbSet<DecimalBase> Bases => Set<DecimalBase>();
+
+        public DbSet<StringKey> Strings => Set<StringKey>();
+
         public DbSet<DecimalKey> Decimals => Set<DecimalKey>();
 
         public DbSet<OffsetKey> Offsets => Set<OffsetKey>();
@@ -172,7 +294,11 @@ public sealed class JsonColdStoreKeyEqualityTests
         public DbSet<LongKey> Longs => Set<LongKey>();
 
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
-            options.UseJsonColdStoreDatabase(directory);
+            options.UseJsonColdStoreDatabase(directory, builder =>
+            {
+                if (encrypted)
+                    builder.UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(Enumerable.Repeat((byte)7, 32).ToArray()));
+            });
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -181,6 +307,9 @@ public sealed class JsonColdStoreKeyEqualityTests
             modelBuilder.Entity<DoubleKey>().Property(row => row.Id).ValueGeneratedNever();
             modelBuilder.Entity<BytesKey>().Property(row => row.Id).ValueGeneratedNever();
             modelBuilder.Entity<LongKey>().Property(row => row.Id).ValueGeneratedNever();
+            modelBuilder.Entity<DecimalBase>().Property(row => row.Id).ValueGeneratedNever();
+            modelBuilder.Entity<DecimalDerived>();
+            modelBuilder.Entity<StringKey>().Property(row => row.Id).ValueGeneratedNever();
         }
     }
 }

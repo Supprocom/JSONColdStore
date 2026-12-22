@@ -385,8 +385,32 @@ internal sealed class JsonColdStoreEntityRecordStore
         where TEntity : class
     {
         var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
-        await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         var results = new List<TEntity>();
+        var foundIn = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var type in _modelDescriptor.TypesToRead(descriptor))
+        {
+            foreach (var (recordId, entity) in await ReadOwnEntitiesByKeyNameAsync(type, mightMatch, cancellationToken)
+                .ConfigureAwait(false))
+            {
+                // One key under two types of a hierarchy is never answered with one of them (see ReadEntityAsync).
+                if (foundIn.TryGetValue(recordId, out var first))
+                    throw KeyInTwoTypes(recordId, first, type.EntityName);
+
+                foundIn[recordId] = type.EntityName;
+                results.Add((TEntity)entity);
+            }
+        }
+
+        return results;
+    }
+
+    private async Task<List<(string RecordId, object Entity)>> ReadOwnEntitiesByKeyNameAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        Func<string, bool> mightMatch,
+        CancellationToken cancellationToken)
+    {
+        await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+        var results = new List<(string, object)>();
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var recordId in _session.Records.EnumerateRecordIds(descriptor.EntityName).ToList())
         {
@@ -399,8 +423,8 @@ internal sealed class JsonColdStoreEntityRecordStore
                 descriptor.EntityName,
                 recordId,
                 cancellationToken);
-            if (DeserializeEntity(record, descriptor) is TEntity entity)
-                results.Add(entity);
+            if (DeserializeEntity(record, descriptor) is { } entity)
+                results.Add((recordId, entity));
         }
 
         await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(descriptor, cancellationToken))
@@ -408,8 +432,8 @@ internal sealed class JsonColdStoreEntityRecordStore
             if (seenRecordIds.Contains(legacyRecord.RecordId) || !mightMatch(legacyRecord.RecordId))
                 continue;
 
-            if (DeserializeEntity(legacyRecord.Payload, descriptor) is TEntity entity)
-                results.Add(entity);
+            if (DeserializeEntity(legacyRecord.Payload, descriptor) is { } entity)
+                results.Add((legacyRecord.RecordId, entity));
         }
 
         return results;
