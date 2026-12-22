@@ -175,7 +175,18 @@ internal sealed class JsonColdStoreEncryptionConversion
     private async Task<int> ConvertEntityAsync(string entityDirectory, CancellationToken cancellationToken)
     {
         var segment = Path.GetFileName(entityDirectory);
-        var entityName = JsonColdStoreNameEncoder.DecodePathSegment(segment);
+        string entityName;
+        try
+        {
+            entityName = JsonColdStoreNameEncoder.DecodePathSegment(segment);
+        }
+        catch (InvalidDataException)
+        {
+            // A folder a person made: no entity of the store has such a name, and 0.2.0 never touched it.
+            _notEncrypted.Add("entities/" + segment);
+            return 0;
+        }
+
         var hashStore = new JsonColdStoreHashStore(_options, protectDocuments: true, _batch);
         var hashesPath = Path.Combine(entityDirectory, "hashes.json");
         var hashesWerePlain = File.Exists(hashesPath) && !IsEncrypted(
