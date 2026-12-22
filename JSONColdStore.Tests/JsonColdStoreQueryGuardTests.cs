@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations.Schema;
 using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
@@ -128,6 +129,37 @@ public sealed class JsonColdStoreQueryGuardTests
         Assert.Throws<NotSupportedException>(() => db.Customers.Include(c => c.Orders).Select(c => c.Orders.Count).ToList());
     }
 
+    [Fact]
+    public void ProjectionsRunOnTheReadRecordAndTypesWithoutNavigationsAllowComputedMembers()
+    {
+        using var directory = new TempDir();
+        using var db = Seeded(directory.Path);
+        db.Lines.Add(new GuardLine { Id = 2, OrderId = 3, Qty = 5 });
+        db.SaveChanges();
+
+        // Projections: the whole record, a method over it, computed members.
+        Assert.Equal([1, 2], db.Customers.OrderBy(c => c.Id).Select(c => c).AsEnumerable().Select(c => c.Id).ToArray());
+        Assert.Equal(["Ann1", "Bob2"], db.Customers.OrderBy(c => c.Id).Select(c => new { c, c.Name }).AsEnumerable().Select(x => x.Name + x.c.Id).ToArray());
+        Assert.Equal([2, 10], db.Lines.OrderBy(l => l.Id).Select(l => l.Double).ToArray());
+        // A navigation in a projection is still refused.
+        Assert.Throws<NotSupportedException>(() => db.Customers.Select(c => new { c, c.Orders.Count }).ToList());
+
+        // A type without navigations: computed members and the whole record in a method.
+        Assert.Equal([2], db.Lines.Where(l => l.Double > 5).Select(l => l.Id).ToArray());
+        Assert.Equal([2, 1], db.Lines.OrderByDescending(l => l.Double).Select(l => l.Id).ToArray());
+        Assert.Equal([2], db.Lines.Where(l => IsBig(l)).Select(l => l.Id).ToArray());
+        // A [NotMapped] property with its own field is never stored: refused. A record compared with a record too.
+        Assert.Throws<NotSupportedException>(() => db.Lines.Where(l => l.Stale == 0).ToList());
+        var captured = new GuardLine { Id = 1 };
+        Assert.Throws<NotSupportedException>(() => db.Lines.Where(l => l == captured).ToList());
+        // A type with navigations: a computed member or the whole record in a filter stays refused.
+        Assert.Throws<NotSupportedException>(() => db.Customers.Where(c => IsKnown(c)).ToList());
+    }
+
+    private static bool IsBig(GuardLine line) => line.Qty > 3;
+
+    private static bool IsKnown(GuardCustomer customer) => customer.Name.Length > 0;
+
     private static GuardDb Seeded(string path)
     {
         var db = new GuardDb(path, filterOnNavigation: false);
@@ -168,6 +200,8 @@ public sealed class JsonColdStoreQueryGuardTests
         public DbSet<GuardCustomer> Customers => Set<GuardCustomer>();
 
         public DbSet<GuardOrder> Orders => Set<GuardOrder>();
+
+        public DbSet<GuardLine> Lines => Set<GuardLine>();
 
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
             options.UseJsonColdStoreDatabase(
@@ -225,5 +259,10 @@ public sealed class JsonColdStoreQueryGuardTests
         public int OrderId { get; set; }
 
         public int Qty { get; set; }
+
+        public int Double => Qty * 2;
+
+        [NotMapped]
+        public int Stale { get; set; }
     }
 }

@@ -2097,7 +2097,8 @@ internal sealed record JsonColdStoreQueryPlan(
                 model,
                 $"The query filter of '{builder.EntityType.Name}'",
                 modelFilter,
-                loadedPaths);
+                loadedPaths,
+                JsonColdStoreQueryGuard.ModeFor(model, builder.EntityType));
         }
 
         return new JsonColdStoreQueryPlan(
@@ -2146,13 +2147,21 @@ internal sealed record JsonColdStoreQueryPlan(
     private static bool CheckUserExpressions(JsonColdStoreQueryPlanBuilder builder, IModel model)
     {
         var loaded = LoadedPathsBeforeFilters(builder, model);
+        var mode = JsonColdStoreQueryGuard.ModeFor(model, builder.EntityType);
         var used = false;
         foreach (var filter in builder.Filters)
-            used |= JsonColdStoreQueryGuard.CheckLambda(model, "The filter", filter, loaded);
+            used |= JsonColdStoreQueryGuard.CheckLambda(model, "The filter", filter, loaded, mode);
         foreach (var ordering in builder.Orderings)
-            used |= JsonColdStoreQueryGuard.CheckLambda(model, "The ordering", ordering.KeySelector, loaded);
+            used |= JsonColdStoreQueryGuard.CheckLambda(model, "The ordering", ordering.KeySelector, loaded, mode);
         if (builder.Projection is not null)
-            JsonColdStoreQueryGuard.CheckLambda(model, "The projection", builder.Projection);
+        {
+            JsonColdStoreQueryGuard.CheckLambda(
+                model,
+                "The projection",
+                builder.Projection,
+                null,
+                JsonColdStoreQueryGuard.WalkMode.Projection);
+        }
         foreach (var assignment in builder.UpdateAssignments)
         {
             if (assignment.ValueSelector is not null)
@@ -2830,7 +2839,9 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
                 queryContext.Context.Model,
                 $"The query filter of '{entityClrType.Name}'",
                 body,
-                typed);
+                typed,
+                null,
+                JsonColdStoreQueryGuard.ModeFor(queryContext.Context.Model, entityClrType));
             combined = combined is null ? body : Expression.AndAlso(combined, body);
         }
 

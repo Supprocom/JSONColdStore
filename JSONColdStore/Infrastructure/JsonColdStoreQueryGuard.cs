@@ -39,9 +39,10 @@ internal static class JsonColdStoreQueryGuard
         string what,
         Expression body,
         Expression? root,
-        IReadOnlySet<string>? loadedPaths = null)
+        IReadOnlySet<string>? loadedPaths = null,
+        WalkMode mode = WalkMode.Strict)
     {
-        var walker = new Walker(model, what, root, body, loadedPaths);
+        var walker = new Walker(model, what, root, body, loadedPaths, mode);
         walker.Visit(body);
         return walker.UsedNavigation;
     }
@@ -50,8 +51,26 @@ internal static class JsonColdStoreQueryGuard
         IModel model,
         string what,
         LambdaExpression lambda,
-        IReadOnlySet<string>? loadedPaths = null) =>
-        Check(model, what, lambda.Body, lambda.Parameters.Count == 1 ? lambda.Parameters[0] : null, loadedPaths);
+        IReadOnlySet<string>? loadedPaths = null,
+        WalkMode mode = WalkMode.Strict) =>
+        Check(model, what, lambda.Body, lambda.Parameters.Count == 1 ? lambda.Parameters[0] : null, loadedPaths, mode);
+
+    // Strict: only mapped scalars and loaded navigations are read from the record.
+    // Lenient (filters and orderings on an entity type WITHOUT navigations): everything the record
+    // holds is there, so the whole record and computed members may be used; a [NotMapped]
+    // property with its own field is never stored and stays refused.
+    // Projection: runs on the read record like EF's last Select, so the whole record and unmapped
+    // members may be used; navigations are still refused.
+    internal enum WalkMode { Strict, Lenient, Projection }
+
+    // The mode for a filter or ordering over this entity type.
+    internal static WalkMode ModeFor(IModel model, Type entityClrType) =>
+        model.FindEntityType(entityClrType) is { } entity
+        && !entity.GetNavigations().Any()
+        && !entity.GetSkipNavigations().Any()
+        && !entity.GetComplexProperties().Any()
+            ? WalkMode.Lenient
+            : WalkMode.Strict;
 
     // The navigation paths that a plan's Include and ThenInclude calls load, with every prefix.
     internal static IReadOnlySet<string> PathsOf(IEnumerable<JsonColdStoreQueryInclude> includes)
@@ -79,7 +98,8 @@ internal static class JsonColdStoreQueryGuard
         string what,
         Expression? root,
         Expression whole,
-        IReadOnlySet<string>? loadedPaths)
+        IReadOnlySet<string>? loadedPaths,
+        WalkMode mode)
         : ExpressionVisitor
     {
         private readonly HashSet<ParameterExpression> nestedParameters = [];
@@ -95,6 +115,9 @@ internal static class JsonColdStoreQueryGuard
 
             if (ReferenceEquals(node, root))
             {
+                if (mode != WalkMode.Strict)
+                    return node;
+
                 throw Refuse(
                     what,
                     $"uses the whole '{node.Type.Name}' record itself (passed to a method, compared, "
@@ -195,6 +218,18 @@ internal static class JsonColdStoreQueryGuard
                     return Seen(node);
             }
 
+            if (mode != WalkMode.Strict
+                && node.NodeType is ExpressionType.Equal or ExpressionType.NotEqual
+                && (ReferenceEquals(node.Left, root) || ReferenceEquals(node.Right, root)))
+            {
+                throw Refuse(
+                    what,
+                    "compares the whole record with another one, which is not supported "
+                    + "(EF Core compares by key, a record read here would be compared by reference). "
+                    + "Compare their keys.",
+                    whole);
+            }
+
             return base.VisitBinary(node);
         }
 
@@ -266,6 +301,16 @@ internal static class JsonColdStoreQueryGuard
                     whole);
             }
 
+            if (mode != WalkMode.Strict && ReferenceEquals(node.Expression, root)
+                && node.Member is PropertyInfo or FieldInfo
+                && owner.Type is IEntityType { } rootType
+                && rootType.FindNavigation(name) is null
+                && rootType.FindSkipNavigation(name) is null
+                && (mode == WalkMode.Projection || !IsStoredUnmapped(node.Member)))
+            {
+                return node;
+            }
+
             if (owner.Type is IEntityType entity)
             {
                 var navigation = entity.FindNavigation(name);
@@ -329,7 +374,7 @@ internal static class JsonColdStoreQueryGuard
             }
 
             // A record handed back by a method (First(), a conversion, ...) is not followed.
-            if (!node.Type.IsValueType && IsEntityType(node.Type) && !IsParameterFree(node))
+            if (mode == WalkMode.Strict && !node.Type.IsValueType && IsEntityType(node.Type) && !IsParameterFree(node))
             {
                 throw Refuse(
                     what,
@@ -392,6 +437,15 @@ internal static class JsonColdStoreQueryGuard
                 $"uses an EF Core expression of kind '{node.GetType().Name}', which is not supported.",
                 whole);
         }
+
+        // A property with its own field (an auto property) that the model does not map: it is never
+        // stored, so a filter on it would read the default value of every record.
+        private static bool IsStoredUnmapped(MemberInfo member) =>
+            member is FieldInfo
+            || member is PropertyInfo property
+            && property.DeclaringType?.GetField(
+                    "<" + property.Name + ">k__BackingField",
+                    BindingFlags.Instance | BindingFlags.NonPublic) is not null;
 
         private bool IsLoaded(string ownerPath, string name) =>
             loadedPaths is not null
