@@ -196,7 +196,7 @@ public sealed class JsonColdStoreInheritanceTests
 
         using var after = Open(directory, encrypted);
         var state = after.Animals.OrderBy(a => a.Id).ToList().Select(a => Describe(a) + "=" + a.Name).ToArray();
-        Assert.Equal(state.Length, after.Animals.Select(a => a.Name).Distinct().Count());
+        Assert.Equal(state.Length, after.Animals.ToList().Select(a => a.Name).Distinct().Count());
         Assert.Equal(refused ? untouchedState : savedState, state);
     }
 
@@ -254,11 +254,26 @@ public sealed class JsonColdStoreInheritanceTests
         Assert.Contains("+Cat'", exception.Message);
         Assert.Contains("Delete or move one", exception.Message);
         using var noTracking = Open(directory, encrypted);
-        Assert.Equal(["d:Cat", "d:Dog"], noTracking.Animals.AsNoTracking().Where(a => a.Id == "d").ToList().Select(Describe).OrderBy(x => x).ToArray());
+        var filtered = Assert.Throws<InvalidOperationException>(() => noTracking.Animals.AsNoTracking().Where(a => a.Id == "d").ToList());
+        Assert.Contains("+Dog'", filtered.Message);
+        Assert.Contains("+Cat'", filtered.Message);
+        Assert.Contains("/records/d", filtered.Message);
         using var verifier = Open(directory, encrypted);
         var invalid = Assert.Throws<InvalidDataException>(() => verifier.Database.VerifyJsonColdStoreAsync().GetAwaiter().GetResult());
         Assert.Contains("+Dog'", invalid.Message);
         Assert.Contains("+Cat'", invalid.Message);
+
+        // The way out: list both without the key filter, remove one, save.
+        using var repair = Open(directory, encrypted);
+        var both = repair.Animals.AsNoTracking().ToList().Where(a => a.Id == "d").ToList();
+        Assert.Equal(["d:Cat", "d:Dog"], both.Select(Describe).OrderBy(x => x).ToArray());
+        repair.Remove(both.Single(a => a is Cat));
+        repair.SaveChanges();
+
+        using var repaired = Open(directory, encrypted);
+        Assert.Equal(["d:Dog"], repaired.Animals.AsNoTracking().Where(a => a.Id == "d").ToList().Select(Describe).ToArray());
+        Assert.Equal("d:Dog", Describe(repaired.Animals.Find("d")!));
+        await repaired.Database.VerifyJsonColdStoreAsync();
     }
 
     [Theory, MemberData(nameof(Modes))]
