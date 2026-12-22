@@ -43,6 +43,19 @@ public sealed class JsonColdStoreJoinFilterTests
         Assert.Equal([1, 2], post.Stickers.Select(sticker => sticker.Id).Order().ToArray());
     }
 
+    [Fact]
+    public void EfPropertyInTheFilterOfASharedTypeJoinIsRefused()
+    {
+        using var directory = new TempDir();
+        using var db = new EfPropertyDb(directory.Path);
+        db.Database.EnsureCreated();
+
+        var refused = Assert.Throws<NotSupportedException>(
+            () => db.Posts.Include(item => item.Stickers).ToList());
+
+        Assert.Contains("j[\"Hidden\"]", refused.Message, StringComparison.Ordinal);
+    }
+
     // Post 1 has two tags and two stickers; the join row of the second one of each is hidden.
     private static TempDir Seeded()
     {
@@ -105,6 +118,38 @@ public sealed class JsonColdStoreJoinFilterTests
                             join.IndexerProperty<bool>("Hidden");
                             join.HasKey("PostId", "StickerId");
                             join.HasQueryFilter(link => !(bool)link["Hidden"]);
+                        });
+            });
+        }
+    }
+
+    private sealed class EfPropertyDb(string path) : DbContext
+    {
+        public DbSet<Post> Posts => Set<Post>();
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(
+                path,
+                store => store.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Post>(entity =>
+            {
+                entity.Ignore(post => post.Tags);
+                entity.HasMany(post => post.Stickers)
+                    .WithMany()
+                    .UsingEntity<Dictionary<string, object>>(
+                        "StickerLink",
+                        right => right.HasOne<Sticker>().WithMany().HasForeignKey("StickerId"),
+                        left => left.HasOne<Post>().WithMany().HasForeignKey("PostId"),
+                        join =>
+                        {
+                            join.IndexerProperty<int>("PostId");
+                            join.IndexerProperty<int>("StickerId");
+                            join.IndexerProperty<bool>("Hidden");
+                            join.HasKey("PostId", "StickerId");
+                            join.HasQueryFilter(link => !EF.Property<bool>(link, "Hidden"));
                         });
             });
         }
