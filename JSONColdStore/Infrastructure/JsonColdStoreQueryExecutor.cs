@@ -1009,9 +1009,13 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         var targetFilter = filterResolver.Find(navigation.TargetClrType);
+        var joinFilter = filterResolver.FindJoin(joinDescriptor);
         var joinEntities = new List<object>();
         await foreach (var joinEntity in entityStore.ScanEntitiesAsync(joinDescriptor, cancellationToken))
-            joinEntities.Add(joinEntity);
+        {
+            if (joinFilter is null || joinFilter(joinEntity))
+                joinEntities.Add(joinEntity);
+        }
 
         var allRelatedEntities = new List<object>();
         var targetEntitiesByRecordId = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -2695,12 +2699,19 @@ internal static class JsonColdStoreQueryFilterBinder
         QueryContext queryContext,
         Type entityClrType,
         JsonColdStoreIgnoredFilters ignoredFilters,
+        Expression entity) =>
+        CreateBodies(queryContext, queryContext.Context.Model.FindEntityType(entityClrType), ignoredFilters, entity);
+
+    internal static IEnumerable<Expression> CreateBodies(
+        QueryContext queryContext,
+        IEntityType? entityType,
+        JsonColdStoreIgnoredFilters ignoredFilters,
         Expression entity)
     {
         if (ignoredFilters.IgnoreAll)
             yield break;
 
-        for (var type = queryContext.Context.Model.FindEntityType(entityClrType);
+        for (var type = entityType;
              type is not null;
              type = type.BaseType)
         {
@@ -2711,7 +2722,9 @@ internal static class JsonColdStoreQueryFilterBinder
 
                 var lambda = filter.Expression
                     ?? throw new InvalidOperationException("The query filter has no expression.");
-                new StoredPropertyCheck(lambda.Parameters[0], type).Visit(lambda.Body);
+                // A shared-type join record is a dictionary without navigations: all it holds is stored.
+                if (!type.IsPropertyBag)
+                    new StoredPropertyCheck(lambda.Parameters[0], type).Visit(lambda.Body);
                 var body = new Binder(lambda.Parameters[0], entity, queryContext.Context).Visit(lambda.Body)!;
                 yield return JsonColdStoreQueryNormalizer.Normalize(body, queryContext.Context.Model);
             }
@@ -2873,12 +2886,26 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
         if (cache.TryGetValue(entityClrType, out var cached))
             return cached;
 
+        var predicate = Build(queryContext.Context.Model.FindEntityType(entityClrType), entityClrType);
+        cache[entityClrType] = predicate;
+        return predicate;
+    }
+
+    // The query filter of a skip navigation's join record. A shared-type join is known by its name, not by
+    // its CLR type.
+    internal Func<object, bool>? FindJoin(JsonColdStoreEntityDescriptor join) =>
+        join.IsSharedType
+            ? Build(queryContext.Context.Model.FindEntityType(join.EntityName), join.ClrType)
+            : Find(join.ClrType);
+
+    private Func<object, bool>? Build(IEntityType? entityType, Type entityClrType)
+    {
         var input = Expression.Parameter(typeof(object), "o");
         var typed = Expression.Convert(input, entityClrType);
         Expression? combined = null;
         foreach (var body in JsonColdStoreQueryFilterBinder.CreateBodies(
                      queryContext,
-                     entityClrType,
+                     entityType,
                      ignoredFilters,
                      typed))
         {
@@ -2894,7 +2921,6 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
             predicate = Expression.Lambda<Func<object, bool>>(bound, input).Compile();
         }
 
-        cache[entityClrType] = predicate;
         return predicate;
     }
 }
