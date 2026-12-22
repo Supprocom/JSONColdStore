@@ -1071,9 +1071,6 @@ internal sealed class JsonColdStoreEntityRecordStore
             && string.Equals(index.PropertyNames[0], propertyName, StringComparison.Ordinal)
             && _staleIndexes.Contains(StaleKey(descriptor, index)));
 
-    internal bool HasStaleIndexes(JsonColdStoreEntityDescriptor descriptor) =>
-        descriptor.Indexes.Any(index => _staleIndexes.Contains(StaleKey(descriptor, index)));
-
     private static string StaleKey(JsonColdStoreEntityDescriptor descriptor, JsonColdStoreIndexDescriptor index) =>
         descriptor.EntityName + "\u001F" + index.StorageName;
 

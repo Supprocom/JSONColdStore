@@ -1428,7 +1428,8 @@ internal static class JsonColdStoreQueryExecutor
             return boundedResults;
         }
 
-        if (!CanExecuteFullScan(options, plan) && !entityStore.HasStaleIndexes(entityDescriptor))
+        if (!CanExecuteFullScan(options, plan)
+            && !FiltersWouldUseAStaleIndex(queryContext, entityDescriptor, plan, entityStore))
         {
             throw Unsupported(
                 "LINQ query execution would require a full scan. Declare a single-property index, "
@@ -1442,6 +1443,40 @@ internal static class JsonColdStoreQueryExecutor
 
         return results;
     }
+
+    // A filter on a property whose index is not built yet is answered by a scan, because a reader does not
+    // build it. Any other query keeps needing an explicit scan, as it will after the first save. An order by
+    // is applied in memory and never uses an index, so it does not count.
+    private static bool FiltersWouldUseAStaleIndex(
+        QueryContext queryContext,
+        JsonColdStoreEntityDescriptor entityDescriptor,
+        JsonColdStoreQueryPlan plan,
+        JsonColdStoreEntityRecordStore entityStore) =>
+        plan.Filters.Any(filter =>
+        {
+            var seek = TryCreateSeek(queryContext, filter);
+            if (seek is not null
+                && CanUseSeek(entityDescriptor, seek)
+                && !IsSinglePropertyKeySeek(entityDescriptor, seek)
+                && entityStore.IsIndexStale(entityDescriptor, seek.PropertyName))
+            {
+                return true;
+            }
+
+            var contains = TryCreateContains(queryContext, filter);
+            if (contains is not null
+                && CanUseContains(entityDescriptor, contains)
+                && !IsSinglePropertyKeyContains(entityDescriptor, contains)
+                && entityStore.IsIndexStale(entityDescriptor, contains.PropertyName))
+            {
+                return true;
+            }
+
+            var range = TryCreateRange(queryContext, filter);
+            return range is not null
+                && CanUseIndexedRange(entityDescriptor, range)
+                && entityStore.IsIndexStale(entityDescriptor, range.PropertyName);
+        });
 
     private static bool CanExecuteFullScan(
         JsonColdStoreOptions options,
