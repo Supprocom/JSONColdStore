@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Linq.Expressions;
 using System.Text.Json;
 using JSONColdStore.Storage;
@@ -145,6 +146,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         }
 
         ThrowIfKeyTooLong(entries, modelDescriptor);
+        ThrowIfRequiredValueMissing(entries);
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
         entityStore.PendingDeletedRecordIds = pendingChanges.DeletedRecordIdsByEntity;
         await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
@@ -233,6 +235,30 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                     + "Nothing was saved.",
                     [entry]);
             }
+        }
+    }
+
+    // As EF Core's InMemory provider: an added or changed entity with null in a required property is not saved.
+    private static void ThrowIfRequiredValueMissing(IEnumerable<IUpdateEntry> entries)
+    {
+        foreach (var entry in entries)
+        {
+            if (entry.EntityState is not (EntityState.Added or EntityState.Modified))
+                continue;
+
+            var missing = entry.EntityType.GetProperties()
+                .Where(property => !property.IsNullable && entry.GetCurrentValue(property) is null)
+                .Select(property => property.Name)
+                .ToArray();
+            if (missing.Length == 0)
+                continue;
+
+            var key = entry.EntityType.FindPrimaryKey()?.Properties
+                .Select(property => property.Name + ": " + Convert.ToString(entry.GetCurrentValue(property), CultureInfo.InvariantCulture));
+            throw new DbUpdateException(
+                $"Required properties '{string.Join("', '", missing)}' are missing for an instance of entity type "
+                + $"'{entry.EntityType.DisplayName()}' with the key value '{{{string.Join(", ", key ?? [])}}}'. Nothing was saved.",
+                [entry]);
         }
     }
 
