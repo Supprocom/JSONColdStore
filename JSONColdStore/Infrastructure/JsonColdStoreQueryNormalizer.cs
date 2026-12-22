@@ -23,6 +23,9 @@ internal sealed class JsonColdStoreQueryNormalizer(IModel model) : ExpressionVis
     internal static Expression Normalize(Expression expression, IModel model) =>
         new JsonColdStoreQueryNormalizer(model).Visit(expression);
 
+    internal static bool IsEfProperty(MethodCallExpression node) =>
+        node.Method.IsGenericMethod && node.Method.GetGenericMethodDefinition() == EfPropertyMethod;
+
     // The name of the shadow property that a normalized expression reads from the given entity.
     internal static string? TryGetShadowPropertyName(Expression expression, ParameterExpression entity) =>
         expression is MethodCallExpression { Method.IsGenericMethod: true } call
@@ -34,12 +37,8 @@ internal sealed class JsonColdStoreQueryNormalizer(IModel model) : ExpressionVis
 
     protected override Expression VisitMethodCall(MethodCallExpression node)
     {
-        if (node.Method.IsGenericMethod
-            && node.Method.GetGenericMethodDefinition() == EfPropertyMethod
-            && node.Arguments[1] is ConstantExpression { Value: string name })
-        {
+        if (IsEfProperty(node) && node.Arguments[1] is ConstantExpression { Value: string name })
             return RewriteEfProperty(node, name);
-        }
 
         if (node.Method.DeclaringType == typeof(MemoryExtensions)
             && node.Method.Name == nameof(MemoryExtensions.Contains)
@@ -65,6 +64,13 @@ internal sealed class JsonColdStoreQueryNormalizer(IModel model) : ExpressionVis
     private Expression RewriteEfProperty(MethodCallExpression node, string name)
     {
         var instance = Visit(node.Arguments[0]);
+        var entityType = model.FindEntityType(instance.Type);
+        var mapped = entityType is null ? null : FindMappedProperty(entityType, name);
+
+        // A name of the entity that isn't a stored property, such as a navigation, would be read as empty.
+        if (entityType is not null && mapped is null)
+            throw NotReadable(entityType, name);
+
         var property = instance.Type.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
         if (property is not null)
         {
@@ -72,19 +78,17 @@ internal sealed class JsonColdStoreQueryNormalizer(IModel model) : ExpressionVis
             return member.Type == node.Type ? member : Expression.Convert(member, node.Type);
         }
 
-        var entityType = model.FindEntityType(instance.Type);
         if (entityType is null)
             return node.Update(node.Object, [instance, node.Arguments[1]]);
-
-        if (FindMappedProperty(entityType, name) is not { } mapped || !mapped.IsShadowProperty())
-        {
-            throw new NotSupportedException(
-                "JSONColdStore EF provider support is incomplete: "
-                + $"EF.Property can't read '{name}' of '{entityType.DisplayName()}'.");
-        }
+        if (!mapped!.IsShadowProperty())
+            throw NotReadable(entityType, name);
 
         return Expression.Call(ReadShadowMethod.MakeGenericMethod(node.Type), instance, Expression.Constant(name));
     }
+
+    private static NotSupportedException NotReadable(IEntityType entityType, string name) =>
+        new("JSONColdStore EF provider support is incomplete: "
+            + $"EF.Property can't read '{name}' of '{entityType.DisplayName()}', because it is not a stored property.");
 
     internal static IProperty? FindMappedProperty(IEntityType entityType, string name) =>
         entityType.GetDerivedTypesInclusive()

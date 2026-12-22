@@ -2603,27 +2603,76 @@ internal static class JsonColdStoreQueryFilterBinder
     }
 
     // A filter runs over one stored record. Related records and other members that aren't stored with it are
-    // empty there, and a filter that reads them could let a record through, so such a filter is refused.
+    // empty there, and a filter that reads them could let a record through, so such a filter is refused. The
+    // entity may only appear where it is plain what is read: a stored property, a check for null or its type.
     private sealed class StoredPropertyCheck(ParameterExpression parameter, IEntityType entityType)
         : ExpressionVisitor
     {
         protected override Expression VisitMember(MemberExpression node)
         {
-            var owner = node.Expression;
-            while (owner?.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked or ExpressionType.TypeAs)
-                owner = ((UnaryExpression)owner).Operand;
+            if (!IsEntity(node.Expression))
+                return base.VisitMember(node);
 
-            if (owner == parameter
-                && JsonColdStoreQueryNormalizer.FindMappedProperty(entityType, node.Member.Name) is null)
+            CheckStored(node.Member.Name);
+            return node;
+        }
+
+        protected override Expression VisitMethodCall(MethodCallExpression node)
+        {
+            if (!JsonColdStoreQueryNormalizer.IsEfProperty(node) || !IsEntity(node.Arguments[0]))
+                return base.VisitMethodCall(node);
+
+            if (node.Arguments[1] is not ConstantExpression { Value: string name })
+                throw Refused("reads a property whose name is not written in the filter");
+
+            CheckStored(name);
+            return node;
+        }
+
+        protected override Expression VisitBinary(BinaryExpression node) =>
+            node.NodeType is ExpressionType.Equal or ExpressionType.NotEqual
+            && node.Method is null
+            && ((IsEntity(node.Left) && IsNull(node.Right)) || (IsNull(node.Left) && IsEntity(node.Right)))
+                ? node
+                : base.VisitBinary(node);
+
+        protected override Expression VisitTypeBinary(TypeBinaryExpression node) =>
+            IsEntity(node.Expression) ? node : base.VisitTypeBinary(node);
+
+        // Every other use hands the whole entity on, for example to a method, which may read anything of it.
+        protected override Expression VisitParameter(ParameterExpression node) =>
+            node == parameter
+                ? throw Refused("uses the whole record, for example as the argument of a method")
+                : base.VisitParameter(node);
+
+        private bool IsEntity(Expression? expression) => WithoutConversions(expression) == parameter;
+
+        private static bool IsNull(Expression expression) =>
+            WithoutConversions(expression) is ConstantExpression { Value: null };
+
+        private static Expression? WithoutConversions(Expression? expression)
+        {
+            while (expression is UnaryExpression
+                {
+                    NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked or ExpressionType.TypeAs,
+                } converted)
             {
-                throw new NotSupportedException(
-                    "JSONColdStore EF provider support is incomplete: "
-                    + $"The query filter of '{entityType.DisplayName()}' reads '{node.Member.Name}', which is not a "
-                    + "stored property of the record. A query filter can only read stored properties of its own entity.");
+                expression = converted.Operand;
             }
 
-            return base.VisitMember(node);
+            return expression;
         }
+
+        private void CheckStored(string name)
+        {
+            if (JsonColdStoreQueryNormalizer.FindMappedProperty(entityType, name) is null)
+                throw Refused($"reads '{name}', which is not a stored property of the record");
+        }
+
+        private NotSupportedException Refused(string what) =>
+            new("JSONColdStore EF provider support is incomplete: "
+                + $"The query filter of '{entityType.DisplayName()}' {what}. "
+                + "A query filter can only read stored properties of its own entity.");
     }
 
     private sealed class Binder(ParameterExpression parameter, Expression entity, DbContext context)
