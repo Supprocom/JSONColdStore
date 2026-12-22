@@ -497,9 +497,17 @@ internal static class JsonColdStoreQueryExecutor
         var elementType = TryGetSequenceElementType(typeof(TResult))
             ?? throw Unsupported("The LINQ sequence result shape is not supported.");
 
-        return CreateSequenceListMethod
-            .MakeGenericMethod(typeof(TEntity), elementType)
-            .Invoke(null, [results, queryContext, plan]);
+        try
+        {
+            return CreateSequenceListMethod
+                .MakeGenericMethod(typeof(TEntity), elementType)
+                .Invoke(null, [results, queryContext, plan]);
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+            throw;
+        }
     }
 
     private static List<TElement> CreateSequenceList<TEntity, TElement>(
@@ -671,6 +679,11 @@ internal static class JsonColdStoreQueryExecutor
             return;
 
         var navigationName = navigationPath[depth];
+
+        // An owned navigation is always loaded with its owner; including it changes nothing.
+        if (sourceDescriptor.FindOwnedNavigation(navigationName) is not null)
+            return;
+
         var referenceNavigation = sourceDescriptor.FindReferenceNavigation(navigationName);
         if (referenceNavigation is not null)
         {
@@ -795,10 +808,6 @@ internal static class JsonColdStoreQueryExecutor
                 related.Where(entity => !deeperDropped.Contains(entity)));
             return;
         }
-
-        // An owned navigation is always loaded with its owner; including it changes nothing.
-        if (sourceDescriptor.FindOwnedNavigation(navigationName) is not null)
-            return;
 
         throw Unsupported(
             $"Include navigation '{navigationName}' is not a supported reference, collection, or skip-collection navigation.");
@@ -1278,8 +1287,8 @@ internal static class JsonColdStoreQueryExecutor
             ? sequence
             : typeof(TElement);
         if (tracking
-            && queryContext.Context.Model.FindEntityType(elementType) is { } projected
-            && projected.IsOwned())
+            && queryContext.Context.Model.GetEntityTypes().Any(entityType =>
+                entityType.ClrType == elementType && entityType.IsOwned()))
         {
             throw new InvalidOperationException(
                 "A tracking query is attempting to project an owned entity without a corresponding owner in its result, "
@@ -2206,12 +2215,14 @@ internal sealed record JsonColdStoreQueryPlan(
                 if (builder.Projection is not null)
                     throw Unsupported("Include after projection is not supported.");
 
-                var navigationName = ParseIncludeNavigationName(call.Arguments[1]);
-                if (!builder.Includes.Any(include =>
-                        include.NavigationPath.Count == 1
-                        && string.Equals(include.NavigationPath[0], navigationName, StringComparison.Ordinal)))
+                var navigationPath = ParseIncludeNavigationPath(call.Arguments[1]);
+                if (!builder.Includes.Any(include => include.NavigationPath.SequenceEqual(navigationPath, StringComparer.Ordinal)))
                 {
-                    builder.Includes.Add(JsonColdStoreQueryInclude.Create(navigationName));
+                    var newInclude = JsonColdStoreQueryInclude.Create(navigationPath[0]);
+                    foreach (var name in navigationPath.Skip(1))
+                        newInclude = newInclude.Append(name);
+
+                    builder.Includes.Add(newInclude);
                 }
 
                 return builder;
@@ -2228,9 +2239,11 @@ internal sealed record JsonColdStoreQueryPlan(
                 if (builder.Includes.Count == 0)
                     throw Unsupported("ThenInclude requires a preceding Include.");
 
-                var navigationName = ParseIncludeNavigationName(call.Arguments[1]);
                 var previous = builder.Includes[^1];
-                builder.Includes[^1] = previous.Append(navigationName);
+                foreach (var name in ParseIncludeNavigationPath(call.Arguments[1]))
+                    previous = previous.Append(name);
+
+                builder.Includes[^1] = previous;
                 return builder;
             }
 
@@ -2483,6 +2496,30 @@ internal sealed record JsonColdStoreQueryPlan(
 
         return expression as LambdaExpression
             ?? throw Unsupported("The LINQ query predicate is not supported.");
+    }
+
+    // Include(x => x.Nested.Inner) names a path of navigations (an owned object and the one inside it).
+    private static IReadOnlyList<string> ParseIncludeNavigationPath(Expression expression)
+    {
+        if (expression is not ConstantExpression)
+        {
+            var lambda = UnquoteLambda(expression);
+            if (lambda.Parameters.Count == 1)
+            {
+                var names = new List<string>();
+                var current = UnwrapConvert(lambda.Body);
+                while (current is MemberExpression { Member: PropertyInfo property, Expression: { } inner })
+                {
+                    names.Insert(0, property.Name);
+                    current = UnwrapConvert(inner);
+                }
+
+                if (names.Count > 0 && current == lambda.Parameters[0])
+                    return names;
+            }
+        }
+
+        return [ParseIncludeNavigationName(expression)];
     }
 
     private static string ParseIncludeNavigationName(Expression expression)

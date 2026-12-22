@@ -191,7 +191,7 @@ public sealed class JsonColdStoreOwnedTypeTests
         }
         catch (Exception e)
         {
-            return "EXC " + e.GetType().Name + " " + e.Message;
+            return "EXC " + e.GetType().Name + " " + e.Message.Replace("\n", " ");
         }
     }
 
@@ -253,15 +253,24 @@ public sealed class JsonColdStoreOwnedTypeTests
     {
         using var mem = Seeded("mem");
         using var jcs = Seeded("jcs");
-        int Run(Store s)
+        static int Run(Store s)
         {
             using var c = s.Open();
             return c.Owners.Where(x => x.Part!.Code == "P3").ExecuteUpdate(u => u.SetProperty(x => x.Name, "changed"));
         }
 
-        Assert.Equal(Run(mem), Run(jcs));
+        // InMemory has no ExecuteUpdate: the expected result is the same update applied to what InMemory holds.
         string Names(Store s) { using var c = s.Open(); return Render(c.Owners.AsNoTracking().OrderBy(x => x.Id).ToList()); }
-        Assert.Equal(Names(mem), Names(jcs));
+        List<OOwner> expected;
+        using (var c = mem.Open())
+        {
+            expected = c.Owners.AsNoTracking().OrderBy(x => x.Id).ToList();
+            foreach (var owner in expected.Where(x => x.Part?.Code == "P3"))
+                owner.Name = "changed";
+        }
+
+        Assert.Equal(1, Run(jcs));
+        Assert.Equal(Render(expected), Names(jcs));
     }
 
     public static TheoryData<string, string> Mutations()
