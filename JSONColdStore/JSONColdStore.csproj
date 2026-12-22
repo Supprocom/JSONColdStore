@@ -25,7 +25,7 @@ Fixed: queries with missing related values, and paging followed by further steps
 Fixed: a unique value freed by a change can be taken by another record in the same save.
 Fixed: records changed by hand are found by queries and not overwritten by saves.
 Changed: if one decimal, double, float or own-comparer key is stored under two spellings, an error names both files; move one out and rebuild the indexes.
-Repair: takeFilesAsTheyAre: true keeps the files as they are after hashes.json or _heads.json is lost or damaged, or a single file was restored.
+Repair: takeFilesAsTheyAre: true keeps the files as they are after a save that is only partly in place, after hashes.json or _heads.json is lost or damaged, or after a single file was restored.
 Known limit: a record file added by hand under another name than the library's is not found by its key.
 Known limit: changing part of a value whose type can't read it all back rewrites the whole value.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
