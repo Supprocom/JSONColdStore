@@ -190,8 +190,11 @@ internal static class JsonColdStorePayloadCodec
 
         var context = bound ? Context(envelope, file) : [];
 
-        // With an integrity key, a bound file has to carry a keyed checksum; what the file says does not decide.
-        var keyRequired = bound && options.Integrity is { EnableChecksums: true, Key: not null };
+        // With an integrity key, a bound file has to carry a keyed checksum once the store file says they all do;
+        // what the file itself says does not decide.
+        var keyRequired = bound
+            && options.Integrity is { EnableChecksums: true, Key: not null }
+            && options.Files is null or { Keyed: true, Pending: false };
         if (keyRequired && !envelope.HasKeyedIntegrity)
             throw new InvalidDataException("The payload does not contain a keyed checksum.");
 
@@ -280,8 +283,8 @@ internal static class JsonColdStorePayloadCodec
             envelope.StoreId,
             file);
 
-    // Everything that says what a file is and where it belongs. The path comes last, so no two differ only in
-    // where one field ends.
+    // Everything that says what a file is and where it belongs. The key id and the path carry their lengths: the
+    // checksum is over this followed by the payload, so where each field ends has to be part of it.
     private static byte[] Context(
         byte flags,
         byte compression,
@@ -295,6 +298,9 @@ internal static class JsonColdStorePayloadCodec
 
         Span<byte> keyIdLength = stackalloc byte[2];
         BinaryPrimitives.WriteUInt16LittleEndian(keyIdLength, checked((ushort)keyId.Length));
+        var path = Encoding.UTF8.GetBytes(file.Value);
+        Span<byte> pathLength = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(pathLength, path.Length);
         return
         [
             .. ContextMagic,
@@ -304,7 +310,8 @@ internal static class JsonColdStorePayloadCodec
             .. keyIdLength,
             .. keyId,
             .. storeId.ToByteArray(),
-            .. Encoding.UTF8.GetBytes(file.Value),
+            .. pathLength,
+            .. path,
         ];
     }
 

@@ -15,11 +15,14 @@ internal readonly record struct JsonColdStoreFilePath(string Value)
 
 /// <summary>
 /// What the store file says about the store's other files, shared by everything that reads and writes them.
-/// Format 2 binds a file to its store and its place; while a conversion to it is pending, format 1 is read too.
+/// Format 2 binds a file to its store and its place; format 3 also writes down what was saved, in
+/// <c>hashes.json</c> and <c>_heads.json</c>. While a conversion is pending, older files are read too.
 /// </summary>
 internal sealed class JsonColdStoreFileBinding
 {
     internal const int BoundFormat = 2;
+
+    internal const int CheckedFormat = 3;
 
     internal Guid StoreId { get; set; }
 
@@ -27,14 +30,21 @@ internal sealed class JsonColdStoreFileBinding
 
     internal bool Pending { get; set; }
 
-    /// <summary>Whether only format 2 is accepted, and records and documents are compared with what was saved.</summary>
+    /// <summary>Whether every file carries a keyed checksum.</summary>
+    internal bool Keyed { get; set; }
+
+    /// <summary>Whether only bound files are accepted.</summary>
     internal bool Strict => Format >= BoundFormat && !Pending;
+
+    /// <summary>Whether records and documents are compared with what was saved.</summary>
+    internal bool Checked => Format >= CheckedFormat && !Pending;
 
     internal void Take(JsonColdStoreStoreMetadata metadata)
     {
         StoreId = metadata.StoreId;
-        Format = metadata.FileFormat >= BoundFormat ? BoundFormat : 1;
+        Format = Math.Max(1, metadata.FileFormat);
         Pending = metadata.FileFormatPending || metadata.EncryptionPending;
+        Keyed = metadata.KeyedChecksums;
     }
 }
 
@@ -55,7 +65,7 @@ internal static class JsonColdStoreHeads
         WriteIndented = true,
     };
 
-    internal static bool Applies(JsonColdStoreOptions options) => options.Files is { Strict: true };
+    internal static bool Applies(JsonColdStoreOptions options) => options.Files is { Checked: true };
 
     /// <summary>Puts the new heads into a save, so they change in the same step as the files.</summary>
     internal static void AddTo(JsonColdStoreOptions options, JsonColdStoreJournalBatch batch)

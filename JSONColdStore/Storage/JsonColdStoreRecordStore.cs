@@ -690,7 +690,11 @@ internal sealed class JsonColdStoreRecordStore
         {
             _ = JsonColdStorePayloadCodec.Decode(
                 bytes,
-                _options with { Encryption = _options.Encryption with { KeyId = null }, Files = null },
+                _options with
+                {
+                    Encryption = _options.Encryption with { KeyId = null },
+                    Files = new JsonColdStoreFileBinding(),
+                },
                 JsonColdStoreFilePath.Of(JsonColdStoreCatalog.StoreFileName));
             return true;
         }

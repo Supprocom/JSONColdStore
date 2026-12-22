@@ -658,7 +658,13 @@ public sealed class JsonColdStoreKeepDataTests
         var json = System.Text.Encoding.UTF8.GetString(
             JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(storeFile), EncOptions with { Encryption = EncOptions.Encryption! with { KeyId = null } }, JsonColdStoreFilePath.Of("_store.json")));
         Assert.Contains("\"encryptionEnabled\": true", json);
-        File.WriteAllText(storeFile, json.Replace("\"encryptionEnabled\": true", "\"encryptionEnabled\": false"));
+        // That release had no file format in the store file.
+        var written = System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject();
+        Assert.True(written.Remove("fileFormat"));
+        File.WriteAllText(
+            storeFile,
+            written.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })
+                .Replace("\"encryptionEnabled\": true", "\"encryptionEnabled\": false"));
 
         await using var right = new Db(directory, "enc");
         for (var i = 0; i < 12; i++)

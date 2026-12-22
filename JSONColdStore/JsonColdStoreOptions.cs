@@ -9,10 +9,11 @@ public sealed record JsonColdStoreOptions
     public required string DatabaseDirectory { get; init; }
 
     /// <summary>
-    /// The lowest file format a store may have. Encrypted stores and stores with an integrity key are converted to
-    /// format 2 by their first save; it binds every file to its store and its place, and records and documents are
-    /// compared with what was last saved. Set 2 once a store is converted: a store file of format 1, or of a
-    /// conversion that isn't finished, is then refused, so an old store file can't bring the old rules back.
+    /// The lowest file format a store may have. A store with a key, for encryption or integrity, is converted to
+    /// format 3 by its first save: every file is bound to the store and its place (format 2), and records and
+    /// documents are compared with what was last saved. Set 3 once a store is converted: a store file of a lower
+    /// format, of a conversion that isn't finished, or without the mark of a configured integrity key is then
+    /// refused, so an old store file can't bring the old rules back.
     /// Not noticed: the whole folder put back from an earlier moment, or a file put back together with the
     /// <c>hashes.json</c> and <c>_heads.json</c> of the same moment. While a plain store is encrypted for the
     /// first time, its plain records can't be told apart from the store's own.

@@ -49,14 +49,20 @@ internal sealed class JsonColdStoreCatalog
         // A store with a key has bound files from the start. Files already bound keep their store id, so a lost
         // _store.json doesn't make them unreadable.
         var protects = _options.Encryption is not null || _options.Integrity.Key is not null;
-        var boundStoreId = protects ? FindBoundStoreId() : null;
+        var found = protects ? FindBoundFile() : null;
         if (protects)
         {
+            var empty = found is null && !FolderHoldsFilesBesidesLocks();
+            var hasHeads = JsonColdStoreFileSystem.FileExists(
+                JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, JsonColdStoreHeads.FileName));
             metadata = metadata with
             {
-                FileFormat = JsonColdStoreFileBinding.BoundFormat,
-                StoreId = boundStoreId ?? metadata.StoreId,
-                FileFormatPending = boundStoreId is null && MayConvertFoundFiles() && FolderHoldsFilesBesidesLocks(),
+                FileFormat = found is not null && !hasHeads
+                    ? JsonColdStoreFileBinding.BoundFormat
+                    : JsonColdStoreFileBinding.CheckedFormat,
+                FileFormatPending = found is null && !empty && MayConvertFoundFiles(),
+                KeyedChecksums = _options.Integrity.Key is not null && (empty || found is { Keyed: true }),
+                StoreId = found?.StoreId ?? metadata.StoreId,
             };
         }
 
@@ -75,8 +81,8 @@ internal sealed class JsonColdStoreCatalog
         _options.Encryption?.RequireEncryptedStore != true
         && _options.MinimumFileFormat < JsonColdStoreFileBinding.BoundFormat;
 
-    /// <summary>The store id of <c>_model.json</c> or of a record file, when one of them is bound.</summary>
-    private Guid? FindBoundStoreId()
+    /// <summary>The store id and checksum of <c>_model.json</c> or a record file, when one of them is bound.</summary>
+    private (Guid StoreId, bool Keyed)? FindBoundFile()
     {
         var files = new List<string>();
         var modelFile = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "_model.json");
@@ -92,9 +98,9 @@ internal sealed class JsonColdStoreCatalog
 
         foreach (var file in files)
         {
-            var id = JsonColdStorePayloadCodec.BoundStoreId(JsonColdStoreFileReader.ReadAllBytesShared(file));
-            if (id is not null)
-                return id;
+            var bytes = JsonColdStoreFileReader.ReadAllBytesShared(file);
+            if (JsonColdStorePayloadCodec.BoundStoreId(bytes) is { } id)
+                return (id, JsonColdStorePayloadCodec.HasKeyedChecksum(bytes));
         }
 
         return null;
@@ -178,7 +184,7 @@ internal sealed class JsonColdStoreCatalog
             throw new InvalidDataException("The JSONColdStore metadata file is empty.");
 
         Validate(metadata, JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes));
-        ValidateFileFormat(metadata);
+        ValidateFileFormat(metadata, bytes);
         return metadata;
     }
 
@@ -207,12 +213,27 @@ internal sealed class JsonColdStoreCatalog
             ? json.ToArray()
             : JsonColdStorePayloadCodec.Encode(
                 json,
-                CreateMetadataCodecOptions() with { Files = new JsonColdStoreFileBinding { Format = fileFormat } },
+                CreateMetadataCodecOptions() with
+                {
+                    Files = new JsonColdStoreFileBinding { Format = fileFormat },
+                },
                 StoreFilePath);
 
     private byte[] DecodeMetadata(ReadOnlySpan<byte> bytes) =>
         JsonColdStorePayloadCodec.IsEnvelope(bytes)
-            ? JsonColdStorePayloadCodec.Decode(bytes, CreateMetadataCodecOptions() with { Files = null }, StoreFilePath)
+            // A checksum the file has is verified here; which one it has to have is checked against what it says.
+            ? JsonColdStorePayloadCodec.Decode(
+                bytes,
+                CreateMetadataCodecOptions() with
+                {
+                    Files = new JsonColdStoreFileBinding(),
+                    Integrity = _options.Integrity with
+                    {
+                        VerifyOnRead = _options.Integrity.VerifyOnRead
+                            || (_options.Integrity.Key is not null && JsonColdStorePayloadCodec.HasChecksum(bytes)),
+                    },
+                },
+                StoreFilePath)
             : bytes.ToArray();
 
     private JsonColdStoreOptions CreateMetadataCodecOptions() =>
@@ -223,18 +244,49 @@ internal sealed class JsonColdStoreCatalog
                 Encryption = _options.Encryption with { KeyId = null },
             };
 
-    private void ValidateFileFormat(JsonColdStoreStoreMetadata metadata)
+    // What the store file says about the files has to fit what it is itself.
+    private void ValidateFileFormat(JsonColdStoreStoreMetadata metadata, ReadOnlySpan<byte> bytes)
     {
-        if (metadata.FileFormat > JsonColdStoreFileBinding.BoundFormat)
+        if (metadata.FileFormat > JsonColdStoreFileBinding.CheckedFormat)
             throw new NotSupportedException($"JSONColdStore file format {metadata.FileFormat} is not supported.");
 
-        var bound = metadata.FileFormat == JsonColdStoreFileBinding.BoundFormat;
-        if (_options.MinimumFileFormat >= JsonColdStoreFileBinding.BoundFormat
-            && (!bound || metadata.FileFormatPending || metadata.EncryptionPending))
+        var bound = metadata.FileFormat >= JsonColdStoreFileBinding.BoundFormat;
+        var keyConfigured = _options.Integrity.Key is not null;
+        if (_options.MinimumFileFormat > 1
+            && (metadata.FileFormat < _options.MinimumFileFormat
+                || metadata.FileFormatPending
+                || metadata.EncryptionPending
+                || (keyConfigured && !metadata.KeyedChecksums)))
         {
             throw new InvalidOperationException(
-                "The configured minimum file format is 2, and the store's files are not all in it. To convert a "
-                + "store, open it once without MinimumFileFormat, then set it.");
+                $"The configured minimum file format is {_options.MinimumFileFormat}, and the store's files are not "
+                + "all in it. To convert a store, open it once without MinimumFileFormat, then set it.");
+        }
+
+        if (!bound)
+            return;
+
+        if (JsonColdStorePayloadCodec.BoundStoreId(bytes) != metadata.StoreId)
+        {
+            throw new InvalidOperationException(
+                "_store.json says the store's files are bound to their places, and it is not itself. "
+                + "Nothing was changed. Restore _store.json from a backup.");
+        }
+
+        if (metadata.KeyedChecksums && !keyConfigured)
+        {
+            throw new InvalidOperationException(
+                "This store was written with an integrity key, and none is configured. Nothing was changed.");
+        }
+
+        // Only an encrypted store file may still be without one: the integrity key is being added to the store.
+        if (keyConfigured
+            && !JsonColdStorePayloadCodec.HasKeyedChecksum(bytes)
+            && (metadata.KeyedChecksums || !JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes)))
+        {
+            throw new InvalidOperationException(
+                "_store.json carries no keyed checksum, and the store has an integrity key. Nothing was changed. "
+                + "Restore _store.json from a backup.");
         }
     }
 
@@ -328,13 +380,20 @@ internal sealed record JsonColdStoreStoreMetadata
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool EncryptionPending { get; init; }
 
-    /// <summary>2 when the store's files are bound to the store and to their places; 0 before.</summary>
+    /// <summary>
+    /// 2 when the store's files are bound to the store and to their places, 3 when what was saved is also written
+    /// down; 0 before.
+    /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int FileFormat { get; init; }
 
     /// <summary>Set while the conversion to <see cref="FileFormat"/> is not finished.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool FileFormatPending { get; init; }
+
+    /// <summary>Every file of the store carries a keyed checksum, or will when the pending conversion is done.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool KeyedChecksums { get; init; }
 
     /// <summary>When the conversion of an existing plain store finished.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

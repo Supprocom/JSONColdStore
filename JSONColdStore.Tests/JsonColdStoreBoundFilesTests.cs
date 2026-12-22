@@ -95,7 +95,7 @@ public sealed class JsonColdStoreBoundFilesTests
         await using var strict = new StoreContext(store.Directory, builder =>
         {
             Configure(Plain, key).Apply(builder);
-            builder.UseMinimumFileFormat(2);
+            builder.UseMinimumFileFormat(3);
         });
         var exception = await Assert.ThrowsAnyAsync<Exception>(() => strict.Customers.ToListAsync());
         Assert.Contains("minimum file format", exception.ToString());
@@ -105,7 +105,7 @@ public sealed class JsonColdStoreBoundFilesTests
     public void AKeyedStoreTakesNoPlainChecksumAndNoFileFromAnotherPlace()
     {
         using var integrity = JsonColdStoreIntegrityKey.FromBytes(new byte[32]);
-        var binding = new JsonColdStoreFileBinding { StoreId = Guid.NewGuid(), Format = 2 };
+        var binding = new JsonColdStoreFileBinding { StoreId = Guid.NewGuid(), Format = 3, Keyed = true };
         var plain = new JsonColdStoreOptionsBuilder(NewDirectory()).UseChecksums().Build() with { Files = binding };
         var keyed = new JsonColdStoreOptionsBuilder(NewDirectory()).UseIntegrityKey(integrity).Build() with { Files = binding };
         var here = JsonColdStoreFilePath.Of("entities", "a", "records", "b.jcs");
@@ -189,6 +189,7 @@ public sealed class JsonColdStoreBoundFilesTests
             {
                 var node = System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject();
                 node.Remove("fileFormat");
+                node.Remove("keyedChecksums");
                 json = System.Text.Encoding.UTF8.GetBytes(node.ToJsonString());
                 if (!storeFileEncrypted)
                 {
