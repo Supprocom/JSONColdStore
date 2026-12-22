@@ -679,6 +679,7 @@ internal sealed class JsonColdStoreRecordStore
                 manifest = journal is null
                     ? JsonSerializer.Deserialize<JsonColdStoreWriteManifest>(manifestJson, ManifestJsonOptions)
                     : null;
+                ThrowIfIncomplete(manifestPath, journal, manifest);
             }
             catch (CryptographicException)
             {
@@ -830,6 +831,28 @@ internal sealed class JsonColdStoreRecordStore
 
         return new JsonColdStoreRecoveryResult(completed, failed, deletedOrphanedStagedWrites);
     }
+
+    /// <summary>A manifest that parses but lacks what a replay needs is as damaged as one that doesn't parse.</summary>
+    private static void ThrowIfIncomplete(
+        string manifestPath,
+        JsonColdStoreJournalManifest? journal,
+        JsonColdStoreWriteManifest? manifest)
+    {
+        var incomplete = journal is not null
+            ? journal.Operations is null
+                || !string.Equals(journal.JournalId.ToString("N"), Path.GetFileNameWithoutExtension(manifestPath), StringComparison.OrdinalIgnoreCase)
+                || journal.Operations.Any(operation => operation is null
+                    || !IsPath(operation.Target)
+                    || (operation.Action == JsonColdStoreJournal.PublishAction && !IsPath(operation.Staged)))
+            : manifest is not null
+                && (!IsPath(manifest.TargetPathSegments)
+                    || (manifest.StagedPathSegments is not null && !IsPath(manifest.StagedPathSegments)));
+        if (incomplete)
+            throw new InvalidDataException("The manifest lacks a field a replay needs.");
+    }
+
+    private static bool IsPath(string[]? segments) =>
+        segments is { Length: > 0 } && segments.All(segment => !string.IsNullOrEmpty(segment));
 
     private HashSet<Guid> ReadPendingManifestIds()
     {
