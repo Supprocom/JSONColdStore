@@ -64,11 +64,14 @@ internal static class JsonColdStoreFileSystem
         {
             return null;
         }
+        catch (Exception exception) when (exception is PathTooLongException or ArgumentException or NotSupportedException)
+        {
+            // What File.Exists answers false for: a name that is too long or has characters a path can't have is not there.
+            return null;
+        }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            throw new IOException(
-                $"JSONColdStore cannot look at '{path}': {exception.Message} Nothing was changed.",
-                exception);
+            throw new IOException($"JSONColdStore cannot look at '{path}': {exception.Message}", exception);
         }
     }
 }

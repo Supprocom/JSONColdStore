@@ -57,6 +57,14 @@ public sealed class JsonColdStoreCantLookTests
         }
 
         var after = Fingerprint(root);
+        if (operation == "canconnect")
+        {
+            // A health check: an answer, never an exception. EnsureCreated is what refuses to build a new store.
+            Assert.True(error is null, $"{scenario}: CanConnect threw {error}");
+            Assert.True(before == after, $"{scenario}: CanConnect changed the store.");
+            return;
+        }
+
         if (error is not null)
         {
             Assert.True(
@@ -85,15 +93,52 @@ public sealed class JsonColdStoreCantLookTests
             case "ensure":
                 Assert.True(before == after, $"{scenario}/{operation}: EnsureCreated changed a store that is there.");
                 break;
-            case "canconnect":
-                // False would read as "no store here". It answers True, or it throws.
-                Assert.Equal("True", answer);
-                break;
             default:
                 // A write that returned must have counted: the store is whole and holds the change.
                 Assert.Equal(WrittenExpected(operation), await Truth(root));
                 break;
         }
+    }
+
+    [Fact]
+    public async Task WhenTheStoreFolderCantBeLookedAtCanConnectIsFalseAndEnsureCreatedThrowsAndWritesNothing()
+    {
+        if (!CanChmod())
+            return;
+
+        var parent = NewParent();
+        var root = Path.Combine(parent, "store");
+        var baseline = Path.Combine(NewParent(), "base");
+        Seed(baseline);
+        CopyTree(baseline, root);
+        var before = Fingerprint(root);
+        var restore = Block("store-folder-no-x", parent, root);
+        try
+        {
+            Assert.Equal("False", await Run(root, "canconnect"));
+            var error = await Assert.ThrowsAnyAsync<Exception>(() => Run(root, "ensure"));
+            Assert.Contains(Path.GetFileName(parent), error.ToString(), StringComparison.Ordinal);
+        }
+        finally
+        {
+            restore();
+        }
+
+        Assert.Equal(before, Fingerprint(root));
+        Assert.Equal(["store"], Directory.EnumerateFileSystemEntries(parent).Select(entry => Path.GetFileName(entry)!).ToArray());
+    }
+
+    [Fact]
+    public async Task AKeyThatIsTooLongForAFileNameIsNotFoundAndFiltersFindNothingInsteadOfAnError()
+    {
+        var root = Path.Combine(NewParent(), "store");
+        Seed(root);
+        var longKey = new string('k', 5000);
+        await using var db = new CantLookContext(root);
+
+        Assert.Null(await db.Items.FindAsync(longKey));
+        Assert.Empty(await db.Items.Where(item => item.Id == longKey).ToListAsync());
+        Assert.Empty(await db.Items.Where(item => item.Tag == longKey).ToListAsync());
     }
 
     [Fact]

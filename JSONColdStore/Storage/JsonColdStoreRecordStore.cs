@@ -1051,7 +1051,7 @@ internal sealed class JsonColdStoreRecordStore
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 throw new JsonColdStoreUnsafePathException(
-                    $"The JSONColdStore transaction recovery directory cannot be safely inspected: '{directory}': {exception.Message} Nothing was changed.",
+                    $"The JSONColdStore transaction recovery directory cannot be safely inspected: '{directory}': {exception.Message}",
                     exception);
             }
 

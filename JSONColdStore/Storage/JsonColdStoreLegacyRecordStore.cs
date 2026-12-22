@@ -39,7 +39,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         if (descriptor.IsSharedType)
-            return File.Exists(GetSharedRowsPath(descriptor));
+            return JsonColdStoreFileSystem.FileExists(GetSharedRowsPath(descriptor));
 
         var directory = GetEntityDirectory(descriptor);
         return LegacyDirectoryExistsAndIsSafe(directory)
@@ -612,10 +612,14 @@ internal sealed class JsonColdStoreLegacyRecordStore
         {
             return;
         }
+        catch (Exception exception) when (exception is PathTooLongException or ArgumentException or NotSupportedException)
+        {
+            return;
+        }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new JsonColdStoreUnsafePathException(
-                $"{message} JSONColdStore cannot look at '{directory}': {exception.Message} Nothing was changed.",
+                $"{message} JSONColdStore cannot look at '{directory}': {exception.Message}",
                 exception);
         }
 
