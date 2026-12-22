@@ -191,7 +191,7 @@ internal sealed class JsonColdStoreRecordNames
         try
         {
             var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, segments);
-            if (JsonColdStoreHeads.ReadIfExists(_options.DatabaseDirectory, path) is not { } bytes)
+            if (JsonColdStoreHeads.ReadIfExists(_options.RootDirectory, path) is not { } bytes)
                 return [];
 
             var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, _options, JsonColdStoreFilePath.Of(segments));

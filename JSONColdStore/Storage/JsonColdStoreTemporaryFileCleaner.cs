@@ -17,7 +17,7 @@ internal static class JsonColdStoreTemporaryFileCleaner
             && name[^digits..].IndexOfAnyExcept("0123456789abcdef".AsSpan()) < 0;
     }
 
-    internal static int DeleteOrphanedAtomicTempFiles(string databaseDirectory)
+    internal static int DeleteOrphanedAtomicTempFiles(string databaseDirectory, string? root = null)
     {
         if (!Directory.Exists(databaseDirectory))
             return 0;
@@ -37,7 +37,7 @@ internal static class JsonColdStoreTemporaryFileCleaner
 
             try
             {
-                JsonColdStoreSafeFiles.DeleteFile(databaseDirectory, file);
+                JsonColdStoreSafeFiles.DeleteFile(root ?? databaseDirectory, file);
                 deleted++;
             }
             catch (IOException)

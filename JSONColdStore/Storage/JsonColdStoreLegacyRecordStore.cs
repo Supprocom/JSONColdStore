@@ -61,7 +61,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (Compared)
         {
             ThrowIfNotAsListed(
-                GetLegacyEntityDirectoryName(descriptor), recordId, path, JsonColdStoreSafeFiles.ReadAllBytes(_options.DatabaseDirectory, path));
+                GetLegacyEntityDirectoryName(descriptor), recordId, path, JsonColdStoreSafeFiles.ReadAllBytes(_options.RootDirectory, path));
         }
 
         return path;
@@ -245,7 +245,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
 
         var recordPath = GetRecordPath(descriptor, recordId);
         if (File.Exists(recordPath))
-            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, recordPath);
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, recordPath);
     }
 
     /// <summary>Stages the removal of the record's old-layout file, with its line in the list, when it has one.</summary>
@@ -346,7 +346,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
 
         var rowsPath = GetSharedRowsPath(descriptor);
         if (File.Exists(rowsPath))
-            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, rowsPath);
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, rowsPath);
     }
 
     private static Dictionary<string, object?> CreateSharedRowEntity(

@@ -888,7 +888,7 @@ internal sealed class JsonColdStoreRecordStore
                         _ =>
                         {
                             DeleteStagedIfExists(manifest);
-                            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, manifestPath);
+                            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, manifestPath);
                             return Task.CompletedTask;
                         },
                         cancellationToken);
@@ -907,7 +907,7 @@ internal sealed class JsonColdStoreRecordStore
                         _ =>
                         {
                             PublishStagedWrite(manifest);
-                            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, manifestPath);
+                            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, manifestPath);
                             return Task.CompletedTask;
                         },
                         cancellationToken);
@@ -1044,7 +1044,7 @@ internal sealed class JsonColdStoreRecordStore
         if (RecoveryDirectoryExistsAndIsSafe("_transactions", "staged", id))
         {
             var failedDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
-                _options.DatabaseDirectory,
+                _options,
                 "_transactions",
                 "failed");
             var kept = Path.Combine(failedDirectory, id);
@@ -1052,7 +1052,7 @@ internal sealed class JsonColdStoreRecordStore
             if (!Directory.Exists(kept))
             {
                 JsonColdStoreSafeFiles.Move(
-                    _options.DatabaseDirectory,
+                    _options.RootDirectory,
                     JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "_transactions", "staged", id),
                     kept,
                     overwrite: false);
@@ -1084,11 +1084,11 @@ internal sealed class JsonColdStoreRecordStore
             if (File.Exists(stagedPath))
             {
                 var failedDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
-                    _options.DatabaseDirectory,
+                    _options,
                     "_transactions",
                     "failed");
                 JsonColdStoreSafeFiles.Move(
-                    _options.DatabaseDirectory,
+                    _options.RootDirectory,
                     stagedPath,
                     Path.Combine(failedDirectory, Path.GetFileName(stagedPath)),
                     overwrite: true);
@@ -1152,7 +1152,7 @@ internal sealed class JsonColdStoreRecordStore
             if (JsonColdStoreDirectoryWalker.IsReparsePoint(stagedPath))
                 continue;
 
-            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, stagedPath);
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, stagedPath);
             deleted++;
         }
 
@@ -1166,7 +1166,7 @@ internal sealed class JsonColdStoreRecordStore
                 continue;
             }
 
-            JsonColdStoreSafeFiles.DeleteFolder(_options.DatabaseDirectory, directory, recursive: true);
+            JsonColdStoreSafeFiles.DeleteFolder(_options.RootDirectory, directory, recursive: true);
             deleted++;
         }
 
@@ -1197,7 +1197,7 @@ internal sealed class JsonColdStoreRecordStore
             [.. manifest.TargetPathSegments]);
 
         CreateSafeTargetDirectory(manifest.TargetPathSegments);
-        JsonColdStoreSafeFiles.Move(_options.DatabaseDirectory, stagedPath, targetPath, overwrite: true);
+        JsonColdStoreSafeFiles.Move(_options.RootDirectory, stagedPath, targetPath, overwrite: true);
     }
 
     private void DeleteStagedIfExists(JsonColdStoreWriteManifest manifest)
@@ -1313,12 +1313,12 @@ internal sealed class JsonColdStoreRecordStore
     {
         if (targetPathSegments.Count <= 1)
         {
-            JsonColdStoreDirectoryGuard.CreateDirectory(_options.DatabaseDirectory);
+            JsonColdStoreDirectoryGuard.CreateDirectory(_options);
             return;
         }
 
         JsonColdStoreDirectoryGuard.CreateDirectory(
-            _options.DatabaseDirectory,
+            _options,
             [.. targetPathSegments.Take(targetPathSegments.Count - 1)]);
     }
 
@@ -1376,7 +1376,7 @@ internal sealed class JsonColdStoreRecordStore
     private void MoveManifestToFailed(string manifestPath)
     {
         var failedDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
-            _options.DatabaseDirectory,
+            _options,
             "_transactions",
             "failed");
 
@@ -1385,7 +1385,7 @@ internal sealed class JsonColdStoreRecordStore
             failedPath,
             "The failed manifest target cannot be a reparse point.");
         KeepStagedPayload(manifestPath, failedDirectory);
-        JsonColdStoreSafeFiles.Move(_options.DatabaseDirectory, manifestPath, failedPath, overwrite: true);
+        JsonColdStoreSafeFiles.Move(_options.RootDirectory, manifestPath, failedPath, overwrite: true);
     }
 
     // The staged payload has the manifest's name. Left in staged/ without its manifest, the cleanup would delete it,
@@ -1402,7 +1402,7 @@ internal sealed class JsonColdStoreRecordStore
             "staged",
             name);
         if (File.Exists(stagedPath) && !JsonColdStoreDirectoryWalker.IsReparsePoint(stagedPath))
-            JsonColdStoreSafeFiles.Move(_options.DatabaseDirectory, stagedPath, Path.Combine(failedDirectory, name), overwrite: true);
+            JsonColdStoreSafeFiles.Move(_options.RootDirectory, stagedPath, Path.Combine(failedDirectory, name), overwrite: true);
     }
 
     private void QuarantineRecordPath(string recordPath, bool keepOriginal = false)
@@ -1414,14 +1414,14 @@ internal sealed class JsonColdStoreRecordStore
             return;
 
         var quarantineDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
-            _options.DatabaseDirectory,
+            _options,
             "_quarantine",
             "records");
 
         var quarantinedAt = DateTimeOffset.UtcNow;
         var quarantinePath = GetQuarantinePath(quarantineDirectory, recordPath, quarantinedAt);
         // Only a file of the store is moved or copied, never one behind a link.
-        var root = _options.DatabaseDirectory;
+        var root = _options.RootDirectory;
         if (keepOriginal)
         {
             using var source = JsonColdStoreSafeFiles.OpenRead(root, recordPath);
@@ -1457,7 +1457,7 @@ internal sealed class JsonColdStoreRecordStore
         // Written before the file is moved, so that there is never a kept file without its name.
         var notePath = Path.Combine(quarantineDirectory, shortName + QuarantineNoteExtension);
         JsonColdStoreAtomicFileWriter.Replace(
-            _options.DatabaseDirectory,
+            _options.RootDirectory,
             notePath,
             System.Text.Encoding.UTF8.GetBytes(
                 Path.GetRelativePath(Path.GetFullPath(_options.DatabaseDirectory), recordPath)
@@ -1475,10 +1475,10 @@ internal sealed class JsonColdStoreRecordStore
         {
             try
             {
-                if (JsonColdStoreSafeFiles.GetLastWriteTimeUtc(_options.DatabaseDirectory, file) < cutoff)
+                if (JsonColdStoreSafeFiles.GetLastWriteTimeUtc(_options.RootDirectory, file) < cutoff)
                 {
-                    JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, file);
-                    JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, Path.ChangeExtension(file, QuarantineNoteExtension));
+                    JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, file);
+                    JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, Path.ChangeExtension(file, QuarantineNoteExtension));
                 }
             }
             catch (IOException)
@@ -1494,7 +1494,7 @@ internal sealed class JsonColdStoreRecordStore
     {
         // A folder of that name is left. A link to one is refused by the deletion.
         if (!JsonColdStoreFileSystem.DirectoryExists(path) || JsonColdStoreFileSystem.IsReparsePoint(path))
-            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, path);
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, path);
     }
 }
 

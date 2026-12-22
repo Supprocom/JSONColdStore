@@ -16,8 +16,7 @@ internal static class JsonColdStoreAtomicFileWriter
         return JsonColdStoreRetryPolicy.ExecuteAsync(
             options.FlushRetry,
             token => WriteResolvedPathAsync(
-                options.DatabaseDirectory,
-                segments,
+                options.RootDirectory,
                 targetPath,
                 data,
                 options.FsyncOnWrite,
@@ -38,7 +37,6 @@ internal static class JsonColdStoreAtomicFileWriter
         var targetPath = ResolvePath(databaseDirectory, segments);
         await WriteResolvedPathAsync(
             databaseDirectory,
-            segments,
             targetPath,
             data,
             fsync,
@@ -46,15 +44,15 @@ internal static class JsonColdStoreAtomicFileWriter
     }
 
     private static async Task WriteResolvedPathAsync(
-        string databaseDirectory,
-        IReadOnlyList<string> pathSegments,
+        string root,
         string targetPath,
         ReadOnlyMemory<byte> data,
         bool fsync,
         CancellationToken cancellationToken,
         DateTime? lastWriteTimeUtc = null)
     {
-        CreateSafeTargetDirectory(databaseDirectory, pathSegments);
+        _ = JsonColdStoreDirectoryGuard.CreateDatabaseRoot(root, ownerOnly: false);
+        JsonColdStoreSafeFiles.CreateFolder(root, Path.GetDirectoryName(targetPath)!);
 
         // A record file name can already be close to the 255 characters a name may have, so the suffix
         // does not always fit behind it. Both forms end in it, which the cleanup looks for.
@@ -65,7 +63,7 @@ internal static class JsonColdStoreAtomicFileWriter
                 : Path.Combine(Path.GetDirectoryName(targetPath)!, suffix);
         try
         {
-            await using (var stream = JsonColdStoreSafeFiles.CreateNew(databaseDirectory, tempPath))
+            await using (var stream = JsonColdStoreSafeFiles.CreateNew(root, tempPath))
             {
                 await stream.WriteAsync(data, cancellationToken);
                 if (fsync)
@@ -73,13 +71,13 @@ internal static class JsonColdStoreAtomicFileWriter
             }
 
             if (lastWriteTimeUtc is { } time)
-                JsonColdStoreSafeFiles.SetLastWriteTimeUtc(databaseDirectory, tempPath, time);
+                JsonColdStoreSafeFiles.SetLastWriteTimeUtc(root, tempPath, time);
 
-            JsonColdStoreSafeFiles.Move(databaseDirectory, tempPath, targetPath, overwrite: true);
+            JsonColdStoreSafeFiles.Move(root, tempPath, targetPath, overwrite: true);
         }
         catch
         {
-            TryDeleteTempFile(databaseDirectory, tempPath);
+            TryDeleteTempFile(root, tempPath);
             throw;
         }
     }
@@ -119,21 +117,6 @@ internal static class JsonColdStoreAtomicFileWriter
             throw new ArgumentException("At least one target path segment is required.", nameof(pathSegments));
 
         return segments;
-    }
-
-    private static void CreateSafeTargetDirectory(
-        string databaseDirectory,
-        IReadOnlyList<string> pathSegments)
-    {
-        if (pathSegments.Count == 1)
-        {
-            JsonColdStoreDirectoryGuard.CreateDirectory(databaseDirectory);
-            return;
-        }
-
-        JsonColdStoreDirectoryGuard.CreateDirectory(
-            databaseDirectory,
-            [.. pathSegments.Take(pathSegments.Count - 1)]);
     }
 
     internal static bool IsTransientWriteException(Exception exception) =>

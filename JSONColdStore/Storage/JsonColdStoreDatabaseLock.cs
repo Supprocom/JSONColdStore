@@ -40,7 +40,7 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
 
         JsonColdStoreDirectoryGuard.CreateDatabaseRoot(options);
         JsonColdStoreDirectoryGuard.CreateDirectory(
-            options.DatabaseDirectory,
+            options,
             LockDirectoryName);
 
         var lockPath = JsonColdStorePathValidator.GetSafeChildPath(
@@ -55,7 +55,7 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var stream = TryOpen(options.DatabaseDirectory, lockPath, out var busy);
+            var stream = TryOpen(options.RootDirectory, lockPath, out var busy);
             if (stream is not null)
             {
                 var lockInfo = JsonColdStoreLockInfo.Create();
@@ -68,14 +68,14 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
                     stream.Flush(flushToDisk: true);
 
                     if (OperatingSystem.IsWindows())
-                        return new JsonColdStoreDatabaseLock(stream, options.DatabaseDirectory, lockPath, null);
+                        return new JsonColdStoreDatabaseLock(stream, options.RootDirectory, lockPath, null);
 
                     // The exclusive flock also blocks readers, so the owner is
                     // published in a plain side file for lock-failure messages.
-                    if (PathNamesStream(stream, options.DatabaseDirectory, lockPath))
+                    if (PathNamesStream(stream, options.RootDirectory, lockPath))
                     {
-                        JsonColdStoreAtomicFileWriter.Replace(options.DatabaseDirectory, ownerPath, lockBytes);
-                        return new JsonColdStoreDatabaseLock(stream, options.DatabaseDirectory, lockPath, ownerPath);
+                        JsonColdStoreAtomicFileWriter.Replace(options.RootDirectory, ownerPath, lockBytes);
+                        return new JsonColdStoreDatabaseLock(stream, options.RootDirectory, lockPath, ownerPath);
                     }
 
                     // The previous holder unlinked the file after we opened it.
@@ -93,11 +93,11 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
             if (busy is DirectoryNotFoundException)
             {
                 JsonColdStoreDirectoryGuard.CreateDatabaseRoot(options);
-                JsonColdStoreDirectoryGuard.CreateDirectory(options.DatabaseDirectory, LockDirectoryName);
+                JsonColdStoreDirectoryGuard.CreateDirectory(options, LockDirectoryName);
             }
 
             if (stopwatch.Elapsed >= options.WriterLockTimeout)
-                throw CreateLockFailure(options.DatabaseDirectory, lockPath, ownerPath, busy!);
+                throw CreateLockFailure(options.RootDirectory, lockPath, ownerPath, busy!);
 
             var remaining = options.WriterLockTimeout - stopwatch.Elapsed;
             await Task.Delay(delay < remaining ? delay : remaining, cancellationToken);

@@ -12,7 +12,7 @@ internal static class JsonColdStoreFileReader
 
         return JsonColdStoreRetryPolicy.ExecuteAsync(
             options.ReadRetry,
-            token => JsonColdStoreSafeFiles.ReadAllBytesAsync(options.DatabaseDirectory, path, token),
+            token => JsonColdStoreSafeFiles.ReadAllBytesAsync(options.RootDirectory, path, token),
             IsTransientReadException,
             cancellationToken);
     }

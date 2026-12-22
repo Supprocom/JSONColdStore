@@ -593,7 +593,7 @@ internal sealed class JsonColdStoreJournal
             string? expected;
             try
             {
-                var bytes = JsonColdStoreSafeFiles.ReadAllBytes(_options.DatabaseDirectory, hashesPath);
+                var bytes = JsonColdStoreSafeFiles.ReadAllBytes(_options.RootDirectory, hashesPath);
                 // A hashes.json step that is gone leaves the old file, which a conversion under way may still have plain.
                 if (hashesLook.State != PublishState.Missing)
                     JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "hash", hashesPath);
@@ -651,7 +651,7 @@ internal sealed class JsonColdStoreJournal
     }
 
     private string Sha256Of(string path) =>
-        Convert.ToHexStringLower(SHA256.HashData(JsonColdStoreSafeFiles.ReadAllBytes(_options.DatabaseDirectory, path)));
+        Convert.ToHexStringLower(SHA256.HashData(JsonColdStoreSafeFiles.ReadAllBytes(_options.RootDirectory, path)));
 
     private void ApplyOperation(JsonColdStoreJournalOperation operation)
     {
@@ -695,9 +695,9 @@ internal sealed class JsonColdStoreJournal
                 }
 
                 _ = JsonColdStoreDirectoryGuard.CreateDirectory(
-                    _options.DatabaseDirectory,
+                    _options,
                     [.. operation.Target.Take(operation.Target.Length - 1)]);
-                JsonColdStoreSafeFiles.Move(_options.DatabaseDirectory, stagedPath, targetPath, overwrite: true);
+                JsonColdStoreSafeFiles.Move(_options.RootDirectory, stagedPath, targetPath, overwrite: true);
                 break;
 
             case DeleteAction:
@@ -714,7 +714,7 @@ internal sealed class JsonColdStoreJournal
         var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. segments]);
         // A folder of that name is left. A link to one is refused by the deletion.
         if (!JsonColdStoreFileSystem.DirectoryExists(path) || JsonColdStoreFileSystem.IsReparsePoint(path))
-            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, path);
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, path);
     }
 
     private void TryDeleteStagedDirectory(Guid journalId)
@@ -727,7 +727,7 @@ internal sealed class JsonColdStoreJournal
                 "staged",
                 journalId.ToString("N"));
             if (JsonColdStoreFileSystem.DirectoryExists(directory))
-                JsonColdStoreSafeFiles.DeleteFolder(_options.DatabaseDirectory, directory, recursive: true);
+                JsonColdStoreSafeFiles.DeleteFolder(_options.RootDirectory, directory, recursive: true);
         }
         catch (IOException)
         {

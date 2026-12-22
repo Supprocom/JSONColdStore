@@ -671,7 +671,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
         try
         {
             var header = new byte[4];
-            using var stream = JsonColdStoreSafeFiles.OpenRead(_options.DatabaseDirectory, path);
+            using var stream = JsonColdStoreSafeFiles.OpenRead(_options.RootDirectory, path);
             var read = stream.Read(header);
             return read < header.Length || !JsonColdStorePayloadCodec.IsEnvelope(header);
         }

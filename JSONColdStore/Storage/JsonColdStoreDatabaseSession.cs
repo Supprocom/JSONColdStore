@@ -103,7 +103,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
                 await catalog.ThrowIfRefusedAsync(cancellationToken);
 
             var deletedTemporaryFiles = acquireWriterLock
-                ? JsonColdStoreTemporaryFileCleaner.DeleteOrphanedAtomicTempFiles(options.DatabaseDirectory)
+                ? JsonColdStoreTemporaryFileCleaner.DeleteOrphanedAtomicTempFiles(options.DatabaseDirectory, options.RootDirectory)
                 : 0;
             var metadata = acquireWriterLock
                 ? await catalog.EnsureInitializedAsync(cancellationToken)

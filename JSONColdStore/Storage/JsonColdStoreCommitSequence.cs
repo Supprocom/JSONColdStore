@@ -41,7 +41,7 @@ internal static class JsonColdStoreCommitSequence
                     return 0;
 
                 var counter = JsonSerializer.Deserialize<JsonColdStoreCommitCounter>(
-                    JsonColdStoreSafeFiles.ReadAllBytes(options.DatabaseDirectory, path),
+                    JsonColdStoreSafeFiles.ReadAllBytes(options.RootDirectory, path),
                     CounterJsonOptions);
                 return counter?.Commits ?? 0;
             }

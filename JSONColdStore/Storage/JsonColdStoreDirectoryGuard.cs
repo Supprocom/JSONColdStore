@@ -3,16 +3,16 @@ namespace JSONColdStore.Storage;
 internal static class JsonColdStoreDirectoryGuard
 {
     internal static string CreateDirectory(
-        string databaseDirectory,
+        JsonColdStoreOptions options,
         params ReadOnlySpan<string> pathSegments)
     {
-        var root = CreateDatabaseRoot(databaseDirectory);
+        var root = CreateDatabaseRoot(options);
 
         if (pathSegments.Length == 0)
             return root;
 
         var directory = JsonColdStorePathValidator.GetSafeChildPath(root, pathSegments);
-        JsonColdStoreSafeFiles.CreateFolder(root, directory);
+        JsonColdStoreSafeFiles.CreateFolder(options.RootDirectory, directory);
         return directory;
     }
 
@@ -37,10 +37,17 @@ internal static class JsonColdStoreDirectoryGuard
     /// Creates the store's folder where it is missing. On Linux and macOS the new folder of a store with an
     /// encryption key is for its owner only, and with it all it holds. An existing folder keeps its permissions.
     /// </summary>
-    internal static string CreateDatabaseRoot(JsonColdStoreOptions options) =>
-        CreateDatabaseRoot(options.DatabaseDirectory, ownerOnly: options.Encryption is not null);
+    internal static string CreateDatabaseRoot(JsonColdStoreOptions options)
+    {
+        if (options.OuterDirectory is null)
+            return CreateDatabaseRoot(options.DatabaseDirectory, ownerOnly: options.Encryption is not null);
 
-    private static string CreateDatabaseRoot(string databaseDirectory, bool ownerOnly = false)
+        var directory = JsonColdStorePathValidator.NormalizeDatabaseDirectory(options.DatabaseDirectory);
+        JsonColdStoreSafeFiles.CreateFolder(options.OuterDirectory, directory);
+        return directory;
+    }
+
+    internal static string CreateDatabaseRoot(string databaseDirectory, bool ownerOnly)
     {
         var root = JsonColdStorePathValidator.NormalizeDatabaseDirectory(databaseDirectory);
         JsonColdStoreSafeFiles.CreateRoot(root, ownerOnly);

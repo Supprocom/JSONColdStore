@@ -88,7 +88,7 @@ internal static class JsonColdStoreOldLayout
     {
         try
         {
-            _ = new JsonColdStoreLegacyRecordStore(options).Decode(JsonColdStoreSafeFiles.ReadAllBytes(options.DatabaseDirectory, path));
+            _ = new JsonColdStoreLegacyRecordStore(options).Decode(JsonColdStoreSafeFiles.ReadAllBytes(options.RootDirectory, path));
             return true;
         }
         catch (Exception exception) when (exception is InvalidDataException or CryptographicException
@@ -103,7 +103,7 @@ internal static class JsonColdStoreOldLayout
     {
         var segments = Segments(folder);
         var bytes = JsonColdStoreHeads.ReadIfExists(
-            options.DatabaseDirectory,
+            options.RootDirectory,
             JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, segments));
         return bytes is null
             ? new Dictionary<string, string>(StringComparer.Ordinal)
@@ -121,7 +121,7 @@ internal static class JsonColdStoreOldLayout
         byte[] record;
         try
         {
-            record = new JsonColdStoreLegacyRecordStore(options).Decode(JsonColdStoreSafeFiles.ReadAllBytes(options.DatabaseDirectory, file));
+            record = new JsonColdStoreLegacyRecordStore(options).Decode(JsonColdStoreSafeFiles.ReadAllBytes(options.RootDirectory, file));
         }
         catch (Exception exception) when (exception is InvalidDataException or CryptographicException
             or InvalidOperationException)

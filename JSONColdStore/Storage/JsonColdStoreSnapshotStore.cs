@@ -24,7 +24,7 @@ internal sealed class JsonColdStoreSnapshotStore
         CancellationToken cancellationToken = default)
     {
         var snapshotRoot = JsonColdStoreDirectoryGuard.CreateDirectory(
-            _options.DatabaseDirectory,
+            _options,
             SnapshotDirectoryName);
 
         var snapshotName = DateTimeOffset.UtcNow.ToString(
@@ -33,7 +33,7 @@ internal sealed class JsonColdStoreSnapshotStore
             + "-"
             + Guid.NewGuid().ToString("N");
         var snapshotDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
-            _options.DatabaseDirectory,
+            _options,
             SnapshotDirectoryName,
             snapshotName);
 
@@ -51,7 +51,7 @@ internal sealed class JsonColdStoreSnapshotStore
                     snapshotDirectory,
                     targetSegments);
 
-                JsonColdStoreSafeFiles.CreateFolder(_options.DatabaseDirectory, Path.GetDirectoryName(targetPath)!);
+                JsonColdStoreSafeFiles.CreateFolder(_options.RootDirectory, Path.GetDirectoryName(targetPath)!);
                 await CopyFileAsync(sourceFile, targetPath, cancellationToken).ConfigureAwait(false);
                 copiedFiles++;
             }
@@ -74,8 +74,8 @@ internal sealed class JsonColdStoreSnapshotStore
         string targetPath,
         CancellationToken cancellationToken)
     {
-        await using var source = JsonColdStoreSafeFiles.OpenRead(_options.DatabaseDirectory, sourcePath);
-        await using var target = JsonColdStoreSafeFiles.CreateNew(_options.DatabaseDirectory, targetPath);
+        await using var source = JsonColdStoreSafeFiles.OpenRead(_options.RootDirectory, sourcePath);
+        await using var target = JsonColdStoreSafeFiles.CreateNew(_options.RootDirectory, targetPath);
 
         await source.CopyToAsync(target, cancellationToken).ConfigureAwait(false);
         if (_options.FsyncOnWrite)
@@ -116,7 +116,7 @@ internal sealed class JsonColdStoreSnapshotStore
                 && !JsonColdStoreDirectoryWalker.IsReparsePoint(snapshotDirectory))
             {
                 JsonColdStoreDirectoryGuard.ThrowIfContainsReparsePoint(snapshotDirectory);
-                JsonColdStoreSafeFiles.DeleteFolder(_options.DatabaseDirectory, snapshotDirectory, recursive: true);
+                JsonColdStoreSafeFiles.DeleteFolder(_options.RootDirectory, snapshotDirectory, recursive: true);
                 return true;
             }
         }

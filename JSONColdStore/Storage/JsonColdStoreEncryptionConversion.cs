@@ -84,7 +84,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         foreach (var path in EnumerateCheckedFiles(root))
         {
             // Only the start of a file that may be a plain record: the header says whether it is worth reading.
-            await using (var stream = JsonColdStoreSafeFiles.OpenRead(options.DatabaseDirectory, path))
+            await using (var stream = JsonColdStoreSafeFiles.OpenRead(options.RootDirectory, path))
             {
                 var header = new byte[64];
                 var read = await stream.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false, cancellationToken)
@@ -204,7 +204,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         // In a store that was already encrypted, a plain file is one reads refuse when encryption is required.
         var plain = !encrypt && !metadata.EncryptionPending && options.Encryption is not null
             && (rewrite || metadata.FileFormatPending)
-                ? ListPlainFiles(options.DatabaseDirectory, legacyFolders)
+                ? ListPlainFiles(options, legacyFolders)
                 : [];
         if (plain.Count > 0 && options.Encryption?.RequireEncryptedStore == true)
         {
@@ -461,7 +461,7 @@ internal sealed class JsonColdStoreEncryptionConversion
     private Dictionary<string, string> ReadHashes(string[] segments)
     {
         var path = JsonColdStorePathValidator.GetSafeChildPath(_root, segments);
-        if (JsonColdStoreHeads.ReadIfExists(_options.DatabaseDirectory, path) is not { } bytes)
+        if (JsonColdStoreHeads.ReadIfExists(_options.RootDirectory, path) is not { } bytes)
             return new Dictionary<string, string>(StringComparer.Ordinal);
 
         var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, _options, JsonColdStoreFilePath.Of(segments));
@@ -521,7 +521,7 @@ internal sealed class JsonColdStoreEncryptionConversion
                 {
                     // Without its folder no sealed name can be made: the key is left out.
                     JsonColdStoreSafeFiles.Move(
-                        _options.DatabaseDirectory, path, Path.Combine(directory, prefix + extension), overwrite: false);
+                        _options.RootDirectory, path, Path.Combine(directory, prefix + extension), overwrite: false);
                     continue;
                 }
 
@@ -533,12 +533,12 @@ internal sealed class JsonColdStoreEncryptionConversion
                 {
                     fileName = prefix + extension;
                     JsonColdStoreAtomicFileWriter.Replace(
-                        _options.DatabaseDirectory,
+                        _options.RootDirectory,
                         Path.Combine(directory, prefix + JsonColdStoreRecordStore.QuarantineNoteExtension),
                         Encoding.UTF8.GetBytes($"entities/{folder}/records/{sealedName}{extension}"));
                 }
 
-                JsonColdStoreSafeFiles.Move(_options.DatabaseDirectory, path, Path.Combine(directory, fileName), overwrite: false);
+                JsonColdStoreSafeFiles.Move(_options.RootDirectory, path, Path.Combine(directory, fileName), overwrite: false);
                 continue;
             }
 
@@ -548,10 +548,10 @@ internal sealed class JsonColdStoreEncryptionConversion
                 continue;
 
             var noted = Path.GetFileNameWithoutExtension(
-                Encoding.UTF8.GetString(JsonColdStoreSafeFiles.ReadAllBytes(_options.DatabaseDirectory, note)));
+                Encoding.UTF8.GetString(JsonColdStoreSafeFiles.ReadAllBytes(_options.RootDirectory, note)));
             if (SealedName(folder, noted) is { } renamed)
                 JsonColdStoreAtomicFileWriter.Replace(
-                    _options.DatabaseDirectory,
+                    _options.RootDirectory,
                     note,
                     Encoding.UTF8.GetBytes($"entities/{folder}/records/{renamed}{extension}"));
         }
@@ -634,7 +634,7 @@ internal sealed class JsonColdStoreEncryptionConversion
                 Path.GetRelativePath(_root, path).Split(Path.DirectorySeparatorChar),
                 replacement,
                 cancellationToken,
-                JsonColdStoreSafeFiles.GetLastWriteTimeUtc(_options.DatabaseDirectory, path)).ConfigureAwait(false);
+                JsonColdStoreSafeFiles.GetLastWriteTimeUtc(_options.RootDirectory, path)).ConfigureAwait(false);
             files++;
             Step("file");
         }
@@ -710,13 +710,13 @@ internal sealed class JsonColdStoreEncryptionConversion
                 // renamed out of the reader's sight, then deleted. A crash between leaves a folder the next walk deletes.
                 if (childName.StartsWith(ConvertingPrefix, StringComparison.Ordinal))
                 {
-                    JsonColdStoreSafeFiles.DeleteFolder(_options.DatabaseDirectory, child, recursive: true);
+                    JsonColdStoreSafeFiles.DeleteFolder(_options.RootDirectory, child, recursive: true);
                 }
                 else if (childName.StartsWith(LegacyIndexPrefix, StringComparison.Ordinal))
                 {
                     var hidden = Path.Combine(directory, ConvertingPrefix + Guid.NewGuid().ToString("N"));
-                    JsonColdStoreSafeFiles.Move(_options.DatabaseDirectory, child, hidden, overwrite: false);
-                    JsonColdStoreSafeFiles.DeleteFolder(_options.DatabaseDirectory, hidden, recursive: true);
+                    JsonColdStoreSafeFiles.Move(_options.RootDirectory, child, hidden, overwrite: false);
+                    JsonColdStoreSafeFiles.DeleteFolder(_options.RootDirectory, hidden, recursive: true);
                 }
             }
 
@@ -727,7 +727,7 @@ internal sealed class JsonColdStoreEncryptionConversion
                 if (fileName.StartsWith(LegacyIndexPrefix, StringComparison.Ordinal))
                 {
                     // Its keys are values from the records. Without it the reader falls back to the records.
-                    JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, file);
+                    JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, file);
                     continue;
                 }
 
@@ -800,6 +800,7 @@ internal sealed class JsonColdStoreEncryptionConversion
                 : _options.Encryption with { RequireEncryptedStore = false },
             MinimumFileFormat = 1,
             TakesFilesAsTheyAre = false,
+            OuterDirectory = _options.RootDirectory,
         };
         foreach (var snapshot in Directory.EnumerateDirectories(snapshotsDirectory).Order(StringComparer.Ordinal))
         {
@@ -888,10 +889,10 @@ internal sealed class JsonColdStoreEncryptionConversion
     }
 
     // The files a conversion would take in that are not encrypted, in the store and in its snapshots.
-    private static List<string> ListPlainFiles(string directory, IReadOnlyCollection<string>? legacyFolders)
+    private static List<string> ListPlainFiles(JsonColdStoreOptions options, IReadOnlyCollection<string>? legacyFolders)
     {
         var plain = new List<string>();
-        var root = JsonColdStorePathValidator.GetSafeChildPath(directory);
+        var root = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory);
         List<string> stores = [root];
         var snapshots = Path.Combine(root, "_snapshots");
         if (Exists(snapshots))
@@ -908,7 +909,7 @@ internal sealed class JsonColdStoreEncryptionConversion
             }
 
             plain.AddRange(files.Where(file => Exists(file)
-                && !JsonColdStorePayloadCodec.IsEncryptedEnvelope(JsonColdStoreSafeFiles.ReadAllBytes(root, file))));
+                && !JsonColdStorePayloadCodec.IsEncryptedEnvelope(JsonColdStoreSafeFiles.ReadAllBytes(options.RootDirectory, file))));
             foreach (var folder in legacyFolders ?? [])
             {
                 var legacy = Path.Combine(store, folder);
@@ -917,7 +918,7 @@ internal sealed class JsonColdStoreEncryptionConversion
 
                 plain.AddRange(Directory.EnumerateFiles(legacy, "*.json")
                     .Where(file => !Path.GetFileName(file).StartsWith('_')
-                        && !JsonColdStoreLegacyRecordStore.IsEncrypted(JsonColdStoreSafeFiles.ReadAllBytes(root, file))));
+                        && !JsonColdStoreLegacyRecordStore.IsEncrypted(JsonColdStoreSafeFiles.ReadAllBytes(options.RootDirectory, file))));
             }
         }
 

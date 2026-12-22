@@ -78,13 +78,13 @@ internal sealed class JsonColdStoreEventLog
         var fileName = DateTimeOffset.UtcNow.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".jsonl";
         var line = CreateLine(entry, fileName);
         var eventsDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
-            _options.DatabaseDirectory,
+            _options,
             "_events");
 
         var eventFile = JsonColdStorePathValidator.GetSafeChildPath(
             eventsDirectory,
             fileName);
-        await using (var stream = JsonColdStoreSafeFiles.OpenOrCreate(_options.DatabaseDirectory, eventFile, exclusive: false))
+        await using (var stream = JsonColdStoreSafeFiles.OpenOrCreate(_options.RootDirectory, eventFile, exclusive: false))
         {
             // The stream is at the end; the writer adds the byte order mark only to a file that is still empty.
             await using var writer = new StreamWriter(stream, Encoding.UTF8);
@@ -162,8 +162,8 @@ internal sealed class JsonColdStoreEventLog
         {
             try
             {
-                if (JsonColdStoreSafeFiles.GetLastWriteTimeUtc(_options.DatabaseDirectory, file) < cutoff)
-                    JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, file);
+                if (JsonColdStoreSafeFiles.GetLastWriteTimeUtc(_options.RootDirectory, file) < cutoff)
+                    JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, file);
             }
             catch (IOException)
             {
