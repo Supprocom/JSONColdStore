@@ -2187,7 +2187,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public async Task SaveChangesAllowsReplacingSameLegacyUniqueIndexRecord()
+    public async Task SaveChangesRefusesAddingAndAllowsUpdatingSameLegacyUniqueIndexRecord()
     {
         var directory = TestDirectory("savechanges-legacy-unique-same-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<UniqueWritableDbContext>();
@@ -2207,14 +2207,37 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             "legacy-same-record",
             [id.ToString()]);
 
+        var legacyFile = Path.Combine(directory, nameof(WritableEntity), $"{id}.json");
+        var before = await File.ReadAllBytesAsync(legacyFile);
+        var changed = new WritableEntity
+        {
+            Id = id,
+            Value = "legacy-same-record",
+            Score = 2,
+        };
+
+        // As for a record in the current layout: an Add never replaces a stored record.
         using (var context = new UniqueWritableDbContext(builder.Options))
         {
-            context.Entities.Add(new WritableEntity
-            {
-                Id = id,
-                Value = "legacy-same-record",
-                Score = 2,
-            });
+            context.Entities.Add(changed);
+
+            var exception = Assert.Throws<DbUpdateException>(() => context.SaveChanges());
+
+            Assert.Contains("already contains a record with the added entity's key", exception.Message, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(before, await File.ReadAllBytesAsync(legacyFile));
+        using (var context = new UniqueWritableDbContext(builder.Options))
+        {
+            var kept = await context.Database.ReadJsonColdStoreAsync<WritableEntity>(id);
+
+            Assert.NotNull(kept);
+            Assert.Equal(1, kept.Score);
+        }
+
+        using (var context = new UniqueWritableDbContext(builder.Options))
+        {
+            context.Entities.Update(changed);
 
             Assert.Equal(1, context.SaveChanges());
         }
@@ -2224,7 +2247,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
 
         Assert.NotNull(read);
         Assert.Equal(2, read.Score);
-        Assert.False(File.Exists(Path.Combine(directory, nameof(WritableEntity), $"{id}.json")));
+        Assert.False(File.Exists(legacyFile));
     }
 
     [Fact]
