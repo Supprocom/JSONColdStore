@@ -137,7 +137,8 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
             DateTime.UnixEpoch.Ticks + Random.Shared.NextInt64(1, TimeSpan.TicksPerDay * 365),
             DateTimeKind.Utc);
         File.SetLastWriteTimeUtc(stream.SafeFileHandle, stamp);
-        return File.Exists(lockPath) && File.GetLastWriteTimeUtc(lockPath) == stamp;
+        // A look that fails is thrown: answered "no", the caller would open the file again and again without a timeout.
+        return JsonColdStoreFileSystem.FileExists(lockPath) && File.GetLastWriteTimeUtc(lockPath) == stamp;
     }
 
     public void Dispose()
@@ -173,8 +174,6 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
     {
         try
         {
-            if (!File.Exists(lockPath))
-                return null;
             if (JsonColdStoreDirectoryWalker.IsReparsePoint(lockPath))
                 return null;
 
@@ -206,8 +205,8 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
     {
         try
         {
-            if (File.Exists(lockPath))
-                File.Delete(lockPath);
+            // Deleting a file that isn't there does nothing, so it isn't looked for first.
+            File.Delete(lockPath);
         }
         catch (IOException)
         {

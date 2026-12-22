@@ -7,26 +7,15 @@ internal static class JsonColdStoreFileGuard
         FileAttributes attributes;
         try
         {
-            attributes = File.GetAttributes(path);
+            var found = JsonColdStoreFileSystem.TryGetAttributes(path);
+            if (found is null)
+                return;
+
+            attributes = found.Value;
         }
-        catch (FileNotFoundException)
+        catch (IOException exception)
         {
-            return;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return;
-        }
-        catch (Exception exception) when (exception is PathTooLongException or ArgumentException or NotSupportedException)
-        {
-            // A name that is too long is not there, and no link either.
-            return;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            throw new JsonColdStoreUnsafePathException(
-                $"{message} JSONColdStore cannot look at '{path}': {exception.Message}",
-                exception);
+            throw new JsonColdStoreUnsafePathException($"{message} {exception.Message}", exception);
         }
 
         if ((attributes & FileAttributes.ReparsePoint) != 0)
