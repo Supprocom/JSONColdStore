@@ -1,4 +1,3 @@
-using System.Numerics;
 using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
@@ -10,24 +9,9 @@ public readonly struct RtGetOnly
     public int V { get; }
 }
 
-public struct RtFields
-{
-    public int V;
-}
-
 public struct RtReadable
 {
     public int V { get; set; }
-}
-
-public class RtBase
-{
-    public int X { get; set; }
-}
-
-public class RtDerived : RtBase
-{
-    public int Y { get; set; }
 }
 
 public class RtHolder<T>
@@ -68,33 +52,6 @@ public sealed class JsonColdStoreValueRoundTripTests
             directory);
     }
 
-    private static async Task AssertRefused<T>(T value, string propertyName) where T : notnull
-    {
-        var (options, directory) = Store();
-        await using (var context = new RtDb<RtHolder<T>>(options))
-        {
-            await context.Database.EnsureCreatedAsync();
-            context.Add(new RtHolder<T> { Id = 1, P = value });
-            var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
-            Assert.Contains("Nothing was saved", ex.Message);
-            Assert.Contains("'P'", ex.Message);
-            Assert.Contains(typeof(T).FullName!, ex.Message);
-        }
-
-        await using var read = new RtDb<RtHolder<T>>(options);
-        Assert.Empty(read.Set<RtHolder<T>>().AsNoTracking().ToList());
-        Assert.Empty(Directory.EnumerateFiles(directory, "1.json", SearchOption.AllDirectories));
-        _ = propertyName;
-    }
-
-    [Fact(Skip = "The comparison of values is step 2")] public Task ABigIntegerIsRefusedAtSave() => AssertRefused(new BigInteger(12345678901234567L) * 1000, "P");
-
-    [Fact(Skip = "The comparison of values is step 2")] public Task AStructWithOnlyAGetOnlyPropertyIsRefusedAtSave() => AssertRefused(new RtGetOnly(7), "P");
-
-    [Fact(Skip = "The comparison of values is step 2")] public Task AStructWithFieldsIsRefusedAtSave() => AssertRefused(new RtFields { V = 7 }, "P");
-
-    [Fact(Skip = "The comparison of values is step 2")] public Task ADerivedValueInABaseTypedPropertyIsRefusedAtSave() => AssertRefused<RtBase>(new RtDerived { X = 1, Y = 2 }, "P");
-
     [Fact]
     public async Task AValueThatReadsBackEqualIsStored()
     {
@@ -123,33 +80,6 @@ public sealed class JsonColdStoreValueRoundTripTests
 
         await using var read = new RtDb<RtHolder<RtGetOnly>>(options);
         Assert.Equal(0, read.Set<RtHolder<RtGetOnly>>().AsNoTracking().Single().P.V);
-    }
-
-    [Fact(Skip = "The comparison of values is step 2")]
-    public async Task AFileWhoseValueWouldNotComeBackIsNotReadAndTheFileIsNotOverwritten()
-    {
-        var (options, directory) = Store();
-        await using (var context = new RtDb<RtHolder<RtGetOnly>>(options))
-        {
-            await context.Database.EnsureCreatedAsync();
-            context.Add(new RtHolder<RtGetOnly> { Id = 1 });
-            await context.SaveChangesAsync();
-        }
-
-        // An old store: the file holds {"V":7}, which a get-only struct cannot be read back from.
-        var file = Directory.EnumerateFiles(directory, "1.json", SearchOption.AllDirectories).Single();
-        var text = File.ReadAllText(file).Replace("\"V\": 0", "\"V\": 7", StringComparison.Ordinal);
-        Assert.Contains("\"V\": 7", text);
-        File.WriteAllText(file, text);
-
-        await using (var context = new RtDb<RtHolder<RtGetOnly>>(options))
-        {
-            var ex = Assert.Throws<InvalidDataException>(() => context.Set<RtHolder<RtGetOnly>>().ToList());
-            Assert.Contains("'P'", ex.Message);
-            Assert.Contains("Nothing was changed", ex.Message);
-        }
-
-        Assert.Equal(text, File.ReadAllText(file));
     }
 
     [Fact]
@@ -193,5 +123,82 @@ public sealed class JsonColdStoreValueRoundTripTests
         var row = read.Set<RtHolder<int>>().AsNoTracking().Single();
         Assert.Equal(5, row.P);
         Assert.Equal("o", row.Other);
+    }
+
+    public class RtLists
+    {
+        public int Id { get; set; }
+
+        public List<string> L { get; set; } = [];
+
+        public string[] A { get; set; } = [];
+
+        public Dictionary<string, string> D { get; set; } = new();
+
+        public char C { get; set; } = 'a';
+    }
+
+    public class RtAddress
+    {
+        public string City { get; set; } = "";
+    }
+
+    public class RtWithComplex
+    {
+        public int Id { get; set; }
+
+        public RtAddress Home { get; set; } = new();
+    }
+
+    [Fact]
+    public async Task HalfACharacterIsRefusedInsideListsArraysDictionariesAndChars()
+    {
+        var bad = "a\uD800b";
+        foreach (var make in new Func<RtLists>[]
+                 {
+                     () => new RtLists { Id = 1, L = ["ok", bad] },
+                     () => new RtLists { Id = 1, A = [bad] },
+                     () => new RtLists { Id = 1, D = new Dictionary<string, string> { [bad] = "v" } },
+                     () => new RtLists { Id = 1, D = new Dictionary<string, string> { ["k"] = bad } },
+                     () => new RtLists { Id = 1, C = '\uD800' },
+                 })
+        {
+            var (options, _) = Store();
+            await using var context = new RtDb<RtLists>(options);
+            await context.Database.EnsureCreatedAsync();
+            context.Add(make());
+            var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
+            Assert.Contains("Nothing was saved", ex.Message);
+        }
+
+        var (okOptions, _) = Store();
+        await using var ok = new RtDb<RtLists>(okOptions);
+        await ok.Database.EnsureCreatedAsync();
+        ok.Add(new RtLists { Id = 1, L = ["\uD83D\uDE00"], C = 'x' });
+        await ok.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task HalfACharacterIsRefusedInsideAComplexProperty()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "jcs-rt-" + Guid.NewGuid().ToString("N"));
+        var options = new DbContextOptionsBuilder<ComplexDb>()
+            .UseJsonColdStoreDatabase(directory)
+            .Options;
+        await using var context = new ComplexDb(options);
+        await context.Database.EnsureCreatedAsync();
+        context.Add(new RtWithComplex { Id = 1, Home = new RtAddress { City = "a\uD800" } });
+        var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
+        Assert.Contains("'Home'", ex.Message);
+        Assert.Contains("Nothing was saved", ex.Message);
+    }
+
+    private sealed class ComplexDb(DbContextOptions<ComplexDb> options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<RtWithComplex>().Property(x => x.Id).ValueGeneratedNever();
+            modelBuilder.Entity<RtWithComplex>().ComplexProperty(x => x.Home);
+        }
     }
 }
