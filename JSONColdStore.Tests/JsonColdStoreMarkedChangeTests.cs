@@ -60,6 +60,12 @@ public sealed class JsonColdStoreMarkedChangeTests
             n.History.Add(new Details { Text = "b" });
             c.Entry(n).Property(x => x.History).IsModified = true;
         }, true),
+        ["an element of a list replaced"] = ((c, n) => n.History[0] = new Details { Text = "b" }, false),
+        ["an element of a list replaced, marked"] = ((c, n) =>
+        {
+            n.History[0] = new Details { Text = "b" };
+            c.Entry(n).Property(x => x.History).IsModified = true;
+        }, true),
         ["a new list"] = ((c, n) =>
         {
             n.History[0].Text = "b";
