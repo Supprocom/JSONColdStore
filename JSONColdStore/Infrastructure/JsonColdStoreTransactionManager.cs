@@ -291,13 +291,35 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         var operationsByRecord = new Dictionary<string, JsonColdStoreTransactionalOperation>(
             StringComparer.Ordinal);
 
+        // A record whose first operation in this transaction is an insert must not exist in the store at
+        // commit, whatever later saves in the transaction do to it. A record the transaction first deletes
+        // may be added back.
+        var insertedFirst = new HashSet<string>(StringComparer.Ordinal);
+
         foreach (var batch in _batches)
         {
             foreach (var operation in batch.Operations)
             {
                 var key = operation.Descriptor.EntityName + "\u001F" + operation.RecordId;
+                var pending = operationsByRecord.GetValueOrDefault(key);
+                if (operation is JsonColdStoreTransactionalWrite { IsInsert: true })
+                {
+                    // A second Add of a record the transaction already holds would replace the first.
+                    if (pending is JsonColdStoreTransactionalWrite)
+                        throw JsonColdStoreEntityRecordStore.DuplicateKey(operation.Descriptor, entry: null);
+
+                    if (pending is null)
+                        insertedFirst.Add(key);
+                }
+
                 operationsByRecord[key] = operation;
             }
+        }
+
+        foreach (var key in operationsByRecord.Keys.ToArray())
+        {
+            if (operationsByRecord[key] is JsonColdStoreTransactionalWrite write)
+                operationsByRecord[key] = write with { IsInsert = insertedFirst.Contains(key) };
         }
 
         return operationsByRecord.Values
@@ -321,6 +343,16 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                 StringComparer.Ordinal);
 
         EnsureNoDuplicateUniqueIndexValues(writes);
+
+        foreach (var write in writes)
+        {
+            if (write.IsInsert && entityStore.RecordExists(write.Descriptor, write.RecordId))
+                throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, entry: null);
+        }
+
+        await entityStore.CheckIndexDocumentsAsync(
+            operations.Select(operation => operation.Descriptor),
+            cancellationToken).ConfigureAwait(false);
 
         foreach (var write in writes)
         {
@@ -411,7 +443,8 @@ internal sealed record JsonColdStoreTransactionalWrite(
     JsonColdStoreEntityDescriptor Descriptor,
     string RecordId,
     byte[] Payload,
-    IReadOnlyList<JsonColdStoreTransactionalIndexValue> IndexValues)
+    IReadOnlyList<JsonColdStoreTransactionalIndexValue> IndexValues,
+    bool IsInsert)
     : JsonColdStoreTransactionalOperation(Descriptor, RecordId);
 
 internal sealed record JsonColdStoreTransactionalDelete(

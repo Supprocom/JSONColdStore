@@ -144,6 +144,15 @@ internal sealed class JsonColdStoreIndexStore
             return new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
 
         var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
+        // With RequireEncryptedStore a plain index file is not one the store wrote. Rebuild replaces it unread.
+        if (_options.Encryption?.RequireEncryptedStore == true
+            && !JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
+        {
+            throw new InvalidOperationException(
+                $"The JSONColdStore index file '{path}' is not encrypted, and the store requires encrypted payloads. "
+                + "It was not used. Rebuild the JSONColdStore indexes to replace it.");
+        }
+
         var json = DecodeDocument(bytes);
         var document = JsonSerializer.Deserialize<JsonColdStoreIndexDocument>(
             json,

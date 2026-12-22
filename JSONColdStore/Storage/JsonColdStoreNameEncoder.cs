@@ -8,6 +8,11 @@ internal static class JsonColdStoreNameEncoder
         encoderShouldEmitUTF8Identifier: false,
         throwOnInvalidBytes: true);
 
+    // The longest file name the file systems take: NAME_MAX on Linux and macOS, one path component on Windows.
+    internal const int MaxFileNameLength = 255;
+
+    internal static int GetRecordFileNameLength(string recordId) => EncodePathSegment(recordId).Length + ".jcs".Length;
+
     internal static string EncodePathSegment(string value)
     {
         if (string.IsNullOrWhiteSpace(value))

@@ -4,6 +4,7 @@ using System.Linq.Expressions;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
@@ -18,7 +19,7 @@ internal sealed class JsonColdStoreEntityRecordStore
     private static readonly JsonSerializerOptions EntityReadJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
-        Converters = { new JsonStringEnumConverter(), new NullableGuidConverter() },
+        Converters = { new JsonStringEnumConverter(), new NullableGuidConverter(), new JsonColdStoreDateTimeText.Converter() },
     };
 
     private readonly JsonColdStoreDatabaseSession _session;
@@ -1302,6 +1303,60 @@ internal sealed class JsonColdStoreEntityRecordStore
     private static bool IsIgnoredRecord(string recordId, IReadOnlySet<string>? ignoredRecordIds) =>
         ignoredRecordIds?.Contains(recordId) == true;
 
+    internal bool RecordExists(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
+        _session.Records.RecordExists(descriptor.EntityName, recordId);
+
+    internal static DbUpdateException DuplicateKey(
+        JsonColdStoreEntityDescriptor descriptor,
+        IUpdateEntry? entry) =>
+        SaveFailure(
+            $"The JSONColdStore entity '{descriptor.EntityName}' already contains a record with the added entity's key.",
+            entry);
+
+    internal static void ThrowIfKeyTooLong(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        IUpdateEntry entry)
+    {
+        var length = JsonColdStoreNameEncoder.GetRecordFileNameLength(recordId);
+        if (length <= JsonColdStoreNameEncoder.MaxFileNameLength)
+            return;
+
+        throw SaveFailure(
+            $"The key of the JSONColdStore entity '{descriptor.EntityName}' is too long: the record's file name would "
+            + $"have {length} characters, and at most {JsonColdStoreNameEncoder.MaxFileNameLength} are possible. "
+            + "Nothing was saved.",
+            entry);
+    }
+
+    private static DbUpdateException SaveFailure(string message, IUpdateEntry? entry) =>
+        entry is null
+            ? new DbUpdateException(message)
+            : new DbUpdateException(message, [entry]);
+
+    /// <summary>
+    /// With RequireEncryptedStore, reads every index a save will touch before the save changes anything: a save
+    /// is not one step here, and an index that is refused halfway would leave the record written.
+    /// </summary>
+    internal async Task CheckIndexDocumentsAsync(
+        IEnumerable<JsonColdStoreEntityDescriptor> descriptors,
+        CancellationToken cancellationToken)
+    {
+        if (_session.Options.Encryption?.RequireEncryptedStore != true)
+            return;
+
+        foreach (var descriptor in descriptors.Distinct())
+        {
+            foreach (var index in descriptor.Indexes)
+            {
+                _ = await _indexStore.ReadBucketsAsync(
+                    descriptor.EntityName,
+                    index.StorageName,
+                    cancellationToken);
+            }
+        }
+    }
+
     private static void ThrowUniqueIndexConflict(
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreIndexDescriptor index)
@@ -1518,7 +1573,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             if (targetType == typeof(DateTime))
             {
                 return value.ValueKind == JsonValueKind.String
-                    ? value.GetDateTime()
+                    ? JsonColdStoreDateTimeText.GetDateTime(value)
                     : JsonSerializer.Deserialize<DateTime>(value.GetRawText(), EntityReadJsonOptions);
             }
             if (targetType == typeof(DateTimeOffset))

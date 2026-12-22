@@ -41,6 +41,7 @@ internal sealed class JsonColdStoreRecordStore
         CancellationToken cancellationToken = default)
     {
         RequireStorageMutations();
+        ThrowIfRecordNameTooLong(entityName, recordId);
 
         var recordPath = GetRecordPathSegments(entityName, recordId);
         var payload = JsonColdStorePayloadCodec.Encode(utf8Json.Span, _writeOptions);
@@ -83,8 +84,10 @@ internal sealed class JsonColdStoreRecordStore
         CancellationToken cancellationToken = default)
     {
         RequireStorageMutations();
+        ThrowIfRecordNameTooLong(entityName, recordId);
 
         var recordPath = GetRecordPathSegments(entityName, recordId);
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, recordPath);
         var manifest = JsonColdStoreWriteManifest.CreateDelete(recordPath);
         var manifestPath = GetPendingManifestPathSegments(manifest.ManifestId);
         var manifestBytes = EncodeManifest(manifest);
@@ -449,6 +452,21 @@ internal sealed class JsonColdStoreRecordStore
                 continue;
             }
 
+            // A save that names a file the file system can't hold can never be applied; kept pending, it would
+            // stop every later opening.
+            if (HasNameTooLong(manifest.TargetPathSegments)
+                || (manifest.StagedPathSegments is not null && HasNameTooLong(manifest.StagedPathSegments)))
+            {
+                await SetAsideTooLongAsync(manifestPath, manifest, cancellationToken);
+                failed++;
+                continue;
+            }
+
+            // Nothing a manifest names is moved, written or deleted through a link.
+            JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.TargetPathSegments);
+            if (manifest.StagedPathSegments is not null)
+                JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.StagedPathSegments);
+
             var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
                 _options.DatabaseDirectory,
                 [.. manifest.TargetPathSegments]);
@@ -534,6 +552,49 @@ internal sealed class JsonColdStoreRecordStore
         return new JsonColdStoreRecoveryResult(completed, failed, deletedOrphanedStagedWrites);
     }
 
+    private static bool HasNameTooLong(IEnumerable<string> pathSegments) =>
+        pathSegments.Any(segment => segment.Length > JsonColdStoreNameEncoder.MaxFileNameLength);
+
+    private async Task SetAsideTooLongAsync(
+        string manifestPath,
+        JsonColdStoreWriteManifest manifest,
+        CancellationToken cancellationToken)
+    {
+        // The staged payload is moved beside the manifest: left in staged/, the cleanup would delete it.
+        if (manifest.StagedPathSegments is { } staged && !HasNameTooLong(staged))
+        {
+            JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, staged);
+            var stagedPath = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. staged]);
+            JsonColdStoreFileGuard.ThrowIfReparsePoint(stagedPath, "The staged payload cannot be a reparse point.");
+            if (File.Exists(stagedPath))
+            {
+                var failedDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
+                    _options.DatabaseDirectory,
+                    "_transactions",
+                    "failed");
+                File.Move(stagedPath, Path.Combine(failedDirectory, Path.GetFileName(stagedPath)), overwrite: true);
+            }
+        }
+
+        await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+        // Written also with the event log off: nothing else tells that a save was set aside.
+        await _eventLog.AppendAsync(
+            "manifest.failed",
+            manifestId: manifest.ManifestId,
+            detail: "name-too-long",
+            cancellationToken: cancellationToken,
+            evenIfDisabled: true);
+    }
+
+    private static void ThrowIfRecordNameTooLong(string entityName, string recordId)
+    {
+        if (JsonColdStoreNameEncoder.GetRecordFileNameLength(recordId) > JsonColdStoreNameEncoder.MaxFileNameLength)
+        {
+            throw new InvalidOperationException(
+                $"The key of the JSONColdStore entity '{entityName}' is too long for a record file name.");
+        }
+    }
+
     private HashSet<Guid> ReadPendingManifestIds()
     {
         if (!RecoveryDirectoryExistsAndIsSafe("_transactions", "pending"))
@@ -608,6 +669,8 @@ internal sealed class JsonColdStoreRecordStore
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             targetPath,
             "The target record cannot be a reparse point.");
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.StagedPathSegments);
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.TargetPathSegments);
 
         CreateSafeTargetDirectory(manifest.TargetPathSegments);
         File.Move(stagedPath, targetPath, overwrite: true);

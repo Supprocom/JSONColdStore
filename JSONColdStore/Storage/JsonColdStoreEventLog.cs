@@ -30,9 +30,10 @@ internal sealed class JsonColdStoreEventLog
         string? recordId = null,
         Guid? manifestId = null,
         string? detail = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool evenIfDisabled = false)
     {
-        if (!_options.EventLog.Enabled)
+        if (!_options.EventLog.Enabled && !evenIfDisabled)
             return;
 
         try

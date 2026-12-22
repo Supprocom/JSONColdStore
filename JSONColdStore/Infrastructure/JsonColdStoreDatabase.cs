@@ -96,6 +96,12 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 modelDescriptor));
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
+        EnsureInsertedKeysAreNew(pendingChanges, entityStore);
+        await entityStore.CheckIndexDocumentsAsync(
+            entries
+                .Where(entry => entry.EntityState is EntityState.Added or EntityState.Modified or EntityState.Deleted)
+                .Select(entry => modelDescriptor.FindEntity(entry.EntityType)),
+            cancellationToken);
         await ValidatePendingUniqueIndexesAsync(
             pendingChanges,
             entityStore,
@@ -156,6 +162,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             var entity = entry.ToEntityEntry().Entity;
             var descriptor = modelDescriptor.FindEntity(entry.EntityType);
             var recordId = descriptor.CreateRecordIdFromEntity(entity, entry);
+            JsonColdStoreEntityRecordStore.ThrowIfKeyTooLong(descriptor, recordId, entry);
 
             if (entry.EntityState == EntityState.Deleted)
             {
@@ -177,7 +184,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 descriptor,
                 recordId,
                 payload,
-                indexValues));
+                indexValues,
+                IsInsert: entry.EntityState == EntityState.Added));
         }
 
         return new JsonColdStoreTransactionalSaveBatch(modelDescriptor, operations);
@@ -198,6 +206,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             var entity = entry.ToEntityEntry().Entity;
             var descriptor = modelDescriptor.FindEntity(entry.EntityType);
             var recordId = descriptor.CreateRecordIdFromEntity(entity, entry);
+            JsonColdStoreEntityRecordStore.ThrowIfKeyTooLong(descriptor, recordId, entry);
 
             if (entry.EntityState == EntityState.Deleted)
             {
@@ -220,6 +229,32 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         }
 
         return new JsonColdStorePendingChanges(writes, deletedRecordIdsByEntity);
+    }
+
+    // An Added entry is an insert: a record already stored under its key, or a second Added entry with that key,
+    // makes the save fail instead of replacing a record. A record this save deletes may be added back.
+    private static void EnsureInsertedKeysAreNew(
+        JsonColdStorePendingChanges pendingChanges,
+        JsonColdStoreEntityRecordStore entityStore)
+    {
+        var inserted = new HashSet<(string, string)>();
+        foreach (var write in pendingChanges.Writes)
+        {
+            if (write.Entry.EntityState != EntityState.Added)
+                continue;
+
+            if (!inserted.Add((write.Descriptor.EntityName, write.RecordId)))
+                throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, write.Entry);
+
+            if (pendingChanges.DeletedRecordIdsByEntity.TryGetValue(write.Descriptor.EntityName, out var deleted)
+                && deleted.Contains(write.RecordId))
+            {
+                continue;
+            }
+
+            if (entityStore.RecordExists(write.Descriptor, write.RecordId))
+                throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, write.Entry);
+        }
     }
 
     private static async Task ValidatePendingUniqueIndexesAsync(
