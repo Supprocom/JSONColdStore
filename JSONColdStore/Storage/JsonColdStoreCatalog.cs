@@ -437,7 +437,7 @@ internal sealed class JsonColdStoreCatalog
         if (metadata.FileFormat == JsonColdStoreFileBinding.BoundFormat)
             metadata = metadata with { FileFormat = JsonColdStoreFileBinding.CurrentFormat };
 
-        return EncodeMetadata(JsonSerializer.SerializeToUtf8Bytes(metadata, StoreJsonOptions), metadata.FileFormat);
+        return EncodeMetadata(JsonSerializer.SerializeToUtf8Bytes(metadata, StoreJsonOptions), metadata);
     }
 
     internal async Task WriteMetadataAsync(
@@ -445,7 +445,7 @@ internal sealed class JsonColdStoreCatalog
         CancellationToken cancellationToken)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(metadata, StoreJsonOptions);
-        var bytes = EncodeMetadata(json, metadata.FileFormat);
+        var bytes = EncodeMetadata(json, metadata);
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             _options,
             [StoreFileName],
@@ -456,14 +456,14 @@ internal sealed class JsonColdStoreCatalog
     private static readonly JsonColdStoreFilePath StoreFilePath = JsonColdStoreFilePath.Of(StoreFileName);
 
     // The store file says what the store id is, so it is bound to its place only.
-    private byte[] EncodeMetadata(ReadOnlySpan<byte> json, int fileFormat) =>
-        _options.Encryption is null && fileFormat < JsonColdStoreFileBinding.BoundFormat
+    private byte[] EncodeMetadata(ReadOnlySpan<byte> json, JsonColdStoreStoreMetadata metadata) =>
+        _options.Encryption is null && metadata.FileFormat < JsonColdStoreFileBinding.BoundFormat
             ? json.ToArray()
             : JsonColdStorePayloadCodec.Encode(
                 json,
                 CreateMetadataCodecOptions() with
                 {
-                    Files = new JsonColdStoreFileBinding { Format = fileFormat },
+                    Files = new JsonColdStoreFileBinding { Format = metadata.FileFormat, StoreId = metadata.StoreId },
                 },
                 StoreFilePath);
 
