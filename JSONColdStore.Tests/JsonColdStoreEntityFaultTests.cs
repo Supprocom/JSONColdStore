@@ -54,6 +54,21 @@ public sealed class JsonColdStoreEntityFaultTests
             options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
     }
 
+    public sealed class Price
+    {
+        public decimal Id { get; set; }
+        public string Name { get; set; } = "";
+    }
+
+    private sealed class PriceContext(string directory) : DbContext
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            modelBuilder.Entity<Price>().Property(value => value.Id).ValueGeneratedNever();
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+    }
+
     private static string NewDirectory() =>
         Path.Combine(Path.GetTempPath(), "jsoncoldstore-entity-fault-tests", Guid.NewGuid().ToString("N"));
 
@@ -151,5 +166,19 @@ public sealed class JsonColdStoreEntityFaultTests
         }
 
         Assert.Equal(before, await File.ReadAllTextAsync(cat));
+    }
+
+    [Fact]
+    public async Task AKeyThatTheOldLayoutHoldsUnderAnotherSpellingIsNotAddedAgain()
+    {
+        var directory = NewDirectory();
+        Directory.CreateDirectory(Path.Combine(directory, nameof(Price)));
+        await File.WriteAllTextAsync(
+            Path.Combine(directory, nameof(Price), "1.50.json"), "{\"Id\":1.50,\"Name\":\"old\"}");
+
+        await using var db = new PriceContext(directory);
+        db.Add(new Price { Id = 1.5m, Name = "new" });
+
+        await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
     }
 }

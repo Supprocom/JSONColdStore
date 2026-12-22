@@ -682,6 +682,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             foreach (var other in OtherSpellings(descriptor, keyValues))
             {
                 if (other != names.OldId && other != names.ExactId
+                    // A record that is only in the old layout counts where no other one holds the key.
+                    && (holders.Count == 0 || _session.Records.RecordExists(descriptor.EntityName, other))
                     && await RecordHoldsKeyAsync(descriptor, other, keyValues, cancellationToken).ConfigureAwait(false))
                 {
                     holders.Add(other);
@@ -721,7 +723,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             listed =
             [
                 .. _session.Records.ListStoredRecordIds(descriptor.EntityName)
-                    .Union(_session.Records.ListStagedRecordIds(descriptor.EntityName), StringComparer.Ordinal),
+                    .Union(_session.Records.ListStagedRecordIds(descriptor.EntityName), StringComparer.Ordinal)
+                    // Last: a current record of the key is met before one that is still in the old layout.
+                    .Union(_session.LegacyRecords.ListRecordIds(descriptor), StringComparer.Ordinal),
             ];
             _listedRecordIds[descriptor.EntityName] = listed;
         }

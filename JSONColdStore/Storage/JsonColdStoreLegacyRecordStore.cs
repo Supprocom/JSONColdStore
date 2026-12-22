@@ -89,6 +89,32 @@ internal sealed class JsonColdStoreLegacyRecordStore
                 && !IsStagedDelete(file));
     }
 
+    /// <summary>The ids of the record files the old layout holds for the entity; a shared type has no single files.</summary>
+    internal IReadOnlyList<string> ListRecordIds(JsonColdStoreEntityDescriptor descriptor)
+    {
+        if (descriptor.IsSharedType)
+            return [];
+
+        var folder = GetLegacyEntityDirectoryName(descriptor);
+        ThrowIfNotWhatIsListed(folder);
+        var entityDirectory = GetEntityDirectory(descriptor);
+        if (!LegacyDirectoryExistsAndIsSafe(entityDirectory))
+            return [];
+
+        var names = JsonColdStoreRecordNames.ForOldLayout(_options, folder, Overlay);
+        var recordIds = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(entityDirectory, "*.json"))
+        {
+            if (JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName(Path.GetFileName(file), out var stem)
+                && !IsStagedDelete(file))
+            {
+                recordIds.Add(names.OldLayoutId(stem));
+            }
+        }
+
+        return recordIds;
+    }
+
     internal async Task<byte[]> ReadRecordAsync(
         JsonColdStoreEntityDescriptor descriptor,
         string recordId,
