@@ -24,6 +24,14 @@ public sealed class JsonColdStoreLegacyRecordNamesTests
     [InlineData("record?.json")]
     [InlineData("record:name.json")]
     [InlineData("record*.json")]
+    [InlineData("con")]
+    [InlineData("CON")]
+    [InlineData("nul")]
+    [InlineData("aux")]
+    [InlineData("prn")]
+    [InlineData("com1")]
+    [InlineData("lpt9")]
+    [InlineData("con.txt")]
     public void IsSafeRecordIdRejectsUnsafeFileNames(string recordId)
     {
         Assert.False(JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId));

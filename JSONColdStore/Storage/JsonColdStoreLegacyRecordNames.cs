@@ -43,6 +43,11 @@ internal static class JsonColdStoreLegacyRecordNames
         if (recordId.AsSpan().IndexOfAny(InvalidFileNameChars) >= 0)
             return false;
 
+        // Windows takes "con", "nul", "com1" and the like, with or without an extension, for a device, not a file.
+        var dot = recordId.IndexOf('.');
+        if (JsonColdStoreNameEncoder.IsReservedDeviceName(dot < 0 ? recordId : recordId[..dot]))
+            return false;
+
         return string.Equals(Path.GetFileName(recordId), recordId, StringComparison.Ordinal);
     }
 }
