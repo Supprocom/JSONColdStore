@@ -577,11 +577,20 @@ internal static class JsonColdStoreQueryExecutor
                 entityDescriptor,
                 assignment))
             .ToArray();
+        var assignedProperties = plan.UpdateAssignments
+            .Select(assignment => assignment.PropertyName)
+            .ToHashSet(StringComparer.Ordinal);
         foreach (var entity in matched)
         {
             cancellationToken.ThrowIfCancellationRequested();
             foreach (var apply in assignmentAppliers)
                 apply(entity);
+
+            var assigned = assignedProperties.ToDictionary(
+                name => name,
+                name => entityDescriptor.FindProperty(name).GetValue(entity),
+                StringComparer.Ordinal);
+            JsonColdStoreValueRoundTrip.ThrowIfLost(entityDescriptor, assigned, entity, entry: null, assignedProperties);
         }
 
         await JsonColdStoreConcurrencyTokens.RenewAsync(

@@ -364,6 +364,10 @@ internal sealed record JsonColdStoreEntityDescriptor(
 
         JsonColdStoreHalfCharacters.ThrowIfAny(this, payload, updateEntry);
 
+        // Only what an app saves: a record taken over from an older layout holds what was read from it.
+        if (updateEntry is not null)
+            JsonColdStoreValueRoundTrip.ThrowIfLost(this, payload, entity, updateEntry);
+
         return payload;
     }
 

@@ -33,6 +33,14 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             value.GetType(),
             EntityReadJsonOptions);
 
+    /// <summary>The value of a property as its record gives it back: written as a record is, read as a record is.</summary>
+    internal static object? ReadBack(object value, Type propertyType, string entityName, string propertyName) =>
+        ConvertJsonValue(
+            JsonSerializer.SerializeToElement<object>(value, EntityWriteJsonOptions),
+            propertyType,
+            entityName,
+            propertyName);
+
     private readonly JsonColdStoreDatabaseSession _session;
     private readonly JsonColdStoreModelDescriptor _modelDescriptor;
     private readonly JsonColdStoreModelCatalog _modelCatalog;
