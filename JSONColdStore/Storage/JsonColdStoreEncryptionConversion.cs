@@ -72,8 +72,8 @@ internal sealed class JsonColdStoreEncryptionConversion
 
     /// <summary>
     /// Before anything is written to a plain store that a key is added to: when an integrity key is configured and
-    /// the store's own keyed checksum (in _store.json, else _model.json, else the first record that has one) does
-    /// not match it, refuse. Otherwise the whole store would end up under two keys that neither opens with a check on read.
+    /// the store's keyed checksums (in _store.json, _model.json and the records, up to the first one that matches) all
+    /// fail to match it, refuse. Otherwise the whole store would end up under two keys that neither opens with a check on read.
     /// </summary>
     internal static async Task RefuseWrongIntegrityKeyAsync(
         JsonColdStoreOptions options,
@@ -88,6 +88,9 @@ internal sealed class JsonColdStoreEncryptionConversion
         if (metadata.Policy.EncryptionEnabled)
             return;
 
+        // One file that matches is proof that the key is the store's own (a save with a wrong key goes through on 0.2.0,
+        // so a file by name can be the odd one); the refusal needs a keyed checksum that did not match and no file that did.
+        var mismatch = false;
         var root = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory);
         foreach (var path in EnumerateCheckedFiles(root))
         {
@@ -106,14 +109,17 @@ internal sealed class JsonColdStoreEncryptionConversion
             if (JsonColdStorePayloadCodec.MatchesKeyedIntegrity(bytes, options.Integrity.Key) is not { } matches)
                 continue;
 
-            if (!matches)
-            {
-                throw new InvalidOperationException(
-                    "The integrity key doesn't match the one this store was written with. Nothing was changed. "
-                    + "Use the store's own integrity key, then add the encryption key.");
-            }
+            if (matches)
+                return;
 
-            return;
+            mismatch = true;
+        }
+
+        if (mismatch)
+        {
+            throw new InvalidOperationException(
+                "The integrity key doesn't match the one this store was written with. Nothing was changed. "
+                + "Use the store's own integrity key, then add the encryption key.");
         }
     }
 

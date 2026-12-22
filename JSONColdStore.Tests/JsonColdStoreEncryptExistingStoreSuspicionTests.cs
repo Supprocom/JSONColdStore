@@ -401,4 +401,38 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
 
         Assert.False((await DiagnosticsAsync(directory, key)).EncryptionPending);
     }
+
+    [Theory]
+    [InlineData("wrong")]
+    [InlineData("damaged")]
+    public async Task TheFirstRecordUnderAWrongKeyOrDamagedDoesNotRefuseTheRightKey(string odd)
+    {
+        var right = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var wrong = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var directory = await BuildKeyedStoreAsync(right);
+        if (odd == "wrong")
+        {
+            // c1 is the first record by name, saved again under a wrong key.
+            await using var context = new T.StoreContext(directory, Keyed(wrong));
+            var c1 = await context.Customers.FindAsync("c1");
+            c1!.Name = "changed";
+            await context.SaveChangesAsync();
+        }
+        else
+        {
+            var first = Directory.GetFiles(CustomerRecordsDirectory(directory)).OrderBy(f => f, StringComparer.Ordinal).First();
+            var bytes = File.ReadAllBytes(first);
+            bytes[^1] ^= 0xFF;
+            File.WriteAllBytes(first, bytes);
+        }
+
+        using var key = T.NewKey();
+        await using (var context = new T.StoreContext(directory, Keyed(right, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            await context.SaveChangesAsync();
+        }
+
+        Assert.False((await DiagnosticsAsync(directory, key)).EncryptionPending);
+    }
 }
