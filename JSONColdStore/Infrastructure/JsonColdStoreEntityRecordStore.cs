@@ -1941,6 +1941,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
 
         var materializationContext = new MaterializationContext(new ValueBuffer(values), descriptor.Context!);
+        var consumed = new bool[properties.Length];
+        object entity;
         if (plan.UsesConstructor)
         {
             // A class that grew a property since the record was written: the constructor gets the default of its
@@ -1954,14 +1956,24 @@ internal sealed class JsonColdStoreEntityRecordStore
                 }
             }
 
-            return descriptor.Materializer!.GetMaterializer(entityType)(materializationContext);
+            if (!entityType.GetComplexProperties().Any())
+                return descriptor.Materializer!.GetMaterializer(entityType)(materializationContext);
+
+            // EF's materializer for this constructor also reads the complex values from a value buffer that
+            // holds the complex types' properties; they are read from their own JSON object instead.
+            entity = JsonColdStoreComplexValues.ConstructEntity(entityType, properties, values, consumed);
+        }
+        else
+        {
+            entity = descriptor.Materializer!.GetEmptyMaterializer(entityType)(materializationContext);
         }
 
-        var entity = descriptor.Materializer!.GetEmptyMaterializer(entityType)(materializationContext);
         for (var index = 0; index < properties.Length; index++)
         {
-            if (present[index])
-                plan.Setters[index]?.Invoke(entity, values[index]);
+            if (!present[index] || consumed[index])
+                continue;
+
+            plan.Setters[index]?.Invoke(entity, values[index]);
         }
 
         JsonColdStoreComplexValues.ReadInto(entityType, root, entity, descriptor.EntityName);

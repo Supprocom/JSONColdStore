@@ -12,54 +12,39 @@ namespace JSONColdStore.Infrastructure;
 /// </summary>
 internal static class JsonColdStoreComplexValues
 {
+    // Every shape EF accepts for a complex property is stored, except an entity whose constructor takes
+    // anything but mapped properties (a service, the context): such an entity cannot be made from the record here.
     internal static void ThrowIfUnsupported(IEntityType entityType)
     {
-        var complexProperties = entityType.GetComplexProperties().ToArray();
-        if (complexProperties.Length == 0)
+        var first = entityType.GetComplexProperties().FirstOrDefault();
+        if (first is null || entityType.ConstructorBinding is not { ParameterBindings.Count: > 0 } binding)
             return;
 
-        if (entityType.ConstructorBinding?.ParameterBindings.Count > 0)
+        foreach (var parameter in binding.ParameterBindings)
         {
-            throw Refuse(
-                entityType.DisplayName(),
-                complexProperties[0].Name,
-                "the entity is created through a constructor with parameters, and complex properties are not stored for such entities yet");
+            if (parameter.ConsumedProperties.Count != 1 || parameter.ConsumedProperties[0] is not IProperty)
+            {
+                throw Refuse(
+                    entityType.DisplayName(),
+                    first.Name,
+                    "the entity is made through a constructor that takes more than mapped properties, and its complex properties are not stored for such entities");
+            }
         }
-
-        foreach (var complexProperty in complexProperties)
-            ThrowIfUnsupported(entityType.DisplayName(), complexProperty.Name, complexProperty);
     }
 
-    private static void ThrowIfUnsupported(string entityName, string path, IComplexProperty complexProperty)
+    internal static object ConstructEntity(IEntityType entityType, IProperty[] properties, object?[] values, bool[] consumed)
     {
-        if (complexProperty.IsCollection)
-            throw Refuse(entityName, path, "complex collections are not stored yet");
-
-        if (complexProperty.IsShadowProperty() || complexProperty.IsIndexerProperty())
-            throw Refuse(entityName, path, "a complex property needs a CLR property or field");
-
-        var complexType = complexProperty.ComplexType;
-        if (complexType.ConstructorBinding?.ParameterBindings.Count > 0)
-            throw Refuse(entityName, path, "the complex type is created through a constructor with parameters, which is not stored yet");
-
-        if (!complexType.ClrType.IsValueType
-            && complexType.ClrType.GetConstructor(
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                binder: null,
-                Type.EmptyTypes,
-                modifiers: null) is null)
+        var binding = (ConstructorBinding)entityType.ConstructorBinding!;
+        var arguments = new object?[binding.ParameterBindings.Count];
+        for (var index = 0; index < arguments.Length; index++)
         {
-            throw Refuse(entityName, path, "the complex type has no parameterless constructor");
+            var property = (IProperty)binding.ParameterBindings[index].ConsumedProperties[0];
+            var position = Array.IndexOf(properties, property);
+            arguments[index] = values[position];
+            consumed[position] = true;
         }
 
-        foreach (var property in complexType.GetProperties())
-        {
-            if (property.IsShadowProperty() || property.IsIndexerProperty())
-                throw Refuse(entityName, path + "." + property.Name, "a property of a complex type needs a CLR property or field");
-        }
-
-        foreach (var nested in complexType.GetComplexProperties())
-            ThrowIfUnsupported(entityName, path + "." + nested.Name, nested);
+        return binding.Constructor.Invoke(arguments);
     }
 
     private static NotSupportedException Refuse(string entityName, string path, string reason) =>
@@ -76,6 +61,20 @@ internal static class JsonColdStoreComplexValues
         if (value is null)
             return null;
 
+        if (complexProperty.IsCollection)
+        {
+            var items = new List<object?>();
+            foreach (var item in (System.Collections.IEnumerable)value)
+                items.Add(item is null ? null : ToPayloadItem(complexProperty, item));
+
+            return items;
+        }
+
+        return ToPayloadItem(complexProperty, value);
+    }
+
+    private static object ToPayloadItem(IComplexProperty complexProperty, object value)
+    {
         var result = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var property in complexProperty.ComplexType.GetProperties())
             result[property.Name] = GetMember(property).GetValue(value);
@@ -106,6 +105,64 @@ internal static class JsonColdStoreComplexValues
         if (json.ValueKind == JsonValueKind.Null)
             return null;
 
+        if (complexProperty.IsCollection)
+        {
+            if (json.ValueKind != JsonValueKind.Array)
+            {
+                throw new InvalidDataException(
+                    $"The JSONColdStore record for '{entityName}' holds {json.ValueKind} for the complex collection '{path}', not an array.");
+            }
+
+            var items = new List<object?>();
+            var index = 0;
+            foreach (var element in json.EnumerateArray())
+                items.Add(FromJsonItem(complexProperty, element, entityName, path + "[" + index++ + "]"));
+
+            return BuildCollection(complexProperty.ClrType, complexProperty.ComplexType.ClrType, items, entityName, path);
+        }
+
+        return FromJsonItem(complexProperty, json, entityName, path);
+    }
+
+    private static object? BuildCollection(Type collectionType, Type elementType, List<object?> items, string entityName, string path)
+    {
+        if (collectionType.IsArray)
+        {
+            var array = Array.CreateInstance(elementType, items.Count);
+            for (var index = 0; index < items.Count; index++)
+                array.SetValue(items[index], index);
+
+            return array;
+        }
+
+        var listType = typeof(List<>).MakeGenericType(elementType);
+        if (collectionType.IsAssignableFrom(listType))
+        {
+            var list = (System.Collections.IList)Activator.CreateInstance(listType)!;
+            foreach (var item in items)
+                list.Add(item);
+
+            return list;
+        }
+
+        if (!collectionType.IsInterface && !collectionType.IsAbstract
+            && Activator.CreateInstance(collectionType, nonPublic: true) is System.Collections.IList custom)
+        {
+            foreach (var item in items)
+                custom.Add(item);
+
+            return custom;
+        }
+
+        throw new InvalidDataException(
+            $"The JSONColdStore complex collection '{path}' of '{entityName}' has the type '{collectionType}', which cannot be filled.");
+    }
+
+    private static object? FromJsonItem(IComplexProperty complexProperty, JsonElement json, string entityName, string path)
+    {
+        if (json.ValueKind == JsonValueKind.Null)
+            return null;
+
         if (json.ValueKind != JsonValueKind.Object)
         {
             throw new InvalidDataException(
@@ -113,13 +170,36 @@ internal static class JsonColdStoreComplexValues
         }
 
         var complexType = complexProperty.ComplexType;
-        var instance = complexType.ClrType.IsValueType
-            ? Activator.CreateInstance(complexType.ClrType)!
-            : Activator.CreateInstance(complexType.ClrType, nonPublic: true)!;
+        var consumed = new HashSet<string>(StringComparer.Ordinal);
+        object instance;
+        if (complexType.ConstructorBinding is ConstructorBinding binding && binding.ParameterBindings.Count > 0)
+        {
+            var arguments = new object?[binding.ParameterBindings.Count];
+            for (var index = 0; index < arguments.Length; index++)
+            {
+                var property = (IProperty)binding.ParameterBindings[index].ConsumedProperties[0];
+                consumed.Add(property.Name);
+                arguments[index] = JsonColdStoreEntityRecordStore.TryGetJsonProperty(json, property.Name, out var inner)
+                    ? JsonColdStoreEntityRecordStore.ConvertJsonValue(inner, property.ClrType, entityName, path + "." + property.Name)
+                    : property.ClrType.IsValueType ? Activator.CreateInstance(property.ClrType) : null;
+            }
+
+            instance = binding.Constructor.Invoke(arguments);
+        }
+        else
+        {
+            instance = complexType.ClrType.IsValueType
+                ? Activator.CreateInstance(complexType.ClrType)!
+                : Activator.CreateInstance(complexType.ClrType, nonPublic: true)!;
+        }
+
         foreach (var property in complexType.GetProperties())
         {
-            if (!JsonColdStoreEntityRecordStore.TryGetJsonProperty(json, property.Name, out var inner))
+            if (consumed.Contains(property.Name)
+                || !JsonColdStoreEntityRecordStore.TryGetJsonProperty(json, property.Name, out var inner))
+            {
                 continue;
+            }
 
             SetMember(property, instance, JsonColdStoreEntityRecordStore.ConvertJsonValue(inner, property.ClrType, entityName, path + "." + property.Name));
         }
