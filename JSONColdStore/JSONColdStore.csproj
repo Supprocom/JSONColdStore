@@ -9,7 +9,16 @@
     <Authors>mkn8rn</Authors>
     <PackageLicenseFile>PACKAGE-LICENSE.txt</PackageLicenseFile>
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
-    <PackageReleaseNotes>Security update
+    <PackageReleaseNotes>0.1.3.1 is a security update. Please update. Make a copy of your store first: once it's encrypted, there's no way back.
+Security: == on a byte[] property, or on a value type of your own without ToString, matched every record. Now the values are compared.
+Security: global query filters (HasQueryFilter) had no effect, and FromSql ignored the SQL. Now the filters are applied, and FromSql stops with an error.
+Security: EF Core value converters (HasConversion) are not applied and were silently ignored. A model that has one now stops at first use; allow a property with the annotation JSONColdStore:StoreWithoutConverter.
+Security: adding an encryption key to an existing store encrypted nothing. Now the first write with the key encrypts the whole store, and RequireEncryptedStore refuses store files that are not encrypted.
+Security: links in the store's folder are no longer followed when an interrupted save is completed.
+Fixed: adding a record with a key that is already stored replaced the stored record. Now it fails.
+Fixed: a text key that was too long, or a local date at the edge of its range, could block saving or reading.
+Changed: only one process writes at a time, on Linux and macOS as well.
+Known: concurrency tokens (IsConcurrencyToken, IsRowVersion) have no effect.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 3.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/Supprocom/JSONColdStore</RepositoryUrl>
