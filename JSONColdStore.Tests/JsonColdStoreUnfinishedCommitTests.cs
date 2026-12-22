@@ -105,7 +105,7 @@ public sealed class JsonColdStoreUnfinishedCommitTests
         Directory.CreateDirectory(Path.Combine(root, "Thing"));
         File.WriteAllText(Path.Combine(root, "Thing", "50.json"), "{\"Id\":50,\"Name\":\"legacy\"}");
         var logged = new List<EventData>();
-        using var blocker = new FolderBlocker(RecordsDirectory(root));
+        using var blocker = new FolderBlocker(RecordsDirectory(root), holdHashes: true);
         await using (var context = new UnfinishedContext(root, log: logged.Add))
         {
             blocker.Block();
@@ -133,7 +133,7 @@ public sealed class JsonColdStoreUnfinishedCommitTests
     private static string IndexesDirectory(string root) =>
         Directory.EnumerateDirectories(root, "indexes", SearchOption.AllDirectories).First();
 
-    private sealed class FolderBlocker(string directory) : IDisposable
+    private sealed class FolderBlocker(string directory, bool holdHashes = false) : IDisposable
     {
         private FileStream? _handle;
         private bool _blocked;
@@ -144,6 +144,9 @@ public sealed class JsonColdStoreUnfinishedCommitTests
             {
                 // A file that is open can't be replaced: hold the one the commit has to replace.
                 var held = Path.Combine(directory, "_model.json");
+                // An imported record adds a new file; what the commit replaces is the hash document beside the records.
+                if (holdHashes)
+                    held = Path.Combine(Path.GetDirectoryName(directory)!, "hashes.json");
                 if (!File.Exists(held))
                     held = Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal).First();
                 _handle = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.Read);

@@ -562,7 +562,7 @@ public sealed class JsonColdStoreKeepDataTests
         var first = await db.Database.RepairJsonColdStoreAsync();
         Assert.Equal(3, first.QuarantinedFiles.Count);
         Assert.Equal(2, Kept(directory).Length);
-        Assert.Contains(first.QuarantinedFiles, f => f.OriginalPath.EndsWith("i98.jcs") && f.QuarantinePath.Contains("_quarantine/records/"));
+        Assert.Contains(first.QuarantinedFiles, f => f.OriginalPath.EndsWith("i98.jcs") && f.QuarantinePath.Replace('\\', '/').Contains("_quarantine/records/"));
 
         foreach (var file in Directory.GetFiles(Path.Combine(directory, "_quarantine"), "*", SearchOption.AllDirectories))
             File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-5));

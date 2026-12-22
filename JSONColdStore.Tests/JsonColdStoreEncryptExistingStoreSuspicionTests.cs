@@ -180,7 +180,9 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
     [MemberData(nameof(Unreadable))]
     public async Task AnUnreadableFolderOrFileStopsTheConversionWithAnErrorAndTheNextWriteFinishesIt(string what)
     {
-        Assert.NotEqual(0u, geteuid());
+        // A file mode does not stop a privileged user; an open handle on Windows stops everybody.
+        if (!OperatingSystem.IsWindows())
+            Assert.False(Environment.IsPrivilegedProcess);
         var store = await T.BuildPlainStoreAsync(T.Variant.Plain);
         var path = what switch
         {
@@ -190,19 +192,13 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
             _ => Directory.GetFiles(CustomerRecordsDirectory(store.Directory)).OrderBy(f => f, StringComparer.Ordinal).First(),
         };
         using var key = T.NewKey();
-        var original = File.GetUnixFileMode(path);
-        try
+        using (Block(path, what == "record"))
         {
-            File.SetUnixFileMode(path, what == "record" ? UnixFileMode.None : UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
             var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveWithKeyAsync(store.Directory, key));
             Assert.Contains(Path.GetFileName(path), exception.ToString());
             var diagnostics = await DiagnosticsAsync(store.Directory, key);
             Assert.True(diagnostics.EncryptionPending);
             Assert.Null(diagnostics.EncryptedExistingStoreAt);
-        }
-        finally
-        {
-            File.SetUnixFileMode(path, original);
         }
 
         await SaveWithKeyAsync(store.Directory, key);
@@ -210,8 +206,27 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
 
-    [System.Runtime.InteropServices.DllImport("libc")]
-    private static extern uint geteuid();
+    // Makes a folder or a file unreadable (or, with unreadable false, a folder undeletable) until it is disposed:
+    // a Unix file mode on Linux and macOS, an open file inside it on Windows, where a mode means nothing.
+    private static IDisposable Block(string path, bool file, bool unreadable = true)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var held = file ? path : Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal).First();
+            return new FileStream(held, FileMode.Open, FileAccess.Read, unreadable ? FileShare.None : FileShare.Read);
+        }
+
+        var original = File.GetUnixFileMode(path);
+        File.SetUnixFileMode(path, !unreadable
+            ? UnixFileMode.UserRead | UnixFileMode.UserExecute
+            : file ? UnixFileMode.None : UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        return new Restore(path, original);
+    }
+
+    private sealed class Restore(string path, UnixFileMode original) : IDisposable
+    {
+        public void Dispose() => File.SetUnixFileMode(path, original);
+    }
 
     // ----- 5. plain leftovers from before the key ----------------------------------------------
 
@@ -439,7 +454,6 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
     [Fact]
     public async Task AnIncompleteSnapshotThatCantBeDeletedIsNamedAfterTheRestIsEncryptedAndPendingStaysTrue()
     {
-        Assert.False(OperatingSystem.IsWindows(), "The folder is made undeletable with a Unix file mode.");
         var store = await T.BuildPlainStoreAsync(T.Variant.Plain);
         var leftover = T.Marker("LEFTOVER");
         var snapshots = Path.Combine(store.Directory, "_snapshots");
@@ -447,8 +461,7 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         WriteFile(store.Directory, "_snapshots/" + incomplete + "/Customer/records/x.json", leftover);
         using var key = T.NewKey();
 
-        File.SetUnixFileMode(snapshots, UnixFileMode.UserRead | UnixFileMode.UserExecute);
-        try
+        using (Block(OperatingSystem.IsWindows() ? Path.Combine(snapshots, incomplete) : snapshots, file: false, unreadable: false))
         {
             var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveWithKeyAsync(store.Directory, key));
 
@@ -456,10 +469,6 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
             Assert.Contains("Repair or delete", exception.Message);
             Assert.DoesNotContain(T.FindMarkers(store.Directory, [.. store.Markers, leftover]), hit => !hit.StartsWith("_snapshots/" + incomplete));
             Assert.True((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
-        }
-        finally
-        {
-            File.SetUnixFileMode(snapshots, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
 
         await SaveWithKeyAsync(store.Directory, key);
