@@ -704,8 +704,8 @@ internal sealed class JsonColdStoreEncryptionConversion
                 if (IsLink(child))
                     continue;
 
-                // The reader treats a key-scoped index folder as the whole index, so it goes in one step:
-                // renamed out of the reader's sight, then deleted. A crash between leaves a folder the next walk deletes.
+                // A key-scoped index folder holds values from the records, and goes in one step: renamed, then
+                // deleted. A crash between leaves a folder the next walk deletes.
                 if (childName.StartsWith(ConvertingPrefix, StringComparison.Ordinal))
                 {
                     JsonColdStoreSafeFiles.DeleteFolder(_options.RootDirectory, child, recursive: true);
@@ -724,7 +724,7 @@ internal sealed class JsonColdStoreEncryptionConversion
                 var fileName = Path.GetFileName(file);
                 if (fileName.StartsWith(LegacyIndexPrefix, StringComparison.Ordinal))
                 {
-                    // Its keys are values from the records. Without it the reader falls back to the records.
+                    // Its keys are values from the records, and nothing reads it: the records answer.
                     JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, file);
                     continue;
                 }
