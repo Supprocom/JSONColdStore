@@ -90,6 +90,19 @@ public sealed class JsonColdStoreOldLayoutGapsTests
         Assert.Equal("a", Assert.Single(found).Id);
     }
 
+    [Fact]
+    public async Task AValueThatIsNoGuidIsLookedUpInTheRecordsBesideAKeyScopedIndexFolder()
+    {
+        var directory = NewDirectory();
+        Write(directory, ["Item", "a.json"], """{"Id":"a","Tag":"t"}""");
+        Directory.CreateDirectory(Path.Combine(directory, "Item", "_index_Tag"));
+
+        await using var context = new GapsContext(directory);
+        var found = await context.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), "t");
+
+        Assert.Equal("a", Assert.Single(found).Id);
+    }
+
     // ----- fixtures ----------------------------------------------------------------------------
 
     private static string NewDirectory() =>

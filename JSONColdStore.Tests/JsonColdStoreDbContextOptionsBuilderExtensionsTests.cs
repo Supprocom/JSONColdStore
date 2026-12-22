@@ -3812,7 +3812,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public async Task ReadJsonColdStoreIndexAsyncReturnsEmptyWhenLegacyKeyScopedValueIsNotGuid()
+    public async Task ReadJsonColdStoreIndexAsyncScansLegacyRecordsWhenLegacyKeyScopedValueIsNotGuid()
     {
         var directory = TestDirectory("legacy-key-scoped-index-nonguid-" + Guid.NewGuid().ToString("N"));
         var matchId = Guid.Parse("70000000-0000-0000-0000-000000000016");
@@ -3830,7 +3830,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             "Value",
             "legacy-key-not-guid");
 
-        Assert.Empty(matches);
+        Assert.Equal(matchId, Assert.Single(matches).Id);
     }
 
     [Fact]

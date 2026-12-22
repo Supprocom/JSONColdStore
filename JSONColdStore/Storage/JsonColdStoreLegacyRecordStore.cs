@@ -553,8 +553,9 @@ internal sealed class JsonColdStoreLegacyRecordStore
             return null;
 
         var key = Convert.ToString(indexValue, System.Globalization.CultureInfo.InvariantCulture);
+        // Such a folder has a file per Guid. For any other value it says nothing, so the records are read.
         if (!Guid.TryParse(key, out var guidKey))
-            return JsonColdStoreLegacyIndexLookup.FromIndex([]);
+            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
 
         var shardPath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
