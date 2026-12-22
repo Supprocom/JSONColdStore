@@ -93,7 +93,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             {
                 await using var reading = await transaction.OpenSessionAsync(modelDescriptor, cancellationToken);
                 await JsonColdStoreConcurrencyTokens.ApplyAsync(
-                    _options,
+                    reading.Options,
                     entries,
                     modelDescriptor,
                     new JsonColdStoreEntityRecordStore(reading, modelDescriptor),
@@ -114,7 +114,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 modelDescriptor));
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         await JsonColdStoreConcurrencyTokens.ApplyAsync(
-            _options,
+            session.Options,
             entries,
             modelDescriptor,
             entityStore,

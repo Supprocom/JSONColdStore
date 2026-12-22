@@ -432,7 +432,7 @@ internal static class JsonColdStoreQueryExecutor
                 apply(entity);
         }
 
-        await JsonColdStoreConcurrencyTokens.RenewAsync(options, matched, entityDescriptor, cancellationToken)
+        await JsonColdStoreConcurrencyTokens.RenewAsync(session.Options, matched, entityDescriptor, cancellationToken)
             .ConfigureAwait(false);
 
         var updatedRecordIds = matched
