@@ -577,7 +577,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
             return JsonColdStoreLegacyIndexLookup.FallbackToScan;
         }
 
-        return CreateLookupFromIndex(recordIds ?? []);
+        return CreateLookupFromIndex(recordIds);
     }
 
     private static bool IsRecoverableLegacyIndexReadFailure(Exception exception) =>
@@ -587,8 +587,12 @@ internal sealed class JsonColdStoreLegacyRecordStore
             or JsonException
             or InvalidDataException;
 
-    private static JsonColdStoreLegacyIndexLookup CreateLookupFromIndex(IEnumerable<string> recordIds)
+    private static JsonColdStoreLegacyIndexLookup CreateLookupFromIndex(IEnumerable<string>? recordIds)
     {
+        // Null where a list of record ids belongs says nothing about which records there are: they are read.
+        if (recordIds is null)
+            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
+
         var safeRecordIds = new List<string>();
         foreach (var recordId in recordIds)
         {

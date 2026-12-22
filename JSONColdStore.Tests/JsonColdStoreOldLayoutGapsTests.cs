@@ -63,6 +63,33 @@ public sealed class JsonColdStoreOldLayoutGapsTests
         Assert.Equal("a", Assert.Single(await store.ReadRecordIdsAsync("Entity", "Value", "t")));
     }
 
+    [Fact]
+    public async Task AnOldKeyScopedIndexFileThatIsNullLeavesTheRecordsToAnswer()
+    {
+        var directory = NewDirectory();
+        var key = Guid.NewGuid().ToString("D");
+        Write(directory, ["Item", "a.json"], $$"""{"Id":"a","Tag":"{{key}}"}""");
+        Write(directory, ["Item", "_index_Tag", key + ".json"], "null");
+
+        await using var context = new GapsContext(directory);
+        var found = await context.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), key);
+
+        Assert.Equal("a", Assert.Single(found).Id);
+    }
+
+    [Fact]
+    public async Task AnOldIndexFileWithNullForAValueLeavesTheRecordsToAnswer()
+    {
+        var directory = NewDirectory();
+        Write(directory, ["Item", "a.json"], """{"Id":"a","Tag":"t"}""");
+        Write(directory, ["Item", "_index_Tag.json"], """{"t":null}""");
+
+        await using var context = new GapsContext(directory);
+        var found = await context.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), "t");
+
+        Assert.Equal("a", Assert.Single(found).Id);
+    }
+
     // ----- fixtures ----------------------------------------------------------------------------
 
     private static string NewDirectory() =>
