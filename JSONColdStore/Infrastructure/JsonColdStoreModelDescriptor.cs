@@ -162,6 +162,8 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
         {
             DerivedEntityNames = entityType.GetDerivedTypes().Select(GetStorageEntityName).ToArray(),
             HierarchyEntityNames = entityType.GetRootType().GetDerivedTypesInclusive().Select(GetStorageEntityName).ToArray(),
+            HasOwnedNavigationsHereOrBelow = entityType.GetDerivedTypesInclusive()
+                .Any(type => CreateOwnedNavigationDescriptors(type).Length > 0),
         };
     }
 
@@ -283,6 +285,10 @@ internal sealed record JsonColdStoreEntityDescriptor(
 {
     internal IReadOnlyList<JsonColdStoreOwnedNavigationDescriptor> OwnedNavigations =>
         OwnedNavigationList ?? [];
+
+    // Whether this type or a type derived from it has owned navigations: an instance read as this type may be of
+    // a derived type.
+    internal bool HasOwnedNavigationsHereOrBelow { get; init; }
 
     internal JsonColdStoreOwnedNavigationDescriptor? FindOwnedNavigation(string navigationName) =>
         OwnedNavigations.FirstOrDefault(navigation =>

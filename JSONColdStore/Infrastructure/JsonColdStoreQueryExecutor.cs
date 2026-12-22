@@ -383,7 +383,7 @@ internal static class JsonColdStoreQueryExecutor
         CancellationToken cancellationToken)
         where TEntity : class
     {
-        if (entityDescriptor.OwnedNavigations.Count == 0 || entityDescriptor.IsSharedType)
+        if (!entityDescriptor.HasOwnedNavigationsHereOrBelow || entityDescriptor.IsSharedType)
             return Task.CompletedTask;
 
         if (plan.Filters.Count == 0
@@ -719,7 +719,8 @@ internal static class JsonColdStoreQueryExecutor
         var navigationName = navigationPath[depth];
 
         // An owned navigation is always loaded with its owner; including it changes nothing.
-        if (sourceDescriptor.FindOwnedNavigation(navigationName) is not null)
+        if (modelDescriptor.TypesToRead(sourceDescriptor)
+            .Any(descriptor => descriptor.FindOwnedNavigation(navigationName) is not null))
             return;
 
         var referenceNavigation = sourceDescriptor.FindReferenceNavigation(navigationName);

@@ -798,4 +798,132 @@ public sealed class JsonColdStoreOwnedTypeTests
             Directory.Delete(path, true);
         }
     }
+
+    // A transaction reads its own saved owned items, and not the ones it removed.
+    [Theory]
+    [InlineData("jcs")]
+    [InlineData("enc")]
+    public void OwnedItemsOfATransactionAreReadBeforeTheCommit(string kind)
+    {
+        using var mem = Seeded("mem");
+        using var jcs = Seeded(kind);
+        static string Read(OCtx c)
+        {
+            c.ChangeTracker.Clear();
+            return Render(c.Owners.AsNoTracking().Where(x => x.Id == "o1" || x.Id == "o4").OrderBy(x => x.Id).ToList()
+                .Select(x => new { x.Id, Items = x.Items.Select(i => i.Sku + i.Qty).ToList() }));
+        }
+
+        static void Change(OCtx c, Action<OCtx> change)
+        {
+            c.ChangeTracker.Clear();
+            change(c);
+            c.SaveChanges();
+        }
+
+        var steps = new Action<OCtx>[]
+        {
+            c => c.Add(new OOwner { Id = "o4", Items = { new OItem { Sku = "a", Qty = 1 }, new OItem { Sku = "b", Qty = 2 } } }),
+            c => c.Owners.Single(x => x.Id == "o4").Items.Add(new OItem { Sku = "c", Qty = 3 }),
+            c => c.Owners.Single(x => x.Id == "o4").Items.RemoveAll(i => i.Sku == "a"),
+            c => c.Owners.Single(x => x.Id == "o1").Items.RemoveAll(i => i.Sku == "a"),
+            c => c.Remove(c.Owners.Single(x => x.Id == "o4")),
+            c => c.Add(new OOwner { Id = "o4" }),
+        };
+        using var m = mem.Open();
+        using (var j = jcs.Open())
+        {
+            using var transaction = j.Database.BeginTransaction();
+            foreach (var step in steps)
+            {
+                Change(m, step);
+                Change(j, step);
+                Assert.Equal(Read(m), Read(j));
+            }
+
+            transaction.Commit();
+        }
+
+        using var after = jcs.Open();
+        Assert.Equal(Read(m), Read(after));
+    }
+
+    public class PPart { public string? V { get; set; } }
+    public class PBase { public string Id { get; set; } = ""; }
+    public class PDerived : PBase { public PPart? Extra { get; set; } public List<PPart> Many { get; set; } = new(); }
+    public sealed class PCtx(DbContextOptions options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder b)
+        {
+            b.Entity<PBase>().HasKey(y => y.Id);
+            b.Entity<PDerived>(x =>
+            {
+                x.OwnsOne(y => y.Extra);
+                x.OwnsMany(y => y.Many, m => { m.WithOwner().HasForeignKey("OwnerId"); m.HasKey("OwnerId", "V"); });
+            });
+        }
+    }
+
+    // The base type owns nothing: an owner read through it still comes with the owned objects of its own type.
+    [Fact]
+    public async Task OwnedObjectsOfADerivedTypeAreLoadedThroughABaseThatOwnsNothing()
+    {
+        var memName = "p-" + Guid.NewGuid().ToString("N");
+        var path = Directory.CreateTempSubdirectory("jcs-p-").FullName;
+        try
+        {
+            PCtx OpenMem() => new(new DbContextOptionsBuilder().UseInMemoryDatabase(memName).Options);
+            PCtx OpenJcs() => new(new DbContextOptionsBuilder().UseJsonColdStoreDatabase(path, o => o.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans)).Options);
+            var both = new Func<PCtx>[] { OpenMem, OpenJcs };
+            foreach (var open in both)
+            {
+                using var c = open();
+                c.AddRange(
+                    new PBase { Id = "b1" },
+                    new PDerived { Id = "d1", Extra = new PPart { V = "x" }, Many = { new PPart { V = "m1" }, new PPart { V = "m2" } } });
+                c.SaveChanges();
+            }
+
+            static string Shape(IEnumerable<PBase> rows) => Render(rows.OrderBy(x => x.Id).Select(x => x is PDerived d
+                ? new { d.Id, Extra = d.Extra?.V, Many = string.Join(",", d.Many.Select(p => p.V)) }
+                : new { x.Id, Extra = (string?)null, Many = "" }));
+            string Untracked(Func<PCtx> open) { using var c = open(); return Shape(c.Set<PBase>().AsNoTracking().ToList()); }
+            string Tracked(Func<PCtx> open) { using var c = open(); return Shape(c.Set<PBase>().ToList()); }
+            string Included(Func<PCtx> open) { using var c = open(); return Shape(c.Set<PBase>().Include(x => ((PDerived)x).Extra).ToList()); }
+            Assert.Equal(Untracked(OpenMem), Untracked(OpenJcs));
+            Assert.Equal(Tracked(OpenMem), Tracked(OpenJcs));
+            Assert.Equal(Included(OpenMem), Included(OpenJcs));
+
+            using (var j = OpenJcs())
+            {
+                Assert.Equal(Untracked(OpenMem), Shape(await j.Database.ScanJsonColdStoreAsync<PBase>()));
+                var one = await j.Database.ReadJsonColdStoreAsync<PDerived>("d1");
+                Assert.Equal("x", one!.Extra?.V);
+            }
+
+            foreach (var open in both)
+            {
+                using var c = open();
+                var derived = (PDerived)c.Set<PBase>().Single(x => x.Id == "d1");
+                derived.Extra!.V = "x2";
+                derived.Many.RemoveAll(p => p.V == "m1");
+                c.SaveChanges();
+            }
+
+            Assert.Equal(Untracked(OpenMem), Untracked(OpenJcs));
+            using (var c = OpenJcs())
+            {
+                c.Remove(c.Set<PBase>().Single(x => x.Id == "d1"));
+                c.SaveChanges();
+            }
+
+            Assert.DoesNotContain(
+                Directory.EnumerateFiles(path, "*.json", SearchOption.AllDirectories).Where(f => f.Contains("records")),
+                f => File.ReadAllText(f).Contains("d1"));
+        }
+        finally
+        {
+            Directory.Delete(path, true);
+        }
+    }
 }

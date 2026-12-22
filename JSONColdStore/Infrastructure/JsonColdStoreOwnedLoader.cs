@@ -171,7 +171,7 @@ internal static class JsonColdStoreOwnedLoader
     // replacement or a removal of one of them, or of the owner, is saved. Other navigations are left alone.
     internal static void Track(DbContext context, object owner, JsonColdStoreEntityDescriptor descriptor)
     {
-        if (descriptor.OwnedNavigations.Count == 0)
+        if (!descriptor.HasOwnedNavigationsHereOrBelow)
             return;
 
         context.ChangeTracker.TrackGraph(owner, 0, node =>
