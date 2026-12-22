@@ -503,6 +503,34 @@ public sealed class JsonColdStoreBoundFilesTests
         Assert.Equal(before, Snapshot(directory));
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task WithoutTheStoreFileAWrongIntegrityKeyChangesNothing(int minimum)
+    {
+        using var integrity = JsonColdStoreIntegrityKey.FromBytes(new byte[32]);
+        using var other = JsonColdStoreIntegrityKey.FromBytes(Enumerable.Repeat((byte)1, 32).ToArray());
+        var directory = NewDirectory();
+        await using (var context = new StoreContext(directory, builder => builder.UseIntegrityKey(integrity)))
+        {
+            context.Customers.Add(NewCustomer(1));
+            await context.SaveChangesAsync();
+        }
+
+        File.Delete(Path.Combine(directory, "_store.json"));
+        var before = Snapshot(directory);
+
+        await using var wrong = new StoreContext(directory, builder =>
+        {
+            builder.UseIntegrityKey(other);
+            builder.UseMinimumFileFormat(minimum);
+        });
+        wrong.Customers.Add(NewCustomer(20));
+
+        await Assert.ThrowsAnyAsync<Exception>(() => wrong.SaveChangesAsync());
+        Assert.Equal(before, Snapshot(directory));
+    }
+
     [Fact]
     public async Task ARefusedStoreKeepsItsTemporaryFiles()
     {
