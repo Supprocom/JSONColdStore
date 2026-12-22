@@ -1,0 +1,98 @@
+using System.Diagnostics;
+using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
+using Xunit.Abstractions;
+
+namespace JSONColdStore.Tests;
+
+/// <summary>A writer that saves without any pause must not starve a reader for the whole writer lock time limit.</summary>
+public sealed class JsonColdStoreReaderWaitTests(ITestOutputHelper output)
+{
+    private const int Records = 200;
+    private const int Reads = 500;
+
+    [Fact]
+    public async Task AReaderAgainstAWriterThatNeverPausesNeverFailsAndIsNeverMixed()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "jsoncoldstore-readerwait-tests", Guid.NewGuid().ToString("N"));
+        using (var seed = NewContext(root))
+        {
+            seed.Database.EnsureCreated();
+            for (var id = 1; id <= Records; id++)
+                seed.Items.Add(new WaitItem { Id = id, Name = "n" + id, Version = 0 });
+
+            seed.SaveChanges();
+        }
+
+        var reading = true;
+        var saves = 0;
+        var writer = Task.Run(() =>
+        {
+            using var context = NewContext(root);
+            var items = context.Items.OrderBy(i => i.Id).ToList();
+            for (var version = 1; Volatile.Read(ref reading); version++)
+            {
+                foreach (var item in items)
+                    item.Version = version;
+
+                context.SaveChanges();
+                saves++;
+            }
+        });
+
+        var longest = TimeSpan.Zero;
+        var mixed = 0;
+        var failed = new List<string>();
+        using (var reader = NewContext(root))
+        {
+            for (var read = 0; read < Reads; read++)
+            {
+                var watch = Stopwatch.StartNew();
+                try
+                {
+                    var versions = reader.Items.AsNoTracking().Select(i => i.Version).ToList();
+                    if (versions.Count != Records || versions.Distinct().Count() != 1)
+                        mixed++;
+                }
+                catch (Exception exception)
+                {
+                    failed.Add(exception.GetType().Name + ": " + exception.Message);
+                }
+
+                if (watch.Elapsed > longest)
+                    longest = watch.Elapsed;
+            }
+        }
+
+        Volatile.Write(ref reading, false);
+        await writer;
+
+        output.WriteLine($"{Reads} reads of {Records} records against {saves} saves of {Records} records without a pause (fsync on): longest read {longest.TotalMilliseconds:F0} ms, mixed {mixed}, failed {failed.Count}");
+        Assert.Empty(failed);
+        Assert.Equal(0, mixed);
+    }
+
+    private static WaitContext NewContext(string root)
+    {
+        var builder = new DbContextOptionsBuilder<WaitContext>();
+        builder.UseJsonColdStoreDatabase(root, store => store.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
+        return new WaitContext(builder.Options);
+    }
+
+    private sealed class WaitContext(DbContextOptions<WaitContext> options) : DbContext(options)
+    {
+        public DbSet<WaitItem> Items => Set<WaitItem>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            modelBuilder.Entity<WaitItem>().Property(item => item.Id).ValueGeneratedNever();
+    }
+
+    private sealed class WaitItem
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+
+        public int Version { get; set; }
+    }
+}
