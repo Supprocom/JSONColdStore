@@ -71,6 +71,9 @@ internal static class JsonColdStoreOwnedLoader
                     group.Add(owned);
                 }
 
+                foreach (var list in groups.Values)
+                    list.Sort((left, right) => CompareKeys(target.Key.GetKeyValues(left), target.Key.GetKeyValues(right)));
+
                 foreach (var owner in owners)
                 {
                     var values = OwnerKey(descriptor, navigation, owner);
@@ -119,6 +122,29 @@ internal static class JsonColdStoreOwnedLoader
             node.Entry.State = EntityState.Unchanged;
             return true;
         });
+    }
+
+    // Files are read by name, where "10" comes before "2": owned objects are listed in the order of their key.
+    private static int CompareKeys(object?[] left, object?[] right)
+    {
+        for (var index = 0; index < left.Length && index < right.Length; index++)
+        {
+            var a = left[index];
+            var b = right[index];
+            var result = a is null || b is null
+                ? (a is null ? 0 : 1) - (b is null ? 0 : 1)
+                : a is string textA && b is string textB
+                    ? string.CompareOrdinal(textA, textB)
+                    : a.GetType() == b.GetType() && a is IComparable comparable
+                        ? comparable.CompareTo(b)
+                        : string.CompareOrdinal(
+                            Convert.ToString(a, CultureInfo.InvariantCulture),
+                            Convert.ToString(b, CultureInfo.InvariantCulture));
+            if (result != 0)
+                return result;
+        }
+
+        return 0;
     }
 
     private static object?[] OwnerKey(

@@ -105,6 +105,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             modelDescriptor,
             new JsonColdStoreJournalBatch());
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
+        var orphans = await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
         // Keys that may share a record name: refused before anything is written.
         var keyedOperations = JsonColdStoreKeyCheck.Collect(entries, modelDescriptor);
         var checkedOperations = JsonColdStoreKeyCheck.Select(keyedOperations, () => entityStore.FolderIgnoresCase).ToList();
@@ -145,7 +146,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                     await entityStore.DeleteEntityAsync(
                         deletedEntity,
                         deletedDescriptor,
-                        cancellationToken);
+                        cancellationToken,
+                        entry);
                     saved++;
                     break;
 
@@ -156,7 +158,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
         await entityStore.CommitAsync(cancellationToken);
         JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
-        return saved;
+        return saved + orphans;
     }
 
     private static JsonColdStoreTransactionalSaveBatch CreateTransactionalSaveBatch(
@@ -175,6 +177,9 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             var descriptor = modelDescriptor.FindEntity(entry.EntityType);
             var recordId = descriptor.CreateRecordIdFromEntity(entity, entry);
 
+            var ownerKey = JsonColdStoreOwnedCleanup.NeedsCleanup(descriptor, entry)
+                ? descriptor.Key.GetKeyValues(entity, entry)
+                : null;
             if (entry.EntityState == EntityState.Deleted)
             {
                 var deleteKey = JsonColdStoreKeyCheck.Create(descriptor, entity, entry, JsonColdStoreKeyedKind.Delete);
@@ -182,6 +187,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 {
                     KeyValues = deleteKey?.KeyValues,
                     Entry = entry,
+                    OwnerKeyValues = ownerKey,
                 });
                 continue;
             }
@@ -210,10 +216,49 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             {
                 KeyValues = writeKey?.KeyValues,
                 Entry = entry,
+                OwnerKeyValues = ownerKey,
             });
         }
 
         return new JsonColdStoreTransactionalSaveBatch(model, modelDescriptor, operations);
+    }
+
+    // Stages the removal of the owned records of every owner this save removes or inserts, except those
+    // the save removes itself. Done before anything else is staged, so that an insert may take their place.
+    private static async Task<int> RemoveOwnedRecordsAsync(
+        IEnumerable<IUpdateEntry> entries,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        JsonColdStoreEntityRecordStore entityStore,
+        JsonColdStorePendingChanges pendingChanges,
+        CancellationToken cancellationToken)
+    {
+        var removed = 0;
+        foreach (var entry in entries)
+        {
+            var descriptor = modelDescriptor.FindEntity(entry.EntityType);
+            if (!JsonColdStoreOwnedCleanup.NeedsCleanup(descriptor, entry))
+                continue;
+
+            var owner = entry.ToEntityEntry().Entity;
+            var records = await JsonColdStoreOwnedCleanup.FindAsync(
+                entityStore, modelDescriptor, descriptor, descriptor.Key.GetKeyValues(owner, entry), cancellationToken);
+            foreach (var record in records)
+            {
+                if (!pendingChanges.DeletedRecordIdsByEntity.TryGetValue(record.Descriptor.EntityName, out var deleted))
+                {
+                    deleted = new HashSet<string>(StringComparer.Ordinal);
+                    pendingChanges.DeletedRecordIdsByEntity[record.Descriptor.EntityName] = deleted;
+                }
+
+                if (!deleted.Add(record.RecordId))
+                    continue;
+
+                await entityStore.DeleteEntityAsync(record.Instance, record.Descriptor, cancellationToken);
+                removed++;
+            }
+        }
+
+        return removed;
     }
 
     // An owned object replaced by another with the same key is an Added entry that shares its identity with
@@ -332,7 +377,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
     private sealed record JsonColdStorePendingChanges(
         IReadOnlyList<JsonColdStorePendingWrite> Writes,
-        IReadOnlyDictionary<string, HashSet<string>> DeletedRecordIdsByEntity);
+        Dictionary<string, HashSet<string>> DeletedRecordIdsByEntity);
 
     private sealed record JsonColdStorePendingWrite(
         object Entity,

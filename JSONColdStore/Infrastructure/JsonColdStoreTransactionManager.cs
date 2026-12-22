@@ -353,6 +353,27 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         IReadOnlyList<JsonColdStoreTransactionalOperation> operations,
         CancellationToken cancellationToken)
     {
+        var orphanKeys = new HashSet<string>(StringComparer.Ordinal);
+        var allOperations = operations.ToList();
+        foreach (var owner in operations.Where(operation => operation.OwnerKeyValues is not null).ToArray())
+        {
+            foreach (var record in await JsonColdStoreOwnedCleanup.FindAsync(
+                         entityStore, entityStore.ModelDescriptor, owner.Descriptor, owner.OwnerKeyValues!, cancellationToken)
+                     .ConfigureAwait(false))
+            {
+                var key = record.Descriptor.EntityName + "\u001F" + record.RecordId;
+                if (!orphanKeys.Add(key)
+                    || operations.Any(operation => operation.Descriptor.EntityName == record.Descriptor.EntityName
+                        && operation.RecordId == record.RecordId && operation is JsonColdStoreTransactionalDelete))
+                {
+                    continue;
+                }
+
+                allOperations.Add(new JsonColdStoreTransactionalDelete(record.Descriptor, record.RecordId));
+            }
+        }
+
+        operations = allOperations;
         var writes = operations.OfType<JsonColdStoreTransactionalWrite>().ToArray();
         var deletedRecordIdsByEntity = operations
             .OfType<JsonColdStoreTransactionalDelete>()
@@ -374,7 +395,9 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
 
         foreach (var write in writes)
         {
-            if (write.IsInsert && entityStore.RecordExists(write.Descriptor, write.RecordId))
+            if (write.IsInsert
+                && !orphanKeys.Contains(write.Descriptor.EntityName + "\u001F" + write.RecordId)
+                && entityStore.RecordExists(write.Descriptor, write.RecordId))
                 throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, entry: null);
         }
 
@@ -470,6 +493,9 @@ internal abstract record JsonColdStoreTransactionalOperation(
     internal IReadOnlyList<object?>? KeyValues { get; init; }
 
     internal Microsoft.EntityFrameworkCore.Update.IUpdateEntry? Entry { get; init; }
+
+    // Set for an owner that is inserted or removed: the owned records stored under its key go with it.
+    internal object?[]? OwnerKeyValues { get; init; }
 }
 
 internal sealed record JsonColdStoreTransactionalWrite(

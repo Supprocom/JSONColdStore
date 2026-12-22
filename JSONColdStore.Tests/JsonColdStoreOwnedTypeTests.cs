@@ -8,6 +8,7 @@ public sealed class JsonColdStoreOwnedTypeTests
 {
     public class OPart { public string? Code { get; set; } public string? Note { get; set; } }
     public class OItem { public string Sku { get; set; } = ""; public int Qty { get; set; } }
+    public class ONum { public int No { get; set; } public string V { get; set; } = ""; }
     public class OLine { public string Text { get; set; } = ""; }
     public class OInner { public string? Deep { get; set; } }
     public class OOuter { public string? Tag { get; set; } public OInner? Inner { get; set; } }
@@ -27,6 +28,7 @@ public sealed class JsonColdStoreOwnedTypeTests
         public OPart? Part { get; set; }
         public List<OItem> Items { get; set; } = new();
         public List<OLine> Lines { get; set; } = new();
+        public List<ONum> Nums { get; set; } = new();
         public OOuter? Nested { get; set; }
         public OAddr? Home { get; set; }
         public OAddr? Work { get; set; }
@@ -56,6 +58,11 @@ public sealed class JsonColdStoreOwnedTypeTests
                 {
                     l.WithOwner().HasForeignKey("OwnerId");
                     l.HasKey("OwnerId", "Text");
+                });
+                x.OwnsMany(y => y.Nums, l =>
+                {
+                    l.WithOwner().HasForeignKey("OwnerId");
+                    l.HasKey("OwnerId", "No");
                 });
                 x.OwnsOne(y => y.Nested, n => n.OwnsOne(z => z.Inner));
                 x.OwnsOne(y => y.Home);
@@ -110,6 +117,7 @@ public sealed class JsonColdStoreOwnedTypeTests
                 Id = "o1", Name = "n1", Part = new OPart { Code = "P1", Note = "pn" },
                 Items = { new OItem { Sku = "a", Qty = 1 }, new OItem { Sku = "b", Qty = 2 } },
                 Lines = { new OLine { Text = "l1" }, new OLine { Text = "l2" } },
+                Nums = Enumerable.Range(1, 12).Select(n => new ONum { No = n, V = "v" + n }).ToList(),
                 Nested = new OOuter { Tag = "T", Inner = new OInner { Deep = "D" } },
                 Home = new OAddr { Street = "h1" }, Work = new OAddr { Street = "w1" },
                 Req = new OPart { Code = "R1" },
@@ -376,5 +384,56 @@ public sealed class JsonColdStoreOwnedTypeTests
         }
 
         Assert.Equal(Run(mem), Run(jcs));
+    }
+
+    [Fact]
+    public void AnOwnerRemovedByAStubTakesItsOwnedRecordsWithIt()
+    {
+        using var jcs = Seeded("jcs");
+        using (var c = jcs.Open())
+        {
+            c.Owners.Remove(new OOwner { Id = "o1" });
+            c.SaveChanges();
+        }
+
+        var left = Directory.EnumerateFiles(jcs.Path, "*.json", SearchOption.AllDirectories)
+            .Where(f => f.Contains("records") && File.ReadAllText(f).Contains("\"o1\"")).ToList();
+        Assert.Empty(left);
+        using var read = jcs.Open();
+        Assert.Equal(new[] { "o2", "o3" }, read.Owners.AsNoTracking().OrderBy(x => x.Id).Select(x => x.Id).ToArray());
+        Assert.Equal(3, read.Owners.AsNoTracking().Single(x => x.Id == "o3").Items.Count);
+    }
+
+    [Fact]
+    public void AnInsertedOwnerStartsWithNoOwnedRecordsOfItsKey()
+    {
+        using var jcs = Seeded("jcs");
+        // The owner's own record goes, as an older version leaves it: the owned records stay.
+        var ownerFolder = Directory.EnumerateDirectories(Path.Combine(jcs.Path, "entities"))
+            .Single(d => File.Exists(Path.Combine(d, "records", "o1.json")) && File.ReadAllText(Path.Combine(d, "records", "o1.json")).Contains("\"Name\""));
+        File.Delete(Path.Combine(ownerFolder, "records", "o1.json"));
+        using (var c = jcs.Open())
+        {
+            c.Owners.Add(new OOwner { Id = "o1", Name = "again", Req = new OPart { Code = "RA" } });
+            c.SaveChanges();
+        }
+
+        using var read = jcs.Open();
+        var again = read.Owners.AsNoTracking().Single(x => x.Id == "o1");
+        Assert.Null(again.Part);
+        Assert.Empty(again.Items);
+        Assert.Empty(again.Nums);
+        Assert.Null(again.Nested);
+        Assert.Equal("RA", again.Req.Code);
+    }
+
+    [Fact]
+    public void OwnedCollectionIsInKeyOrderAsNumbers()
+    {
+        using var mem = Seeded("mem");
+        using var jcs = Seeded("jcs");
+        string Nums(Store s) { using var c = s.Open(); return string.Join(",", c.Owners.AsNoTracking().Single(x => x.Id == "o1").Nums.Select(n => n.No)); }
+        Assert.Equal("1,2,3,4,5,6,7,8,9,10,11,12", Nums(mem));
+        Assert.Equal(Nums(mem), Nums(jcs));
     }
 }

@@ -81,6 +81,8 @@ internal sealed class JsonColdStoreEntityRecordStore
     private bool? _folderIgnoresCase;
 
     /// <summary>Asked once per store instance, and only when a key with an encoded name needs it.</summary>
+    internal JsonColdStoreModelDescriptor ModelDescriptor => _modelDescriptor;
+
     internal bool FolderIgnoresCase => _folderIgnoresCase ??= JsonColdStoreKeyCheck.FolderIgnoresCase(_session.Options);
 
     /// <summary>The stored SHA-256 of a record's file bytes, or null when none is stored.</summary>
@@ -1114,14 +1116,15 @@ internal sealed class JsonColdStoreEntityRecordStore
     internal async Task DeleteEntityAsync(
         object entity,
         JsonColdStoreEntityDescriptor descriptor,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IUpdateEntry? updateEntry = null)
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(descriptor);
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
         await BuildMissingIndexFilesAsync(descriptor, cancellationToken);
-        var recordId = descriptor.CreateRecordIdFromEntity(entity);
+        var recordId = descriptor.CreateRecordIdFromEntity(entity, updateEntry);
 
         _session.Records.StageRecordDelete(_batch, descriptor.EntityName, recordId);
         await _hashStore.RemoveAsync(descriptor.EntityName, recordId, cancellationToken);
