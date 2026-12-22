@@ -560,7 +560,8 @@ public sealed class JsonColdStoreKeyCollisionTests
             {
                 m.Entity<KeyRow<PlainId>>().HasKey(x => x.Key);
                 m.Entity<KeyRow<PlainId>>().Property(x => x.Key).ValueGeneratedNever()
-                    .HasConversion(v => v.V, v => new PlainId(v));
+                    .HasConversion(v => v.V, v => new PlainId(v))
+                    .HasAnnotation("JSONColdStore:StoreWithoutConverter", true);
             },
             (i, v) => new KeyRow<PlainId> { Key = new PlainId(i), Val = v },
             i => [new PlainId(i)],
@@ -576,7 +577,8 @@ public sealed class JsonColdStoreKeyCollisionTests
             {
                 m.Entity<KeyRow<PlainClassId>>().HasKey(x => x.Key);
                 m.Entity<KeyRow<PlainClassId>>().Property(x => x.Key).ValueGeneratedNever()
-                    .HasConversion(v => v.V, v => new PlainClassId(v));
+                    .HasConversion(v => v.V, v => new PlainClassId(v))
+                    .HasAnnotation("JSONColdStore:StoreWithoutConverter", true);
             },
             (i, v) => new KeyRow<PlainClassId> { Key = new PlainClassId(i), Val = v },
             i => [new PlainClassId(i)],
@@ -591,7 +593,8 @@ public sealed class JsonColdStoreKeyCollisionTests
             m =>
             {
                 m.Entity<KeyPlainMeas>().HasKey(x => new { x.DeviceId, x.At });
-                m.Entity<KeyPlainMeas>().Property(x => x.At).HasConversion(v => v.V, v => new PlainId(v));
+                m.Entity<KeyPlainMeas>().Property(x => x.At).HasConversion(v => v.V, v => new PlainId(v))
+                    .HasAnnotation("JSONColdStore:StoreWithoutConverter", true);
             },
             (i, v) => new KeyPlainMeas { DeviceId = "d1", At = new PlainId(i), Val = v },
             i => ["d1", new PlainId(i)],
@@ -736,13 +739,15 @@ public sealed class JsonColdStoreKeyCollisionTests
         {
             m.Entity<KeyRow<FieldId>>().HasKey(x => x.Key);
             m.Entity<KeyRow<FieldId>>().Property(x => x.Key).ValueGeneratedNever()
-                .HasConversion(v => v.Value(), v => new FieldId(v));
+                .HasConversion(v => v.Value(), v => new FieldId(v))
+                .HasAnnotation("JSONColdStore:StoreWithoutConverter", true);
         };
         KeyDb<KeyRow<PublicFieldId>>.Configure = m =>
         {
             m.Entity<KeyRow<PublicFieldId>>().HasKey(x => x.Key);
             m.Entity<KeyRow<PublicFieldId>>().Property(x => x.Key).ValueGeneratedNever()
-                .HasConversion(v => v.V, v => new PublicFieldId { V = v });
+                .HasConversion(v => v.V, v => new PublicFieldId { V = v })
+                .HasAnnotation("JSONColdStore:StoreWithoutConverter", true);
         };
         var privateField = new DbContextOptionsBuilder<KeyDb<KeyRow<FieldId>>>()
             .UseJsonColdStoreDatabase(Path.Combine(Path.GetTempPath(), "jcs-keys-" + Guid.NewGuid().ToString("N")))
