@@ -68,7 +68,7 @@ public sealed class JsonColdStoreCaseInsensitiveNamesTests
         await using (var created = new KeyDb<KeyRow<string>>(options))
             await created.Database.EnsureCreatedAsync();
 
-        var ignoresCase = JsonColdStoreKeyCheck.FolderIgnoresCase(new JsonColdStoreOptionsBuilder(directory).Build());
+        var ignoresCase = JsonColdStoreKeyCheck.FolderIgnoresCase(new JsonColdStoreOptions { DatabaseDirectory = directory });
         await using (var context = new KeyDb<KeyRow<string>>(options))
         {
             context.Add(new KeyRow<string> { Key = Low, Val = "low" });
