@@ -136,17 +136,26 @@ internal sealed class JsonColdStoreEntityRecordStore
             .Select(entity => JsonColdStoreNameEncoder.EncodePathSegment(entity.EntityName))
             .ToHashSet(StringComparer.Ordinal);
         var entitiesDirectory = JsonColdStorePathValidator.GetSafeChildPath(_session.Options.DatabaseDirectory, "entities");
-        if (Directory.Exists(entitiesDirectory))
+        if (JsonColdStoreFileSystem.DirectoryExists(entitiesDirectory))
         {
+            // Links are skipped, as the directory walker does: nothing is deleted through one.
             foreach (var folder in Directory.EnumerateDirectories(entitiesDirectory).Order(StringComparer.Ordinal))
             {
                 var name = Path.GetFileName(folder);
                 var indexFolder = Path.Combine(folder, "indexes");
-                if (known.Contains(name) || !Directory.Exists(indexFolder))
+                if (known.Contains(name)
+                    || JsonColdStoreFileSystem.IsReparsePoint(folder)
+                    || !JsonColdStoreFileSystem.DirectoryExists(indexFolder)
+                    || JsonColdStoreFileSystem.IsReparsePoint(indexFolder))
+                {
                     continue;
+                }
 
                 foreach (var file in Directory.EnumerateFiles(indexFolder, "*.json").Order(StringComparer.Ordinal))
-                    batch.Delete(["entities", name, "indexes", Path.GetFileName(file)]);
+                {
+                    if (!JsonColdStoreFileSystem.IsReparsePoint(file))
+                        batch.Delete(["entities", name, "indexes", Path.GetFileName(file)]);
+                }
 
                 report.UnknownTypesCleared.Add(name);
             }

@@ -486,6 +486,25 @@ public sealed class JsonColdStoreOldIndexTests
         Assert.Equal("u0,u1,u2,u3,u4,u5,u9", string.Join(",", await UqIndexAsync(directory)));
     }
 
+    [Fact]
+    public async Task NothingIsDeletedThroughALinkedFolderUnderEntities()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating a link needs a privilege there.
+
+        var directory = await OldStoreAsync();
+        var outside = NewDirectory();
+        Directory.CreateDirectory(Path.Combine(outside, "indexes"));
+        var file = Path.Combine(outside, "indexes", "keep.json");
+        await File.WriteAllTextAsync(file, "{}");
+        Directory.CreateSymbolicLink(Path.Combine(directory, "entities", "n_bGluaw"), outside);
+
+        await SaveOneAsync(directory);
+
+        Assert.True(File.Exists(file));
+        Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
+    }
+
     private static async Task<IReadOnlyList<string>> UqIndexAsync(string directory) =>
         (await new JsonColdStoreIndexStore(Options(directory), false)
             .ReadAllRecordIdsAsync(EntityName(typeof(Uq)), "Code")).ToArray();
