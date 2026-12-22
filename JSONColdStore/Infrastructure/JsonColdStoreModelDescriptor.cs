@@ -655,6 +655,25 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
         return true;
     }
 
+    // The hash that goes with KeysEqual: equal keys give the same one, however their values are written.
+    internal int KeyHash(IReadOnlyList<object?> keyValues)
+    {
+        var hash = new HashCode();
+        for (var index = 0; index < Properties.Count; index++)
+        {
+            var property = Properties[index];
+            var comparer = property.Metadata?.GetKeyValueComparer();
+            var value = keyValues[index];
+            hash.Add(comparer is not null && property.ClrType.IsInstanceOfType(value)
+                ? comparer.GetHashCode(value)
+                : value is null
+                    ? 0
+                    : System.Collections.StructuralComparisons.StructuralEqualityComparer.GetHashCode(value));
+        }
+
+        return hash.ToHashCode();
+    }
+
     // Used where records are matched by name in a dictionary: the name of an exact-text key, and for a
     // checked key the name and the exact text, so that two keys with one name stay apart.
     internal string CreateLookupKey(object? keyValue)

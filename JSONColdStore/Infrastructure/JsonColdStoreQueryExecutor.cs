@@ -33,6 +33,10 @@ internal static class JsonColdStoreQueryExecutor
             .GetMethod(nameof(ExecuteTask), BindingFlags.NonPublic | BindingFlags.Static)
         ?? throw new InvalidOperationException("The JSONColdStore query executor is misconfigured.");
     private static readonly object RejectedByFilter = new();
+
+    // A test lets a save happen between the two reads of a query that filters on related records. A read
+    // without the writer lock is then repeated as a whole (JsonColdStoreCommitSequence.ReadConsistentAsync).
+    internal static readonly AsyncLocal<Action?> BeforeSecondRead = new();
     private static readonly MethodInfo ExecuteUpdateTypedMethod =
         typeof(JsonColdStoreQueryExecutor)
             .GetMethod(nameof(ExecuteUpdateTyped), BindingFlags.NonPublic | BindingFlags.Static)
@@ -775,6 +779,7 @@ internal static class JsonColdStoreQueryExecutor
         if (chosen.Count == 0)
             return chosen;
 
+        BeforeSecondRead.Value?.Invoke();
         var candidates = await ReadCandidatesAsync<TEntity>(
                 options,
                 queryContext,
@@ -786,14 +791,12 @@ internal static class JsonColdStoreQueryExecutor
         await LoadOwnedForQueryAsync(entityStore, modelDescriptor, entityDescriptor, plan, candidates, cancellationToken)
             .ConfigureAwait(false);
 
-        // A record name can be shared by different keys, so the key values decide.
-        var byName = candidates.ToLookup(entity => entityDescriptor.CreateRecordIdFromEntity(entity), StringComparer.Ordinal);
+        // Matched by the key values, as EF Core compares keys.
         object?[] KeyOf(TEntity entity) =>
             entityDescriptor.Key.Properties.Select(property => property.GetValue(entity)).ToArray();
+        var byKey = candidates.ToLookup(KeyOf, new JsonColdStoreKeyValuesComparer(entityDescriptor.Key));
         return chosen
-            .Select(wanted => byName[entityDescriptor.CreateRecordIdFromEntity(wanted)].First(candidate =>
-                candidate.GetType() == wanted.GetType()
-                && entityDescriptor.Key.KeysEqual(KeyOf(candidate), KeyOf(wanted))))
+            .Select(wanted => byKey[KeyOf(wanted)].First(candidate => candidate.GetType() == wanted.GetType()))
             .ToList();
     }
 
@@ -3509,7 +3512,7 @@ internal sealed class JsonColdStoreKeyValuesComparer(JsonColdStoreKeyDescriptor 
     public bool Equals(object?[]? left, object?[]? right) =>
         left is not null && right is not null && key.KeysEqual(left, right);
 
-    public int GetHashCode(object?[] values) => key.CreateRecordIdFromValues(values).GetHashCode(StringComparison.Ordinal);
+    public int GetHashCode(object?[] values) => key.KeyHash(values);
 }
 
 internal sealed record JsonColdStoreQueryOrdering(LambdaExpression KeySelector, bool Descending);
