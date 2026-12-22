@@ -627,7 +627,8 @@ public sealed class JsonColdStorePlainRecordTests : IDisposable
     /// </summary>
     private async Task<string> AssertRejectedAsync(string fileText)
     {
-        var options = Options();
+        // The messages name the values with this setting only (JsonColdStoreSensitiveDataTests).
+        var options = new DbContextOptionsBuilder<NoteContext>(Options()).EnableSensitiveDataLogging().Options;
         await SeedAsync(
             options,
             new Note { Id = 1, Title = "seed" },

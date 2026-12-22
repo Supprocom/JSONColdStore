@@ -127,28 +127,9 @@ internal static class JsonColdStoreKeyCheck
                 continue;
 
             throw new DbUpdateException(
-                $"The JSONColdStore folder ignores case, so {Describe(other)} and {Describe(path)} "
+                $"The JSONColdStore folder ignores case, so the files '{other}' and '{path}' "
                 + "would share one file. Nothing was saved.");
         }
-    }
-
-    private static string Describe(string path)
-    {
-        var segments = path.Split('/');
-        if (segments.Length == 4 && segments[0] == "entities" && segments[2] == "records")
-        {
-            var stem = Path.GetFileNameWithoutExtension(segments[3]);
-            try
-            {
-                return $"the record with key \"{JsonColdStoreNameEncoder.DecodeRecordName(stem).Replace("\u001F", "\\u001F", StringComparison.Ordinal)}\"";
-            }
-            catch (Exception exception) when (exception is InvalidDataException or ArgumentException or FormatException)
-            {
-                return "the file " + path;
-            }
-        }
-
-        return "the file " + path;
     }
 
     // A key type of one's own whose JSON is empty (a struct with only fields or private members) leaves

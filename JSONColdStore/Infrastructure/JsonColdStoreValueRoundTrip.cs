@@ -233,7 +233,9 @@ internal static class JsonColdStoreValueRoundTrip
             {
                 // Whatever the type's own code throws here, it would throw at every read of the record.
                 cause = exception;
-                reason = (exception.InnerException ?? exception).Message;
+                // The type's own message can quote the value: it stays in the inner exception.
+                var thrown = exception.InnerException ?? exception;
+                reason = descriptor.Key.ShowsValues ? thrown.Message : $"Reading it back fails with {thrown.GetType().Name}.";
             }
 
             var held = value.GetType();
@@ -243,7 +245,7 @@ internal static class JsonColdStoreValueRoundTrip
                 $"The JSONColdStore entity '{descriptor.EntityName}' property '{path}' of type '{shown}'"
                 + (held == shown ? string.Empty : type == shownType ? $", which holds a '{held}'," : $", converted to a '{held}',")
                 + $" would not come back from the store as it is, in the record with the key "
-                + $"{descriptor.Key.DescribeKey(descriptor.Key.GetKeyValues(entity, entry))}. {reason} Nothing was saved. "
+                + $"{descriptor.Key.ShowKey(descriptor.Key.GetKeyValues(entity, entry))}. {reason} Nothing was saved. "
                 + "Give the type public properties with setters or a [JsonConstructor], use a built-in type for the property, "
                 + "or put [JsonIgnore] on a member that need not be stored.",
                 cause,

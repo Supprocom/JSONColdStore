@@ -174,7 +174,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 catch (Exception exception) when (exception is InvalidOperationException or InvalidDataException)
                 {
                     throw new InvalidOperationException(
-                        $"The record '{record.RecordId}' of '{descriptor.EntityName}' can't be converted: "
+                        $"The record '{FileName(descriptor.EntityName, record.RecordId)}' of '{descriptor.EntityName}' can't be converted: "
                         + $"{exception.Message} Nothing was changed.",
                         exception);
                 }
@@ -457,14 +457,11 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         object?[] first,
         object?[] second)
     {
-        static string Text(object?[] key) => string.Join(
-            ", ",
-            key.Select(value => value is byte[] bytes
-                ? Convert.ToHexString(bytes)
-                : Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)));
-
+        var keys = descriptor.Key.ShowsValues
+            ? $"the keys {descriptor.Key.ShowPlainKey(first)} and {descriptor.Key.ShowPlainKey(second)}"
+            : "two keys " + descriptor.Key.ShowPlainKey(first);
         return new InvalidOperationException(
-            $"Converting the keys of '{descriptor.EntityName}' would make the keys ({Text(first)}) and ({Text(second)}) "
+            $"Converting the keys of '{descriptor.EntityName}' would make {keys} "
             + "one key. Nothing was changed. Change or delete one of the two records first.");
     }
 }

@@ -28,9 +28,10 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
         JsonColdStoreConverterCheck.CheckOnce(model);
 
         var materializer = context.GetService<IStructuralTypeMaterializerSource>();
+        var showsValues = JsonColdStoreSensitiveData.IsShown(context);
         var entities = model.GetEntityTypes()
             .OrderBy(entityType => entityType.Name, StringComparer.Ordinal)
-            .Select(entityType => CreateEntityDescriptor(entityType) with
+            .Select(entityType => CreateEntityDescriptor(entityType, showsValues) with
             {
                 EntityType = entityType,
                 Materializer = materializer,
@@ -97,7 +98,7 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
                 $"The entity type '{displayName}' is not part of the JSONColdStore model.");
     }
 
-    private static JsonColdStoreEntityDescriptor CreateEntityDescriptor(IEntityType entityType)
+    private static JsonColdStoreEntityDescriptor CreateEntityDescriptor(IEntityType entityType, bool showsValues)
     {
         JsonColdStoreComplexValues.ThrowIfUnsupported(entityType);
 
@@ -159,7 +160,7 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             entityType.ClrType,
             entityType.HasSharedClrType,
             properties,
-            new JsonColdStoreKeyDescriptor(keyProperties),
+            new JsonColdStoreKeyDescriptor(keyProperties) { ShowsValues = showsValues },
             indexes,
             referenceNavigations,
             collectionNavigations,
@@ -349,12 +350,9 @@ internal sealed record JsonColdStoreEntityDescriptor(
             }
             catch (InvalidOperationException exception) when (property.IsConverted)
             {
-                var key = string.Join(
-                    ", ",
-                    Key.GetKeyValues(entity, updateEntry)
-                        .Select(value => Convert.ToString(value, CultureInfo.InvariantCulture)));
+                var key = Key.ShowPlainKey(Key.GetKeyValues(entity, updateEntry));
                 throw new InvalidOperationException(
-                    $"The value converter of '{EntityName}.{property.Name}' failed for the record with key ({key}). "
+                    $"The value converter of '{EntityName}.{property.Name}' failed for the record with key {key}. "
                     + "Nothing was saved.",
                     exception);
             }
@@ -737,7 +735,23 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
         return NeedsCheck(keyValues) ? recordId + "\u0000" + DescribeKey(keyValues) : recordId;
     }
 
-    // The exact text of a key for messages: fractions of a second, every byte, U+001F visible.
+    // Whether messages may name the values of a key or property (EnableSensitiveDataLogging).
+    internal bool ShowsValues { get; init; }
+
+    internal string ShowKey(IReadOnlyList<object?> keyValues) => Show(ShowsValues ? DescribeKey(keyValues) : "");
+
+    // Without the property's converter: for a message about a converter that failed.
+    internal string ShowPlainKey(IReadOnlyList<object?> keyValues) => Show(ShowsValues
+        ? "(" + string.Join(", ", keyValues.Select(value => value is byte[] bytes
+            ? Convert.ToHexString(bytes)
+            : Convert.ToString(value, CultureInfo.InvariantCulture))) + ")"
+        : "");
+
+    // A text that holds a key, or the names of the key's properties in its place.
+    internal string Show(string key) =>
+        ShowsValues ? key : "{'" + string.Join("', '", PropertyNames) + "'} (EnableSensitiveDataLogging shows the value)";
+
+    // The exact text of a key, for messages with EnableSensitiveDataLogging: fractions of a second, every byte, U+001F visible.
     // A key with a value converter is shown by its converted value (a type of its own has no text of
     // its own: every value reads as the type name).
     internal string DescribeKey(IReadOnlyList<object?> keyValues)
@@ -791,7 +805,7 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
         catch (InvalidOperationException exception) when (exception.InnerException is not null)
         {
             throw new InvalidOperationException(
-                $"{exception.Message} The key: {Convert.ToString(modelValue, CultureInfo.InvariantCulture)}.",
+                $"{exception.Message} The key: {ShowPlainKey([modelValue])}.",
                 exception);
         }
         return CreateRecordIdPart(

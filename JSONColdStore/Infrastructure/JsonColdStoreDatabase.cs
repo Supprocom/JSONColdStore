@@ -275,11 +275,15 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             if (missing.Length == 0)
                 continue;
 
+            var shown = JsonColdStoreSensitiveData.IsShown(entry.ToEntityEntry().Context);
             var key = entry.EntityType.FindPrimaryKey()?.Properties
-                .Select(property => property.Name + ": " + Convert.ToString(entry.GetCurrentValue(property), CultureInfo.InvariantCulture));
+                .Select(property => shown
+                    ? property.Name + ": " + Convert.ToString(entry.GetCurrentValue(property), CultureInfo.InvariantCulture)
+                    : property.Name);
             throw new DbUpdateException(
                 $"Required properties '{string.Join("', '", missing)}' are missing for an instance of entity type "
-                + $"'{entry.EntityType.DisplayName()}' with the key value '{{{string.Join(", ", key ?? [])}}}'. Nothing was saved.",
+                + $"'{entry.EntityType.DisplayName()}' with the key value '{{{string.Join(", ", key ?? [])}}}'"
+                + (shown ? ". Nothing was saved." : " (EnableSensitiveDataLogging shows the value). Nothing was saved."),
                 [entry]);
         }
     }
@@ -422,12 +426,9 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 }
                 catch (InvalidOperationException exception) when (exception.InnerException is not null)
                 {
-                    var key = string.Join(
-                        ", ",
-                        write.Descriptor.Key.GetKeyValues(write.Entity, write.Entry)
-                            .Select(value => Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)));
+                    var key = write.Descriptor.Key.ShowPlainKey(write.Descriptor.Key.GetKeyValues(write.Entity, write.Entry));
                     throw new InvalidOperationException(
-                        $"{exception.Message} The record of '{write.Descriptor.EntityName}' with key ({key}).",
+                        $"{exception.Message} The record of '{write.Descriptor.EntityName}' with key {key}.",
                         exception);
                 }
                 var pendingKey = string.Join(

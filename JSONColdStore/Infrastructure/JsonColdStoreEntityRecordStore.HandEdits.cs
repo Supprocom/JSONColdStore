@@ -660,7 +660,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 throw new InvalidDataException(
                     $"The JSONColdStore unique index '{index.StorageName}' of '{descriptor.EntityName}' has one value in "
                     + "two or more record files: "
-                    + string.Join(", ", same.Select(record => $"'{paths.GetValueOrDefault(record.RecordId, record.RecordId)}'"))
+                    + string.Join(", ", same.Select(record => $"'{paths.GetValueOrDefault(record.RecordId, FileName(descriptor.EntityName, record.RecordId))}'"))
                     + ". Change the value in all but one of them.");
             }
         }

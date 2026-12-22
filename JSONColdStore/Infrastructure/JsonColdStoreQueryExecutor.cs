@@ -474,7 +474,7 @@ internal static class JsonColdStoreQueryExecutor
                 {
                     throw JsonColdStoreEntityRecordStore.KeyInTwoTypes(
                         entityStore.Options,
-                        descriptor.Key.DescribeKey(descriptor.Key.GetKeyValues(entity)),
+                        descriptor.Key.ShowKey(descriptor.Key.GetKeyValues(entity)),
                         (holding[0].Type.EntityName, holding[0].RecordId),
                         (holding[1].Type.EntityName, holding[1].RecordId));
                 }

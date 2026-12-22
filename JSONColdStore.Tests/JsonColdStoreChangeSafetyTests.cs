@@ -112,7 +112,7 @@ public sealed class JsonColdStoreChangeSafetyTests
         public DbSet<Ruled> Ruleds => Set<Ruled>();
 
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
-            options.UseJsonColdStoreDatabase(directory, store =>
+            options.EnableSensitiveDataLogging().UseJsonColdStoreDatabase(directory, store =>
             {
                 store.UseFsyncOnWrite(false);
                 store.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);

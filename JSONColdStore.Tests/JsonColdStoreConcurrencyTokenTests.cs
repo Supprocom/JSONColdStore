@@ -597,7 +597,7 @@ public sealed class JsonColdStoreConcurrencyTokenTests
             if (inMemory)
                 options.UseInMemoryDatabase(directory);
             else
-                options.UseJsonColdStoreDatabase(directory);
+                options.EnableSensitiveDataLogging().UseJsonColdStoreDatabase(directory);
         }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
