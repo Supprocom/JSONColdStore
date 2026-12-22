@@ -148,7 +148,7 @@ internal sealed class JsonColdStoreSnapshotStore
                      directory,
                      shouldSkipDirectory: IsSkippedSnapshotDirectory))
         {
-            if (!IsTemporaryFile(file))
+            if (!JsonColdStoreTemporaryFileCleaner.IsTemporaryFile(file))
                 yield return file;
         }
     }
@@ -174,7 +174,4 @@ internal sealed class JsonColdStoreSnapshotStore
             snapshotDirectory,
             [.. targetSegments.Take(targetSegments.Count - 1)]);
     }
-
-    private static bool IsTemporaryFile(string path) =>
-        Path.GetFileName(path).Contains(".tmp-", StringComparison.Ordinal);
 }

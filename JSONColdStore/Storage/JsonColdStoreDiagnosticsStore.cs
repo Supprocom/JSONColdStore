@@ -706,7 +706,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
                     continue;
                 }
 
-                if (Path.GetFileName(file).Contains(".tmp-", StringComparison.Ordinal))
+                if (JsonColdStoreTemporaryFileCleaner.IsTemporaryFile(file))
                     count++;
             }
 
