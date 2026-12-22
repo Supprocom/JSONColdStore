@@ -260,7 +260,11 @@ public sealed class TypeSpecRunner<TE, T>(TypeSpec<TE, T> spec) : ITypeSpec
             var objects = rows.Select(row => new TE { Id = row.Id, V = row.V }).ToList();
             IEnumerable<TE> query = objects;
             foreach (var filter in testCase.Filters)
+            {
+                if (Environment.GetEnvironmentVariable("TABLE_DEBUG") == testCase.Name.Replace("#t", "").Replace("#u", ""))
+                    Console.WriteLine("ORACLE " + filter + " => " + ByteContent.Rewrite(filter));
                 query = query.Where(ByteContent.Rewrite(filter).Compile());
+            }
 
             return query.Select(row => row.Id).OrderBy(id => id).ToList();
         }
@@ -362,8 +366,9 @@ public static class ByteContent
 
         protected override Expression VisitMethodCall(MethodCallExpression node)
         {
-            Expression? source = node.Object is null && node.Arguments.Count == 2 ? node.Arguments[0] : node.Object;
-            Expression? item = node.Object is null && node.Arguments.Count == 2 ? node.Arguments[1] : node.Arguments.Count == 1 ? node.Arguments[0] : null;
+            var span = node.Object is null && node.Arguments.Count == 3 && node.Method.DeclaringType == typeof(MemoryExtensions);
+            Expression? source = node.Object is null && (node.Arguments.Count == 2 || span) ? node.Arguments[0] : node.Object;
+            Expression? item = node.Object is null && (node.Arguments.Count == 2 || span) ? node.Arguments[1] : node.Arguments.Count == 1 ? node.Arguments[0] : null;
             while (source is UnaryExpression { NodeType: ExpressionType.Convert } wrapped
                    && typeof(IEnumerable<byte[]>).IsAssignableFrom(wrapped.Operand.Type))
             {

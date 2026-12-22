@@ -46,6 +46,19 @@ internal sealed class JsonColdStoreLegacyRecordStore
         return LegacyRecordFileExists(descriptor, recordId);
     }
 
+    /// <summary>Whether the old layout holds a record of the entity that has not been imported yet.</summary>
+    internal bool EntityHasRecords(JsonColdStoreEntityDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (descriptor.IsSharedType)
+            return SharedRowsDocumentExists(descriptor);
+
+        var entityDirectory = GetEntityDirectory(descriptor);
+        return LegacyDirectoryExistsAndIsSafe(entityDirectory)
+            && Directory.EnumerateFiles(entityDirectory, "*.json").Any(file =>
+                JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName(Path.GetFileName(file), out _));
+    }
+
     internal async Task<byte[]> ReadRecordAsync(
         JsonColdStoreEntityDescriptor descriptor,
         string recordId,
@@ -620,6 +633,10 @@ internal sealed class JsonColdStoreLegacyRecordStore
         descriptor.IsSharedType
             ? descriptor.EntityName
             : descriptor.ClrType.Name;
+
+    /// <summary>The old-layout folders this reader would read for the model; the only ones a conversion may touch.</summary>
+    internal static string[] GetLegacyFolderNames(JsonColdStoreModelDescriptor model) =>
+        [.. model.Entities.Select(GetLegacyEntityDirectoryName).Distinct(StringComparer.Ordinal)];
 }
 
 internal sealed record JsonColdStoreLegacyRecord(string RecordId, byte[] Payload);

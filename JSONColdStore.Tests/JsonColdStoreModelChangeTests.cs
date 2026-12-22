@@ -124,7 +124,10 @@ public sealed class JsonColdStoreModelChangeTests
         using (var context = Open<IndexedContext>(root))
         {
             Assert.Single(context.Widgets.Where(w => w.Name == "a").ToList());
-            Assert.Single(context.Widgets.ToList());
+
+            // No filter uses an index, so this needs an explicit scan whether or not an index is built yet.
+            var exception = Assert.Throws<NotSupportedException>(() => context.Widgets.ToList());
+            Assert.Contains("full scan", exception.Message);
         }
 
         Assert.Equal(before, Snapshot(root));

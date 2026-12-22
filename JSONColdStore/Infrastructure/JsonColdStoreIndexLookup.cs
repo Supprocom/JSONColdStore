@@ -98,21 +98,23 @@ internal static class JsonColdStoreIndexLookup
     private static bool IsNullText(object? value) =>
         string.Equals(Convert.ToString(value, CultureInfo.InvariantCulture), NullKeyText, StringComparison.Ordinal);
 
+    // The one list of types whose text is exact is JsonColdStoreKeyDescriptor.HasExactText. The other types
+    // are told apart here by what their text does: the same for equal values (looked up as it is, and
+    // the filter decides), or not (decimal, DateTimeOffset, 0.0 and -0.0), or nothing usable.
     private static TextKind Classify(object? value)
     {
         switch (value)
         {
             case null:
                 return TextKind.Exact;
-            case bool or byte or sbyte or short or ushort or int or uint or long or ulong or char or string
-                or Guid or DateOnly or TimeSpan or Enum:
+            case var exact when JsonColdStoreKeyDescriptor.HasExactText(exact.GetType()):
                 return TextKind.Exact;
-            case DateTime or TimeOnly:
+            case DateTime or TimeOnly or TimeSpan:
                 return TextKind.Shortened;
             case float f:
-                return f == 0 ? TextKind.SeveralTexts : TextKind.Exact;
+                return f == 0 ? TextKind.SeveralTexts : TextKind.Shortened;
             case double d:
-                return d == 0 ? TextKind.SeveralTexts : TextKind.Exact;
+                return d == 0 ? TextKind.SeveralTexts : TextKind.Shortened;
             case decimal or DateTimeOffset:
                 return TextKind.SeveralTexts;
             default:

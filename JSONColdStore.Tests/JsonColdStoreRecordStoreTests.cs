@@ -415,7 +415,7 @@ public sealed class JsonColdStoreRecordStoreTests
     }
 
     [Fact]
-    public async Task ReadRecordAsyncQuarantinesChecksumCorruptRecord()
+    public async Task ReadRecordAsyncThrowsOnChecksumCorruptRecordAndMovesNothing()
     {
         var root = NewTempDirectory();
         var options = new JsonColdStoreOptionsBuilder(root)
@@ -434,14 +434,12 @@ public sealed class JsonColdStoreRecordStoreTests
 
         await Assert.ThrowsAsync<InvalidDataException>(() => store.ReadRecordAsync("Entity", "1"));
 
-        Assert.False(store.RecordExists("Entity", "1"));
-        var quarantineDirectory = Path.Combine(root, "_quarantine", "records");
-        Assert.True(Directory.Exists(quarantineDirectory));
-        Assert.Single(Directory.GetFiles(quarantineDirectory, "*.jcs"));
+        Assert.True(store.RecordExists("Entity", "1"));
+        Assert.False(Directory.Exists(Path.Combine(root, "_quarantine")));
     }
 
     [Fact]
-    public async Task ReadRecordAsyncPrunesExpiredQuarantineFiles()
+    public async Task RepairAllRecordsAsyncPrunesExpiredQuarantineFilesAndKeepsTheFreshOneItMoved()
     {
         var root = NewTempDirectory();
         var quarantineDirectory = Path.Combine(root, "_quarantine", "records");
@@ -464,14 +462,15 @@ public sealed class JsonColdStoreRecordStoreTests
         bytes[^1] ^= 0x7F;
         await File.WriteAllBytesAsync(recordPath, bytes);
 
-        await Assert.ThrowsAsync<InvalidDataException>(() => store.ReadRecordAsync("Entity", "1"));
+        await store.RepairAllRecordsAsync();
 
         Assert.False(File.Exists(expiredFile));
-        Assert.Single(Directory.GetFiles(quarantineDirectory, "*.jcs"));
+        Assert.Single(Directory.GetFiles(quarantineDirectory, "*.jcs", SearchOption.AllDirectories));
+        Assert.False(Directory.Exists(Path.Combine(root, "_quarantine", "kept")));
     }
 
     [Fact]
-    public async Task ReadRecordAsyncRejectsReparsePointQuarantineDirectory()
+    public async Task RepairAllRecordsAsyncRejectsReparsePointQuarantineDirectory()
     {
         var root = NewTempDirectory();
         var outside = NewTempDirectory();
@@ -491,17 +490,17 @@ public sealed class JsonColdStoreRecordStoreTests
         JsonColdStoreReparsePointTestHelper.CreateRequiredDirectoryLink(
                 Path.Combine(root, "_quarantine"),
                 outside,
-                nameof(ReadRecordAsyncRejectsReparsePointQuarantineDirectory));
+                nameof(RepairAllRecordsAsyncRejectsReparsePointQuarantineDirectory));
 
         await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
-            () => store.ReadRecordAsync("Entity", "quarantine-reparse"));
+            () => store.RepairAllRecordsAsync());
 
         Assert.True(store.RecordExists("Entity", "quarantine-reparse"));
         Assert.Empty(Directory.EnumerateFileSystemEntries(outside));
     }
 
     [Fact]
-    public async Task ReadRecordAsyncKeepsFreshQuarantineWhenCorruptSourceTimestampIsExpired()
+    public async Task RepairAllRecordsAsyncKeepsFreshQuarantineWhenCorruptSourceTimestampIsExpired()
     {
         var root = NewTempDirectory();
         var quarantineDirectory = Path.Combine(root, "_quarantine", "records");
@@ -521,14 +520,14 @@ public sealed class JsonColdStoreRecordStoreTests
         await File.WriteAllBytesAsync(recordPath, bytes);
         File.SetLastWriteTimeUtc(recordPath, DateTime.UtcNow.Subtract(TimeSpan.FromDays(10)));
 
-        await Assert.ThrowsAsync<InvalidDataException>(() => store.ReadRecordAsync("Entity", "old-corrupt"));
+        await store.RepairAllRecordsAsync();
 
-        var quarantineFile = Assert.Single(Directory.GetFiles(quarantineDirectory, "*.jcs"));
+        var quarantineFile = Assert.Single(Directory.GetFiles(quarantineDirectory, "*.jcs", SearchOption.AllDirectories));
         Assert.True(File.GetLastWriteTimeUtc(quarantineFile) > DateTime.UtcNow.Subtract(TimeSpan.FromDays(1)));
     }
 
     [Fact]
-    public async Task ReadAllRecordsAsyncQuarantinesChecksumCorruptRecord()
+    public async Task ReadAllRecordsAsyncThrowsOnChecksumCorruptRecordAndMovesNothing()
     {
         var root = NewTempDirectory();
         var options = new JsonColdStoreOptionsBuilder(root)
@@ -552,12 +551,12 @@ public sealed class JsonColdStoreRecordStoreTests
             }
         });
 
-        Assert.False(store.RecordExists("Entity", "1"));
-        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "records"), "*.jcs"));
+        Assert.True(store.RecordExists("Entity", "1"));
+        Assert.False(Directory.Exists(Path.Combine(root, "_quarantine")));
     }
 
     [Fact]
-    public async Task VerifyAllRecordsAsyncQuarantinesMalformedCurrentRecordName()
+    public async Task VerifyAllRecordsAsyncRejectsMalformedCurrentRecordNameAndMovesNothing()
     {
         var root = NewTempDirectory();
         var options = new JsonColdStoreOptionsBuilder(root)
@@ -573,8 +572,8 @@ public sealed class JsonColdStoreRecordStoreTests
 
         await Assert.ThrowsAsync<InvalidDataException>(() => store.VerifyAllRecordsAsync());
 
-        Assert.False(File.Exists(malformedPath));
-        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "records"), "*.jcs"));
+        Assert.True(File.Exists(malformedPath));
+        Assert.False(Directory.Exists(Path.Combine(root, "_quarantine")));
     }
 
     [Fact]
@@ -657,7 +656,7 @@ public sealed class JsonColdStoreRecordStoreTests
         Assert.Equal(0, result.VerifiedRecords);
         Assert.Equal(1, result.QuarantinedRecords);
         Assert.False(File.Exists(malformedPath));
-        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "records"), "*.jcs"));
+        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "kept"), "*.jcs", SearchOption.AllDirectories));
     }
 
     [Fact]
@@ -710,7 +709,7 @@ public sealed class JsonColdStoreRecordStoreTests
         Assert.Equal(0, result.VerifiedRecords);
         Assert.Equal(1, result.QuarantinedRecords);
         Assert.False(File.Exists(malformedPath));
-        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "records"), "*.jcs"));
+        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "kept"), "*.jcs", SearchOption.AllDirectories));
     }
 
     [Fact]
@@ -1103,12 +1102,12 @@ public sealed class JsonColdStoreRecordStoreTests
             payloadLength: 7);
         await WriteManifestAsync(root, manifest);
 
-        var result = await store.RecoverPendingManifestsAsync();
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.RecoverPendingManifestsAsync());
 
-        Assert.Equal(0, result.CompletedManifests);
-        Assert.Equal(1, result.FailedManifests);
         Assert.False(File.Exists(ManifestPath(root, manifest.ManifestId)));
         Assert.True(File.Exists(Path.Combine(root, "_transactions", "failed", manifest.ManifestId.ToString("N") + ".json")));
+        var second = await store.RecoverPendingManifestsAsync();
+        Assert.Equal(0, second.CompletedManifests);
     }
 
     [Fact]
@@ -1125,12 +1124,12 @@ public sealed class JsonColdStoreRecordStoreTests
         Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
         await File.WriteAllTextAsync(manifestPath, "not json");
 
-        var result = await store.RecoverPendingManifestsAsync();
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.RecoverPendingManifestsAsync());
 
-        Assert.Equal(0, result.CompletedManifests);
-        Assert.Equal(1, result.FailedManifests);
         Assert.False(File.Exists(manifestPath));
         Assert.True(File.Exists(Path.Combine(root, "_transactions", "failed", manifestId.ToString("N") + ".json")));
+        var second = await store.RecoverPendingManifestsAsync();
+        Assert.Equal(0, second.CompletedManifests);
     }
 
     [Fact]
@@ -1148,12 +1147,12 @@ public sealed class JsonColdStoreRecordStoreTests
             envelope: true);
         await WriteManifestAsync(root, manifest);
 
-        var result = await store.RecoverPendingManifestsAsync();
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.RecoverPendingManifestsAsync());
 
-        Assert.Equal(0, result.CompletedManifests);
-        Assert.Equal(1, result.FailedManifests);
         Assert.False(File.Exists(ManifestPath(root, manifest.ManifestId)));
         Assert.True(File.Exists(Path.Combine(root, "_transactions", "failed", manifest.ManifestId.ToString("N") + ".json")));
+        var second = await store.RecoverPendingManifestsAsync();
+        Assert.Equal(0, second.CompletedManifests);
     }
 
     [Fact]

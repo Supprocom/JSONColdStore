@@ -1,0 +1,469 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
+using T = JSONColdStore.Tests.JsonColdStoreEncryptExistingStoreTests;
+
+#pragma warning disable CA1416
+
+namespace JSONColdStore.Tests;
+
+/// <summary>
+/// Cases around the conversion of a plain store that a key was added to: folders that are not the store's,
+/// unreadable files, leftovers from before the key, incomplete snapshots, a wrong integrity key.
+/// Public API only, so the same file can run against 0.2.0.
+/// </summary>
+public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
+{
+    private static async Task SaveWithKeyAsync(string directory, JsonColdStoreEncryptionKey key, T.Variant variant = T.Variant.Plain, bool logged = false)
+    {
+        await using var context = new T.StoreContext(directory, T.Configure(variant, key), logged);
+        context.Customers.Add(new T.Customer { Id = "new", Name = T.Marker("NEW"), City = "newcity", Code = "newcode" });
+        await context.SaveChangesAsync();
+    }
+
+    private static async Task<JsonColdStoreDiagnosticsResult> DiagnosticsAsync(string directory, JsonColdStoreEncryptionKey key)
+    {
+        await using var context = new T.StoreContext(directory, T.Configure(T.Variant.Plain, key));
+        return await context.Database.GetJsonColdStoreDiagnosticsAsync();
+    }
+
+    private static string WriteFile(string directory, string relative, string content)
+    {
+        var path = Path.Combine(directory, relative.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, content);
+        return path;
+    }
+
+    private static string CustomerRecordsDirectory(string directory) =>
+        Path.Combine(
+            Directory.GetDirectories(Path.Combine(directory, "entities"))
+                .Single(path => JsonColdStoreNameEncoder.DecodePathSegment(Path.GetFileName(path)).EndsWith("Customer", StringComparison.Ordinal)),
+            "records");
+
+    // ----- 1. folders that are not ours --------------------------------------------------------
+
+    [Fact]
+    public async Task FoldersThatAreNotTheModelsAreLeftAloneAndNamed()
+    {
+        var store = await T.BuildPlainStoreAsync(T.Variant.Plain);
+        var foreign = new[]
+        {
+            "Properties/launchSettings.json",
+            "obj/project.assets.json",
+            ".git/x.json",
+            "Foreign/_index_a/y.txt",
+        };
+        var before = new Dictionary<string, byte[]>();
+        foreach (var relative in foreign)
+        {
+            var path = WriteFile(store.Directory, relative, "{\"profiles\":{\"foreign\":1}}");
+            before[relative] = File.ReadAllBytes(path);
+        }
+
+        using var key = T.NewKey();
+        await SaveWithKeyAsync(store.Directory, key, logged: true);
+
+        foreach (var relative in foreign)
+        {
+            Assert.True(File.Exists(Path.Combine(store.Directory, relative)), relative);
+            Assert.Equal(before[relative], File.ReadAllBytes(Path.Combine(store.Directory, relative)));
+        }
+
+        // The folder of a type in the model is still converted.
+        Assert.Equal(0x01, File.ReadAllBytes(Path.Combine(store.Directory, "Customer", "legacy1.json"))[0]);
+        var warning = string.Join("\n", T.LogSink.For(store.Directory, 63001, 63002));
+        Assert.Contains("Not encrypted, because it doesn't belong to the model", warning);
+        Assert.Contains("Properties", warning);
+        Assert.Contains("obj", warning);
+        Assert.DoesNotContain(".git", warning);
+        Assert.DoesNotContain("Foreign", warning);
+    }
+
+    // ----- 2. an unknown folder under entities/ ------------------------------------------------
+
+    [Fact]
+    public async Task AFolderUnderEntitiesThatIsNotAnEncodedNameDoesNotBlockSavesWithoutAKey()
+    {
+        var store = await T.BuildPlainStoreAsync(T.Variant.Plain);
+        WriteFile(store.Directory, "entities/Note/records/x.json", "{\"Id\":\"x\"}");
+
+        // What 0.2.0 does with such a folder: saves work.
+        await using var context = new T.StoreContext(store.Directory, T.Configure(T.Variant.Plain));
+        context.Customers.Add(new T.Customer { Id = "plainnew", Name = "n", City = "c", Code = "plaincode" });
+        await context.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task AFolderUnderEntitiesThatIsNotAnEncodedNameIsLeftAloneAndNamedAndTheConversionFinishes()
+    {
+        var store = await T.BuildPlainStoreAsync(T.Variant.Plain);
+        var path = WriteFile(store.Directory, "entities/Note/records/x.json", "{\"Id\":\"x\"}");
+        var before = File.ReadAllBytes(path);
+        using var key = T.NewKey();
+
+        await SaveWithKeyAsync(store.Directory, key, logged: true);
+
+        Assert.Equal(before, File.ReadAllBytes(path));
+        Assert.Empty(T.FindMarkers(store.Directory, store.Markers));
+        Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
+        Assert.Contains("entities/Note", string.Join("\n", T.LogSink.For(store.Directory, 63001, 63002)));
+    }
+
+    // ----- 3. a wrong integrity key during the conversion --------------------------------------
+
+    [Fact]
+    public async Task AWrongIntegrityKeyDuringTheConversionLosesNothingForTheRightOne()
+    {
+        var directory = T.NewDirectory();
+        var right = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var wrong = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        using var key = T.NewKey();
+        NoVerifyKey = key;
+        Action<JsonColdStoreOptionsBuilder> Configure(JsonColdStoreIntegrityKey integrity, bool encrypted, bool verifyOnRead = false) =>
+            builder =>
+            {
+                builder.UseFsyncOnWrite(false).UseChecksums(verifyOnRead: verifyOnRead).UseIntegrityKey(integrity);
+                if (encrypted)
+                    builder.UseEncryptionKey(key);
+            };
+
+        await using (var context = new T.StoreContext(directory, Configure(right, false)))
+        {
+            for (var i = 1; i <= 12; i++)
+                context.Customers.Add(T.NewCustomer(i));
+            await context.SaveChangesAsync();
+        }
+
+        var expected = new[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }.Select(T.NewCustomer).OrderBy(c => c.Id).ToList();
+
+        // The wrong integrity key: a write that goes through. Whatever it does, the records must survive for the right key.
+        try
+        {
+            await using var context = new T.StoreContext(directory, Configure(wrong, true));
+            await context.Database.RebuildJsonColdStoreIndexesAsync();
+        }
+        catch (Exception)
+        {
+            // An error is allowed here; losing records is not.
+        }
+
+        // Reading with the right integrity key and no check on read: the records are inside, whole.
+        await using (var reader = new T.StoreContext(directory, ConfigureNoVerify(right)))
+        {
+            var read = (await reader.Database.ScanJsonColdStoreAsync<T.Customer>()).OrderBy(c => c.Id).ToList();
+            Assert.Equal(expected, read);
+            foreach (var customer in read)
+            {
+                var byCity = await reader.Database.ReadJsonColdStoreIndexAsync<T.Customer>(nameof(T.Customer.City), customer.City);
+                Assert.Equal(customer.Id, Assert.Single(byCity).Id);
+            }
+        }
+
+        // Reading with the wrong key and the check on: the inner checksum does not match, and that stays an error.
+        await using var wrongReader = new T.StoreContext(directory, Configure(wrong, true, verifyOnRead: true));
+        await Assert.ThrowsAsync<InvalidDataException>(() => wrongReader.Database.ScanJsonColdStoreAsync<T.Customer>());
+    }
+
+    private static Action<JsonColdStoreOptionsBuilder> ConfigureNoVerify(JsonColdStoreIntegrityKey integrity) =>
+        builder => builder.UseFsyncOnWrite(false).UseChecksums().UseIntegrityKey(integrity).UseEncryptionKey(NoVerifyKey!);
+
+    private static JsonColdStoreEncryptionKey? NoVerifyKey;
+
+    // ----- 4. files that cannot be looked at ---------------------------------------------------
+
+    public static TheoryData<string> Unreadable => new() { "records", "quarantine", "snapshot", "record" };
+
+    [Theory]
+    [MemberData(nameof(Unreadable))]
+    public async Task AnUnreadableFolderOrFileStopsTheConversionWithAnErrorAndTheNextWriteFinishesIt(string what)
+    {
+        Assert.NotEqual(0u, geteuid());
+        var store = await T.BuildPlainStoreAsync(T.Variant.Plain);
+        var path = what switch
+        {
+            "records" => CustomerRecordsDirectory(store.Directory),
+            "quarantine" => Path.Combine(store.Directory, "_quarantine"),
+            "snapshot" => Directory.GetDirectories(Path.Combine(store.Directory, "_snapshots")).Single(),
+            _ => Directory.GetFiles(CustomerRecordsDirectory(store.Directory)).OrderBy(f => f, StringComparer.Ordinal).First(),
+        };
+        using var key = T.NewKey();
+        var original = File.GetUnixFileMode(path);
+        try
+        {
+            File.SetUnixFileMode(path, what == "record" ? UnixFileMode.None : UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveWithKeyAsync(store.Directory, key));
+            Assert.Contains(Path.GetFileName(path), exception.ToString());
+            var diagnostics = await DiagnosticsAsync(store.Directory, key);
+            Assert.True(diagnostics.EncryptionPending);
+            Assert.Null(diagnostics.EncryptedExistingStoreAt);
+        }
+        finally
+        {
+            File.SetUnixFileMode(path, original);
+        }
+
+        await SaveWithKeyAsync(store.Directory, key);
+        Assert.Empty(T.FindMarkers(store.Directory, store.Markers));
+        Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc")]
+    private static extern uint geteuid();
+
+    // ----- 5. plain leftovers from before the key ----------------------------------------------
+
+    [Fact]
+    public async Task LeftoversOfKilledWritesAreGoneOrEncryptedAfterTheFirstWriteWithAKey()
+    {
+        var store = await T.BuildPlainStoreAsync(T.Variant.Plain);
+        var recordsDirectory = CustomerRecordsDirectory(store.Directory);
+        var entitySegment = Path.GetFileName(Path.GetDirectoryName(recordsDirectory)!);
+        var markers = new List<string>(store.Markers);
+        string M(string name) { markers.Add(T.Marker(name)); return T.Marker(name); }
+
+        File.WriteAllText(Path.Combine(recordsDirectory, "c9.json.tmp-aaaa"), M("TMPREC"));
+        WriteFile(store.Directory, "_store.json.tmp-bbbb", M("TMPROOT"));
+        WriteFile(store.Directory, "_transactions/staged/0123456789abcdef0123456789abcdef/0.json", M("ORPHAN"));
+        WriteFile(store.Directory, "_transactions/failed/cccc.json", M("FAILED2"));
+        var journalId = "fedcba9876543210fedcba9876543210";
+        WriteFile(store.Directory, $"_transactions/staged/{journalId}/0.json", $"{{\"Id\":\"p1\",\"Name\":\"{M("PENDING")}\",\"City\":\"pc\",\"Code\":\"pcode\"}}");
+        WriteFile(
+            store.Directory,
+            $"_transactions/pending/{journalId}.json",
+            $"{{\"journalId\":\"{Guid.ParseExact(journalId, "N")}\",\"createdAt\":\"2026-01-01T00:00:00+00:00\",\"operations\":[{{\"action\":\"publish\",\"target\":[\"entities\",\"{entitySegment}\",\"records\",\"p1.json\"],\"staged\":[\"_transactions\",\"staged\",\"{journalId}\",\"0.json\"]}}]}}");
+
+        using var key = T.NewKey();
+        await SaveWithKeyAsync(store.Directory, key);
+
+        Assert.Empty(T.FindMarkers(store.Directory, markers));
+    }
+
+    // ----- 6. incomplete snapshots of 0.2.0 ----------------------------------------------------
+
+    private static List<string> SnapshotFiles(string snapshot) =>
+        JsonColdStoreDirectoryWalker.EnumerateFiles(snapshot).ToList();
+
+    /// <summary>A copy of the snapshot as a killed copy loop leaves it: the first files whole, the next one cut off.</summary>
+    private static string CutCopy(string snapshot, int whole, string suffix)
+    {
+        var target = snapshot + suffix;
+        var files = SnapshotFiles(snapshot);
+        for (var i = 0; i <= whole && i < files.Count; i++)
+        {
+            var relative = Path.GetRelativePath(snapshot, files[i]);
+            var bytes = File.ReadAllBytes(files[i]);
+            var path = Path.Combine(target, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllBytes(path, i < whole ? bytes : bytes[..(bytes.Length / 2)]);
+        }
+
+        return target;
+    }
+
+    private static HashSet<string> Shape(string snapshot) =>
+        Directory.EnumerateFiles(snapshot, "*", SearchOption.AllDirectories)
+            .Select(file => Path.GetRelativePath(snapshot, file).Replace('\\', '/'))
+            .Where(name => !name.StartsWith("_locks/") && !name.StartsWith("_events/") && !name.StartsWith("_transactions/") && name != "_store.json")
+            .Select(name => name.Contains("/records/") && name.EndsWith(".json") ? name[..^5] + ".jcs" : name)
+            .ToHashSet();
+
+    [Fact]
+    public async Task IncompleteSnapshotsAreConvertedAndStayAsIncompleteAsTheyWere()
+    {
+        var store = await T.BuildPlainStoreAsync(T.Variant.Plain);
+        var snapshot = Directory.GetDirectories(Path.Combine(store.Directory, "_snapshots")).Single();
+        var total = SnapshotFiles(snapshot).Count;
+        var cuts = new List<string>();
+        foreach (var whole in Enumerable.Range(0, 10).Select(i => i * total / 10).Distinct())
+        {
+            // A cut _store.json or commit counter cannot be opened at all; they have their own test below.
+            if (SnapshotFiles(snapshot).ElementAtOrDefault(whole) is { } next
+                && Path.GetFileName(next) is "_store.json" or "commits.json")
+                continue;
+
+            cuts.Add(CutCopy(snapshot, whole, $"-cut{whole}"));
+        }
+
+        var shapes = cuts.ToDictionary(cut => cut, Shape);
+        using var key = T.NewKey();
+        await SaveWithKeyAsync(store.Directory, key);
+
+        Assert.Empty(T.FindMarkers(store.Directory, store.Markers));
+        foreach (var cut in cuts)
+            Assert.Equal(shapes[cut].Order(), Shape(cut).Order());
+        Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
+    }
+
+    [Theory]
+    [InlineData("_store.json")]
+    [InlineData("_transactions/commits.json")]
+    public async Task ASnapshotThatCannotBeOpenedFailsAfterTheMainStoreIsConvertedAndSaysHowToFinish(string cutFile)
+    {
+        var store = await T.BuildPlainStoreAsync(T.Variant.Plain);
+        var snapshot = Directory.GetDirectories(Path.Combine(store.Directory, "_snapshots")).Single();
+        var broken = snapshot + "-broken";
+        var whole = SnapshotFiles(snapshot).FindIndex(file => Path.GetRelativePath(snapshot, file).Replace('\\', '/') == cutFile);
+        Assert.True(whole >= 0);
+        CutCopy(snapshot, whole, "-broken");
+        using var key = T.NewKey();
+
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveWithKeyAsync(store.Directory, key));
+
+        Assert.Contains("-broken", exception.Message);
+        Assert.Contains("Repair or delete", exception.Message);
+        Assert.DoesNotContain(T.FindMarkers(store.Directory, store.Markers), hit => !hit.StartsWith("_snapshots"));
+        Assert.True((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
+
+        Directory.Delete(broken, recursive: true);
+        await SaveWithKeyAsync(store.Directory, key);
+        Assert.Empty(T.FindMarkers(store.Directory, store.Markers));
+        Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
+    }
+
+    // ----- 3b. refusing before the switch when the integrity key is the wrong one --------------
+
+    private static Action<JsonColdStoreOptionsBuilder> Keyed(JsonColdStoreIntegrityKey integrity, JsonColdStoreEncryptionKey? key = null, bool verifyOnRead = false) =>
+        builder =>
+        {
+            builder.UseFsyncOnWrite(false).UseChecksums(verifyOnRead: verifyOnRead).UseIntegrityKey(integrity);
+            if (key is not null)
+                builder.UseEncryptionKey(key);
+        };
+
+    private static Dictionary<string, string> FolderBytes(string directory) =>
+        Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
+            .Where(file => !file.Contains($"{Path.DirectorySeparatorChar}_locks{Path.DirectorySeparatorChar}"))
+            .ToDictionary(file => Path.GetRelativePath(directory, file), file => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))));
+
+    private static async Task<string> BuildKeyedStoreAsync(JsonColdStoreIntegrityKey right)
+    {
+        var directory = T.NewDirectory();
+        await using var context = new T.StoreContext(directory, Keyed(right));
+        for (var i = 1; i <= 12; i++)
+            context.Customers.Add(T.NewCustomer(i));
+        await context.SaveChangesAsync();
+        return directory;
+    }
+
+    [Fact]
+    public async Task AWrongIntegrityKeyRefusesTheConversionBeforeAnythingIsWrittenAndTheRightKeyConvertsAfterwards()
+    {
+        var right = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var wrong = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var directory = await BuildKeyedStoreAsync(right);
+        using var key = T.NewKey();
+        var before = FolderBytes(directory);
+
+        await using (var context = new T.StoreContext(directory, Keyed(wrong, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
+            Assert.Equal(
+                "The integrity key doesn't match the one this store was written with. Nothing was changed. "
+                + "Use the store's own integrity key, then add the encryption key.",
+                exception.Message);
+        }
+
+        Assert.Equal(before, FolderBytes(directory));
+
+        await using (var context = new T.StoreContext(directory, Keyed(right, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            await context.SaveChangesAsync();
+        }
+
+        await using var reader = new T.StoreContext(directory, Keyed(right, key, verifyOnRead: true));
+        Assert.Equal(13, (await reader.Database.ScanJsonColdStoreAsync<T.Customer>()).Count);
+        Assert.Equal(13, (await reader.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
+    }
+
+    [Fact]
+    public async Task AFewRecordsSavedUnderAWrongKeyDoNotStopTheConversionWhenTheFirstRecordMatches()
+    {
+        var right = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var wrong = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var directory = await BuildKeyedStoreAsync(right);
+        await using (var context = new T.StoreContext(directory, Keyed(wrong)))
+        {
+            context.Customers.Add(T.NewCustomer(99));
+            await context.SaveChangesAsync();
+        }
+
+        using var key = T.NewKey();
+        await using (var context = new T.StoreContext(directory, Keyed(right, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            await context.SaveChangesAsync();
+        }
+
+        Assert.False((await DiagnosticsAsync(directory, key)).EncryptionPending);
+    }
+
+    [Theory]
+    [InlineData("wrong")]
+    [InlineData("damaged")]
+    public async Task TheFirstRecordUnderAWrongKeyOrDamagedDoesNotRefuseTheRightKey(string odd)
+    {
+        var right = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var wrong = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var directory = await BuildKeyedStoreAsync(right);
+        if (odd == "wrong")
+        {
+            // c1 is the first record by name, saved again under a wrong key.
+            await using var context = new T.StoreContext(directory, Keyed(wrong));
+            var c1 = await context.Customers.FindAsync("c1");
+            c1!.Name = "changed";
+            await context.SaveChangesAsync();
+        }
+        else
+        {
+            var first = Directory.GetFiles(CustomerRecordsDirectory(directory)).OrderBy(f => f, StringComparer.Ordinal).First();
+            var bytes = File.ReadAllBytes(first);
+            bytes[^1] ^= 0xFF;
+            File.WriteAllBytes(first, bytes);
+        }
+
+        using var key = T.NewKey();
+        await using (var context = new T.StoreContext(directory, Keyed(right, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            await context.SaveChangesAsync();
+        }
+
+        Assert.False((await DiagnosticsAsync(directory, key)).EncryptionPending);
+    }
+
+    [Fact]
+    public async Task AnIncompleteSnapshotThatCantBeDeletedIsNamedAfterTheRestIsEncryptedAndPendingStaysTrue()
+    {
+        Assert.False(OperatingSystem.IsWindows(), "The folder is made undeletable with a Unix file mode.");
+        var store = await T.BuildPlainStoreAsync(T.Variant.Plain);
+        var leftover = T.Marker("LEFTOVER");
+        var snapshots = Path.Combine(store.Directory, "_snapshots");
+        var incomplete = ".incomplete-dead";
+        WriteFile(store.Directory, "_snapshots/" + incomplete + "/Customer/records/x.json", leftover);
+        using var key = T.NewKey();
+
+        File.SetUnixFileMode(snapshots, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveWithKeyAsync(store.Directory, key));
+
+            Assert.Contains(incomplete, exception.Message);
+            Assert.Contains("Repair or delete", exception.Message);
+            Assert.DoesNotContain(T.FindMarkers(store.Directory, [.. store.Markers, leftover]), hit => !hit.StartsWith("_snapshots/" + incomplete));
+            Assert.True((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
+        }
+        finally
+        {
+            File.SetUnixFileMode(snapshots, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        await SaveWithKeyAsync(store.Directory, key);
+        Assert.Empty(T.FindMarkers(store.Directory, [.. store.Markers, leftover]));
+        Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
+    }
+}

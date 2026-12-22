@@ -149,7 +149,8 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
         {
             var documented = file.Contains($"{Path.DirectorySeparatorChar}_locks{Path.DirectorySeparatorChar}")
                 || file.EndsWith(".jsonl", StringComparison.Ordinal)
-                || Path.GetFileName(file) == "commits.json";
+                || Path.GetFileName(file) == "commits.json"
+                || Path.GetFileName(file) == "_snapshot.json";
             if (!documented)
                 Assert.True(JsonColdStorePayloadCodec.IsEnvelope(File.ReadAllBytes(file)), file);
         }
@@ -569,6 +570,33 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
         Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(File.ReadAllBytes(Path.Combine(snapshot, "_model.json"))));
     }
 
+    [Fact]
+    public async Task AnIncompleteSnapshotFolderOfAPlainStoreIsDeletedWhenTheKeyIsAdded()
+    {
+        var store = await BuildPlainStoreAsync(Variant.Plain);
+        var snapshot = Directory.GetDirectories(Path.Combine(store.Directory, "_snapshots")).Single();
+        var incomplete = Path.Combine(store.Directory, "_snapshots", ".incomplete-20000101000000000000000-x");
+        CopyDirectory(snapshot, incomplete);
+        File.Delete(Path.Combine(incomplete, "_snapshot.json"));
+        Assert.NotEmpty(FindMarkers(incomplete, store.Markers));
+        using var key = NewKey();
+
+        await AddKeyAndSaveAsync(store, key);
+
+        Assert.False(Directory.Exists(incomplete));
+        Assert.Empty(FindMarkers(store.Directory, store.Markers));
+    }
+
+    private static void CopyDirectory(string from, string to)
+    {
+        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(to, Path.GetRelativePath(from, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target);
+        }
+    }
+
     // ----- batches, cancellation and interruptions ---------------------------------------------
 
     private sealed class SimulatedCrash : Exception;
@@ -584,7 +612,8 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
             Configure(store.Variant, key).Build(store.Directory),
             acquireWriterLock: true,
             cancellationToken,
-            settings);
+            settings,
+            ["Customer", "Ticket", "Note"]);
     }
 
     /// <summary>The names and decoded contents of the records, indexes and the model: what a batch size must not change.</summary>
@@ -900,7 +929,9 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
             options.UseJsonColdStoreDatabase(directory, configure);
             if (logged)
             {
-                options.LogTo(LogSink.Write, LogLevel.Warning);
+                options.LogTo(
+                    (id, level) => level >= LogLevel.Warning,
+                    data => LogSink.Write(data.EventId.Id, data.ToString()));
                 options.ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
             }
         }
@@ -922,14 +953,21 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
         }
     }
 
-    /// <summary>Warnings written through EF's logger, kept per store folder because every message names it.</summary>
+    /// <summary>
+    /// Warnings written through EF's logger, kept per store folder because every message names it. The tests
+    /// here are about the encryption warnings, so they ask by event id (63001 by default, 63002 for the
+    /// folders that were not encrypted); other warnings of the store, such as kept saves, are not theirs.
+    /// </summary>
     internal static class LogSink
     {
-        private static readonly ConcurrentQueue<string> Lines = new();
+        private static readonly ConcurrentQueue<(int Id, string Line)> Lines = new();
 
-        internal static void Write(string line) => Lines.Enqueue(line);
+        internal static void Write(int eventId, string line) => Lines.Enqueue((eventId, line));
 
-        internal static List<string> For(string directory) =>
-            [.. Lines.Where(line => line.Contains(directory, StringComparison.Ordinal))];
+        internal static List<string> For(string directory, params int[] eventIds) =>
+            [.. Lines
+                .Where(entry => (eventIds.Length == 0 ? entry.Id == 63001 : eventIds.Contains(entry.Id))
+                    && entry.Line.Contains(directory, StringComparison.Ordinal))
+                .Select(entry => entry.Line)];
     }
 }
