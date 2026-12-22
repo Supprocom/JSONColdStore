@@ -66,7 +66,10 @@ public sealed record JsonColdStoreEncryptionOptions
     /// <summary>Optional key identifier recorded in encrypted envelopes.</summary>
     public string? KeyId { get; init; }
 
-    /// <summary>Whether an existing plaintext store should be rejected.</summary>
+    /// <summary>
+    /// Whether an existing plaintext store should be rejected. To use it with a plain store, open the store once
+    /// with the key and without this, which encrypts it, then set it.
+    /// </summary>
     public bool RequireEncryptedStore { get; init; }
 }
 

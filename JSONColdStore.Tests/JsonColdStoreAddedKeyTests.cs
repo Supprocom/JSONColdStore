@@ -293,6 +293,119 @@ public sealed class JsonColdStoreAddedKeyTests
             Assert.Equal(before, records.Select(path => Convert.ToBase64String(File.ReadAllBytes(path))));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStoreFileWithoutEncryptionIsRefusedWithRequireEncryptedStore(bool pending)
+    {
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false) with { RequireEncryptedStore = true };
+        await AddAsync(store, withKey: true, 5, 6);
+        var (source, added) = await AddPlainRecordAsync(store);
+
+        // The _store.json of a plain store, changed to say that it is encrypted.
+        var json = File.ReadAllText(Path.Combine(source.Directory, "_store.json"))
+            .Replace("\"encryptionEnabled\": false", "\"encryptionEnabled\": true");
+        Assert.Contains("\"encryptionEnabled\": true", json);
+        if (pending)
+            json = json.Replace("\"policy\"", "\"encryptionPending\": true,\n  \"policy\"");
+        File.WriteAllText(Path.Combine(store.Directory, "_store.json"), json);
+        var addedBytes = File.ReadAllBytes(added);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => AddAsync(store, withKey: true, 7));
+        Assert.Contains("requires an encrypted", exception.Message);
+        await using (var context = store.Context(withKey: true))
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                async () => await context.Database.ReadJsonColdStoreAsync<Person>(1));
+        }
+
+        Assert.Equal(addedBytes, File.ReadAllBytes(added));
+        Assert.Equal(json, File.ReadAllText(Path.Combine(store.Directory, "_store.json")));
+    }
+
+    [Fact]
+    public async Task AMissingStoreAndModelFileStartNoConversionWithRequireEncryptedStore()
+    {
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false) with { RequireEncryptedStore = true };
+        await AddAsync(store, withKey: true, 5, 6);
+        var (_, added) = await AddPlainRecordAsync(store);
+
+        // The first record by name says whether a folder without _store.json and _model.json was encrypted.
+        Assert.Equal(
+            added,
+            Directory.GetFiles(Path.GetDirectoryName(added)!, "*.jcs").Order(StringComparer.Ordinal).First());
+        File.Delete(Path.Combine(store.Directory, "_store.json"));
+        File.Delete(Path.Combine(store.Directory, "_model.json"));
+        var addedBytes = File.ReadAllBytes(added);
+
+        await AddAsync(store, withKey: true, 7);
+
+        await using (var context = store.Context(withKey: true))
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                async () => await context.Database.ReadJsonColdStoreAsync<Person>(1));
+            Assert.NotNull(await context.Database.ReadJsonColdStoreAsync<Person>(5));
+            var diagnostics = await context.Database.GetJsonColdStoreDiagnosticsAsync();
+            Assert.Null(diagnostics.EncryptedExistingStoreAt);
+        }
+
+        Assert.Equal(addedBytes, File.ReadAllBytes(added));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnInterruptedConversionIsFinishedWithAndWithoutRequireEncryptedStore(bool requireEncryptedStore)
+    {
+        var steps = 0;
+        for (var stopAt = 1; ; stopAt++)
+        {
+            var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
+            await BuildPlainStoreAsync(store);
+            var seen = 0;
+            var settings = new JsonColdStoreEncryptionConversionSettings
+            {
+                AfterStep = _ =>
+                {
+                    if (++seen == stopAt)
+                        throw new OperationCanceledException("stop");
+                },
+            };
+
+            try
+            {
+                await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+                    store.Options(withKey: true),
+                    legacyFolders: [nameof(Person)],
+                    conversionSettings: settings);
+                if (seen < stopAt)
+                    break;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            steps++;
+            var finishing = store with { RequireEncryptedStore = requireEncryptedStore };
+            await AddAsync(finishing, withKey: true, 4);
+            Assert.Empty(FilesHoldingTheMarker(finishing));
+            Assert.Equal(["MARKER-1", "MARKER-2", "MARKER-3", "MARKER-4"], await ReadNamesAsync(finishing, withKey: true));
+        }
+
+        Assert.True(steps > 10, $"only {steps} points to stop at");
+    }
+
+    /// <summary>Copies the record of person 1 from a plain store, the source, into the store.</summary>
+    private static async Task<(Store Source, string Added)> AddPlainRecordAsync(Store store)
+    {
+        var source = NewStore(JsonColdStoreCompression.None, integrityKey: false);
+        await AddAsync(source, withKey: false, 1);
+        var record = Assert.Single(Directory.GetFiles(Path.Combine(source.Directory, "entities"), "*.jcs", SearchOption.AllDirectories));
+        var added = Path.Combine(store.Directory, Path.GetRelativePath(source.Directory, record));
+        File.Copy(record, added);
+        return (source, added);
+    }
+
     private static Task WritePendingAsync(Store store, JsonColdStoreWriteManifest manifest) =>
         JsonColdStoreAtomicFileWriter.WriteAsync(
             store.Directory,
@@ -393,13 +506,21 @@ public sealed class JsonColdStoreAddedKeyTests
 
     private sealed record Store(string Directory, JsonColdStoreCompression Compression, JsonColdStoreIntegrityKey? Integrity)
     {
+        public bool RequireEncryptedStore { get; init; }
+
         private void Configure(JsonColdStoreOptionsBuilder builder, bool withKey)
         {
             builder.UseFsyncOnWrite(false).UseCompression(Compression);
             if (Integrity is not null)
                 builder.UseIntegrityKey(Integrity);
             if (withKey)
-                builder.UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(Enumerable.Repeat((byte)3, 32).ToArray()));
+            {
+                builder.UseEncryption(new JsonColdStoreEncryptionOptions
+                {
+                    Key = JsonColdStoreEncryptionKey.FromBytes(Enumerable.Repeat((byte)3, 32).ToArray()),
+                    RequireEncryptedStore = RequireEncryptedStore,
+                });
+            }
         }
 
         internal JsonColdStoreOptions Options(bool withKey)
