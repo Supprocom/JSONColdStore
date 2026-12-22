@@ -99,6 +99,10 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             if (acquireWriterLock && writerLock is null)
                 writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(options, cancellationToken);
 
+            // A wrong integrity key is refused before the first file of a plain store is touched.
+            if (acquireWriterLock)
+                await JsonColdStoreEncryptionConversion.RefuseWrongIntegrityKeyAsync(options, cancellationToken);
+
             var deletedTemporaryFiles = acquireWriterLock
                 ? JsonColdStoreTemporaryFileCleaner.DeleteOrphanedAtomicTempFiles(options.DatabaseDirectory)
                 : 0;
