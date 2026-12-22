@@ -49,3 +49,71 @@ public sealed class JsonColdStoreOwnEqualityContainsTests
         public string Name { get; set; } = "";
     }
 }
+
+// A record that an inner join drops leaves a collection that is a set, not only one that is a list.
+public sealed class JsonColdStoreSetNavigationTests
+{
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADroppedRecordLeavesASet(bool tracked)
+    {
+        var directory = QueryFaultContext.NewDirectory();
+        using (var seed = new ShopContext(directory))
+        {
+            var shown = new Maker { Id = 1 };
+            var hidden = new Maker { Id = 2, Hidden = true };
+            var shop = new Shop { Id = 1 };
+            shop.Items.Add(new Item { Id = 1, Maker = shown });
+            shop.Items.Add(new Item { Id = 2, Maker = hidden });
+            seed.Add(shop);
+            seed.SaveChanges();
+        }
+
+        using var db = new ShopContext(directory);
+        var shops = db.Set<Shop>().Include(shop => shop.Items).ThenInclude(item => item.Maker);
+
+        var loaded = (tracked ? shops.AsTracking() : shops.AsNoTracking()).Single();
+
+        Assert.Equal([1], loaded.Items.Select(item => item.Id).ToArray());
+    }
+
+    private sealed class ShopContext(string path) : QueryFaultContext(path)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Shop>().Property(shop => shop.Id).ValueGeneratedNever();
+            modelBuilder.Entity<Maker>(entity =>
+            {
+                entity.Property(maker => maker.Id).ValueGeneratedNever();
+                entity.HasQueryFilter(maker => !maker.Hidden);
+            });
+            modelBuilder.Entity<Item>(entity =>
+            {
+                entity.Property(item => item.Id).ValueGeneratedNever();
+                entity.HasOne(item => item.Maker).WithMany().IsRequired();
+            });
+        }
+    }
+
+    private sealed class Shop
+    {
+        public int Id { get; set; }
+
+        public HashSet<Item> Items { get; } = [];
+    }
+
+    private sealed class Item
+    {
+        public int Id { get; set; }
+
+        public Maker? Maker { get; set; }
+    }
+
+    private sealed class Maker
+    {
+        public int Id { get; set; }
+
+        public bool Hidden { get; set; }
+    }
+}
