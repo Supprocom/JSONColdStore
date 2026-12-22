@@ -411,7 +411,7 @@ public sealed class JsonColdStoreRecoveryTests
     }
 
     [Fact]
-    public async Task AReadOfAReadOnlyCopyWithAPendingSaveThrowsAtOnceAndSaysWhy()
+    public async Task AReadOfAReadOnlyCopyWithAPendingSaveWaitsTheLimitThenThrowsAndSaysWhy()
     {
         if (OperatingSystem.IsWindows())
             return;
@@ -423,17 +423,81 @@ public sealed class JsonColdStoreRecoveryTests
         MakeReadOnly(root, true);
         try
         {
-            var watch = System.Diagnostics.Stopwatch.StartNew();
             using var context = NewContext(root);
             var exception = Assert.Throws<IOException>(() => context.Accounts.AsNoTracking().ToList());
-            watch.Stop();
 
             Assert.Contains("already counted", exception.Message, StringComparison.Ordinal);
-            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
+            Assert.Contains("may not write to the folder", exception.Message, StringComparison.Ordinal);
         }
         finally
         {
             MakeReadOnly(root, false);
+        }
+    }
+
+    [Fact]
+    public async Task AReaderWithoutWriteAccessWaitsForAWriterThatIsStillAliveAndReadsTheNewValues()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var root = NewDirectory();
+        SeedStore(root);
+        var options = FastOptionsFor(root);
+        using var seed = NewContext(root);
+        await StageSaveAsync(options, seed.Model);
+        using var writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(options);
+        var locks = Path.Combine(root, "_locks");
+        var lockFile = Path.Combine(locks, "write.lock");
+        // This process may not write to the lock folder: it can't take the lock, like a reader of a read-only mount.
+        File.SetUnixFileMode(lockFile, UnixFileMode.UserRead);
+        File.SetUnixFileMode(locks, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            var read = Task.Run(() =>
+            {
+                using var context = NewContext(root);
+                return context.Accounts.AsNoTracking().OrderBy(a => a.Id).Select(a => a.Name).ToList();
+            });
+            await Task.Delay(1000);
+
+            Assert.False(read.IsCompleted);
+
+            // The live writer finishes its save and lets go.
+            await using (var session = await JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(options, writerLock))
+                Assert.Equal(1, session.RecoveryResult.CompletedManifests);
+
+            Assert.Equal(["renamed", "new"], await read);
+        }
+        finally
+        {
+            File.SetUnixFileMode(locks, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(lockFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
+    [Fact]
+    public async Task AReadWhenThePendingFolderCantBeReadThrowsAndNeverShowsOldValues()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var root = NewDirectory();
+        SeedStore(root);
+        using var seed = NewContext(root);
+        await StageSaveAsync(FastOptionsFor(root), seed.Model);
+        var pending = Path.Combine(root, "_transactions", "pending");
+        File.SetUnixFileMode(pending, UnixFileMode.None);
+        try
+        {
+            using var context = NewContext(root);
+            var result = Record.Exception(() => context.Accounts.AsNoTracking().OrderBy(a => a.Id).Select(a => a.Name).ToList());
+
+            Assert.NotNull(result);
+        }
+        finally
+        {
+            File.SetUnixFileMode(pending, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
     }
 

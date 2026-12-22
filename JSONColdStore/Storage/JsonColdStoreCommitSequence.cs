@@ -92,6 +92,7 @@ internal static class JsonColdStoreCommitSequence
 
         var stopwatch = Stopwatch.StartNew();
         var delay = InitialRetryDelay;
+        Exception? cannotWrite = null;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -100,11 +101,21 @@ internal static class JsonColdStoreCommitSequence
             if (HasPendingManifest(options))
             {
                 // A save whose writer is gone is finished here, and the read starts again with a fresh count.
-                if (await JsonColdStoreDatabaseSession.TryFinishPendingSaveAsync(options, cancellationToken).ConfigureAwait(false))
+                var (finished, noPermission) = await JsonColdStoreDatabaseSession
+                    .TryFinishPendingSaveAsync(options, cancellationToken).ConfigureAwait(false);
+                if (finished)
                     continue;
 
+                // Without write access the lock can't be taken, so a writer at work looks the same: wait for it.
+                cannotWrite = noPermission ?? cannotWrite;
                 if (stopwatch.Elapsed >= options.WriterLockTimeout)
-                    throw new InvalidOperationException("The JSONColdStore store is still being written.");
+                {
+                    throw cannotWrite is null
+                        ? new InvalidOperationException("The JSONColdStore store is still being written.")
+                        : JsonColdStoreDatabaseSession.CannotFinish(
+                            cannotWrite,
+                            " This process may not write to the folder, so it can't finish the save itself.");
+                }
             }
             else
             {

@@ -152,10 +152,11 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
 
     /// <summary>
     /// For a reader that meets a pending save: takes the writer lock once, without waiting. Got it, the writer
-    /// is gone, so the save is finished here and true is returned. Taken, a writer is at work: false.
-    /// When the save can't be finished, or the folder can't be written, it throws at once.
+    /// is gone, so the save is finished here and Finished is true. Taken, a writer is at work. When this
+    /// process may not write to the folder it can't take the lock either; that is returned as NoPermission,
+    /// and the caller waits like for a writer at work. When the save can't be finished, it throws at once.
     /// </summary>
-    internal static async Task<bool> TryFinishPendingSaveAsync(
+    internal static async Task<(bool Finished, Exception? NoPermission)> TryFinishPendingSaveAsync(
         JsonColdStoreOptions options,
         CancellationToken cancellationToken)
     {
@@ -168,23 +169,24 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         }
         catch (InvalidOperationException exception) when (exception.InnerException is not UnauthorizedAccessException)
         {
-            return false;
+            return (false, null);
         }
         catch (Exception exception) when (exception is InvalidOperationException or IOException or UnauthorizedAccessException)
         {
-            throw CannotFinish(exception);
+            return (false, exception);
         }
 
         using (writerLock)
             _ = await RecoverAsync(options, cancellationToken);
 
-        return true;
+        return (true, null);
     }
 
-    private static IOException CannotFinish(Exception reason) =>
+    internal static IOException CannotFinish(Exception reason, string detail = "") =>
         new(
             "A save that already counted can't be finished, so reading would show old values. "
             + (reason.InnerException ?? reason).Message
+            + detail
             + " Once that's gone, read again.",
             reason);
 
