@@ -14,6 +14,9 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
     {
         ArgumentNullException.ThrowIfNull(model);
 
+        // Every save, query and library call builds this first. A refused model is refused here each time.
+        JsonColdStoreConverterCheck.CheckOnce(model);
+
         var entities = model.GetEntityTypes()
             .OrderBy(entityType => entityType.Name, StringComparer.Ordinal)
             .Select(CreateEntityDescriptor)

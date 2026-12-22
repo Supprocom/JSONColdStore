@@ -13,11 +13,15 @@ internal sealed class JsonColdStoreTransactionManager :
     private readonly JsonColdStoreOptions _options;
     private JsonColdStoreTransaction? _currentTransaction;
 
-    public JsonColdStoreTransactionManager(IDbContextOptions contextOptions)
+    public JsonColdStoreTransactionManager(IDbContextOptions contextOptions, ICurrentDbContext currentDbContext)
     {
         ArgumentNullException.ThrowIfNull(contextOptions);
+        ArgumentNullException.ThrowIfNull(currentDbContext);
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
+
+        // BeginTransaction never reads the model, so the model's checks run here, at first use.
+        JsonColdStoreConverterCheck.CheckOnce(currentDbContext.Context.Model);
     }
 
     public IDbContextTransaction? CurrentTransaction => _currentTransaction;
