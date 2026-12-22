@@ -4,19 +4,24 @@
     <AssemblyName>JSONColdStore</AssemblyName>
     <RootNamespace>JSONColdStore</RootNamespace>
     <PackageId>Supprocom.JSONColdStore</PackageId>
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
     <Title>JSONColdStore</Title>
     <Authors>mkn8rn</Authors>
     <PackageLicenseFile>PACKAGE-LICENSE.txt</PackageLicenseFile>
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
-    <PackageReleaseNotes>Saves are all or nothing: each SaveChanges is applied as one journal entry, which the next process that opens the store for writing finishes or removes.
-Records are stored as plain, hand-editable JSON files by default, named by their record id when it is a plain name.
-EF Core global query filters apply, and required includes follow EF's inner-join semantics at every level.
-A model change no longer stops a store from opening; the store is reshaped on the next write.
-Fixed: adding an entity whose key is already stored replaced the stored record. The save now fails with a DbUpdateException.
-Fixed: DbSet.Find and FindAsync read every record instead of looking up the key, so they failed under the default scan policy.
-Fixed: on Linux and macOS, a second process could open the store for writing at the same time. The writer lock is now exclusive, and a second writer waits for it.
-Fixed: record names with characters that Windows doesn't allow were accepted on Linux and macOS. They are now rejected on every platform.
+    <PackageReleaseNotes>0.2.1 is a security update. Please update, and make a copy of your store first.
+If you use complex properties, don't go back to 0.2.0: it deletes their values the next time it saves such a record.
+Security: == on a byte[] property, or on a value type of your own without ToString, matched every record. Now the values are compared.
+Security: EF Core value converters (HasConversion) are not applied and were silently ignored. A model that has one now stops at first use; allow a property with the annotation JSONColdStore:StoreWithoutConverter.
+Security: adding an encryption key to an existing store now encrypts the whole store at the first write, and RequireEncryptedStore refuses store files that are not encrypted.
+Fixed: properties without a public setter came back empty, and the next save kept the empty value.
+Fixed: complex properties were not stored, owned types were not loaded, and queries on a base class left out derived records.
+Fixed: changes inside lists, arrays, sets and dictionaries of built-in types were not saved.
+Fixed: a transaction now sees its own saves.
+Fixed: filters on enums found nothing, and filters on dates and times ignored fractions of a second.
+Fixed: HasData rows and seeding callbacks were not run by EnsureCreated.
+Fixed: several ways in which a crash, a missing index file or a file that could not be read lost data or gave too few rows without an error.
+Changed: queries that need related records that are not loaded, and FromSql, now stop with a message. Quarantined files are kept until you delete them.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/Supprocom/JSONColdStore</RepositoryUrl>

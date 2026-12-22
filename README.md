@@ -9,7 +9,7 @@ compressed data at rest, indexed reads, and maintenance tools for verification, 
 ## Installation
 
 ```shell
-dotnet add package Supprocom.JSONColdStore --version 0.2.0
+dotnet add package Supprocom.JSONColdStore --version 0.2.1
 ```
 
 ## Example
