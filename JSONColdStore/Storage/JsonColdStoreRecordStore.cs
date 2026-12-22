@@ -307,6 +307,52 @@ internal sealed class JsonColdStoreRecordStore
             yield return DecodeCurrentRecordId(recordPath);
     }
 
+    // The names of an entity's committed records, kept until the store's commit counter or the folder changes.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Commits, DateTime Changed, string[] Ids)>
+        ListedRecordIds = new(StringComparer.Ordinal);
+
+    /// <summary>The record ids of the committed records, without the changes of a transaction.</summary>
+    internal IReadOnlyList<string> ListStoredRecordIds(string entityName)
+    {
+        var directory = JsonColdStorePathValidator.GetSafeChildPath(
+            _options.DatabaseDirectory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(entityName),
+            "records");
+        if (!CurrentRecordsDirectoryExistsAndIsSafe(directory))
+            return [];
+
+        // Nothing is kept of a listing made while a save was being applied. A file moved by hand changes the
+        // folder's time but not the counter.
+        var pending = JsonColdStoreCommitSequence.HasPendingManifest(_options);
+        var commits = JsonColdStoreCommitSequence.ReadCount(_options);
+        var changed = Directory.GetLastWriteTimeUtc(directory);
+        if (!pending
+            && ListedRecordIds.TryGetValue(directory, out var kept)
+            && kept.Commits == commits
+            && kept.Changed == changed)
+        {
+            return kept.Ids;
+        }
+
+        var ids = JsonColdStoreRecordFiles.Enumerate(directory).Select(DecodeCurrentRecordId).ToArray();
+        if (!pending
+            && !JsonColdStoreCommitSequence.HasPendingManifest(_options)
+            && JsonColdStoreCommitSequence.ReadCount(_options) == commits)
+        {
+            ListedRecordIds[directory] = (commits, changed, ids);
+        }
+
+        return ids;
+    }
+
+    /// <summary>The record ids that the saves of the running transaction have written.</summary>
+    internal IEnumerable<string> ListStagedRecordIds(string entityName) =>
+        Overlay is null
+            ? []
+            : Overlay.RecordNames(JsonColdStoreNameEncoder.EncodePathSegment(entityName))
+                .Select(JsonColdStoreNameEncoder.DecodeRecordName);
+
     private IEnumerable<string> CurrentRecordFiles(string entityName)
     {
         var recordsDirectory = JsonColdStorePathValidator.GetSafeChildPath(

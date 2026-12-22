@@ -474,6 +474,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 && !_session.Records.RecordExists(descriptor.EntityName, names.OldId!)
                 && !_session.LegacyRecords.RecordExists(descriptor, names.OldId!)
                 && !_claimedNames.Contains(ClaimedName(descriptor, names.OldId!))
+                && !(FolderIgnoresCase && StagedUnderThisName(descriptor, names.OldId!))
                     ? names.OldId!
                     : names.ExactId;
         }
@@ -481,6 +482,14 @@ internal sealed class JsonColdStoreEntityRecordStore
         _claimedNames.Add(ClaimedName(descriptor, recordId));
         _resolved[cacheKey] = recordId;
         return recordId;
+    }
+
+    // On a folder that ignores case an earlier save of the transaction may have the name in another case.
+    private bool StagedUnderThisName(JsonColdStoreEntityDescriptor descriptor, string recordId)
+    {
+        var name = ClaimedName(descriptor, recordId);
+        return _session.Records.ListStagedRecordIds(descriptor.EntityName)
+            .Any(staged => ClaimedName(descriptor, staged) == name);
     }
 
     private (string, string) ClaimedName(JsonColdStoreEntityDescriptor descriptor, string recordId)
@@ -558,7 +567,11 @@ internal sealed class JsonColdStoreEntityRecordStore
     {
         if (!_listedRecordIds.TryGetValue(descriptor.EntityName, out var listed))
         {
-            listed = [.. _session.Records.ListRecordIds(descriptor.EntityName)];
+            listed =
+            [
+                .. _session.Records.ListStoredRecordIds(descriptor.EntityName)
+                    .Union(_session.Records.ListStagedRecordIds(descriptor.EntityName), StringComparer.Ordinal),
+            ];
             _listedRecordIds[descriptor.EntityName] = listed;
         }
 
@@ -1358,6 +1371,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         var verifiedRecords = 0;
         var verifiedLegacyRecords = 0;
         var verifiedIndexes = 0;
+        var caseOnly = new List<string>();
 
         var keyOwners = new Dictionary<string, string>(StringComparer.Ordinal);
         var uniqueOwners = new Dictionary<string, (string Entity, string RecordId)>(StringComparer.Ordinal);
@@ -1368,12 +1382,20 @@ internal sealed class JsonColdStoreEntityRecordStore
             var indexRecords = new List<JsonColdStoreVerifiedEntityRecord>();
             var currentRecordIds = new HashSet<string>(StringComparer.Ordinal);
             var recordOfKey = new Dictionary<string, string>(StringComparer.Ordinal);
+            var fileNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             await foreach (var record in _session.Records.ReadAllNamedRecordsAsync(
                 descriptor.EntityName,
                 cancellationToken))
             {
                 var entity = VerifyRecord(record, descriptor);
+                var fileName = JsonColdStoreNameEncoder.EncodeRecordName(record.RecordId);
+                if (!fileNames.TryAdd(fileName, fileName))
+                {
+                    var folder = $"entities/{JsonColdStoreNameEncoder.EncodePathSegment(descriptor.EntityName)}/records/";
+                    caseOnly.Add($"{folder}{fileNames[fileName]} and {folder}{fileName}");
+                }
+
                 var identity = JsonColdStoreKeyNames.Identity(descriptor, entity);
                 if (!recordOfKey.TryAdd(identity, record.RecordId))
                     throw new InvalidDataException(KeyStoredTwice(descriptor, recordOfKey[identity], record.RecordId).Message);
@@ -1406,7 +1428,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         return new JsonColdStoreEntityVerificationResult(
             verifiedRecords,
             verifiedLegacyRecords,
-            verifiedIndexes);
+            verifiedIndexes,
+            caseOnly);
     }
 
     // Over a hierarchy, one key and one value of a unique index belong to one record. A store of version
@@ -2841,7 +2864,8 @@ internal sealed record JsonColdStoreStoredKey(object?[] Values, IReadOnlyList<st
 internal sealed record JsonColdStoreEntityVerificationResult(
     int VerifiedRecords,
     int VerifiedLegacyRecords,
-    int VerifiedIndexes);
+    int VerifiedIndexes,
+    IReadOnlyList<string> FileNamesDifferingOnlyInCase);
 
 internal sealed record JsonColdStoreVerifiedEntityRecord(string RecordId, object Entity);
 

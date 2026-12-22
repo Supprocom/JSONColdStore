@@ -269,6 +269,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                     result.VerifiedLegacyRecords)
                 {
                     VerifiedIndexes = result.VerifiedIndexes,
+                    FileNamesDifferingOnlyInCase = result.FileNamesDifferingOnlyInCase,
                 };
             },
             cancellationToken);

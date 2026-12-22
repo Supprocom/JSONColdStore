@@ -18,6 +18,9 @@ internal sealed class JsonColdStoreJournalBatch
     private ImmutableList<JsonColdStoreJournalPlannedFile> _files = [];
     private ImmutableDictionary<string, IJsonColdStoreBatchDocument> _documents =
         ImmutableDictionary<string, IJsonColdStoreBatchDocument>.Empty;
+    // Per entity folder, the names of the records this batch writes or has written.
+    private ImmutableDictionary<string, ImmutableHashSet<string>> _recordNames =
+        ImmutableDictionary<string, ImmutableHashSet<string>>.Empty;
 
     /// <summary>
     /// With <paramref name="keepsDocuments"/>, as for a transaction, the hash and index documents are held parsed
@@ -68,6 +71,7 @@ internal sealed class JsonColdStoreJournalBatch
         _positions = _positions.Clear();
         _files = _files.Clear();
         _documents = _documents.Clear();
+        _recordNames = _recordNames.Clear();
         ModelCatalogInLine = false;
     }
 
@@ -79,6 +83,7 @@ internal sealed class JsonColdStoreJournalBatch
             _positions = _positions,
             _files = _files,
             _documents = _documents,
+            _recordNames = _recordNames,
             ModelCatalogInLine = ModelCatalogInLine,
         };
     }
@@ -101,6 +106,9 @@ internal sealed class JsonColdStoreJournalBatch
         return false;
     }
 
+    internal IEnumerable<string> RecordNames(string entityFolder) =>
+        _recordNames.GetValueOrDefault(entityFolder) ?? Enumerable.Empty<string>();
+
     private void Set(string[] target, byte[]? content)
     {
         // Every step of every save passes here before anything is written. A name the file system can't hold
@@ -110,6 +118,13 @@ internal sealed class JsonColdStoreJournalBatch
             throw new InvalidOperationException(
                 $"The save would need a file or folder name longer than {JsonColdStoreNameEncoder.MaxFileNameLength} bytes "
                 + "(a key, or the name of an entity or index, is too long). Nothing was changed.");
+        }
+
+        // A delete leaves the name listed: whoever reads the list asks for the record anyway.
+        if (content is not null && target.Length == 4 && target[0] == "entities" && target[2] == "records")
+        {
+            var names = _recordNames.GetValueOrDefault(target[1]) ?? ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal);
+            _recordNames = _recordNames.SetItem(target[1], names.Add(Path.GetFileNameWithoutExtension(target[3])));
         }
 
         var key = Key(target);
