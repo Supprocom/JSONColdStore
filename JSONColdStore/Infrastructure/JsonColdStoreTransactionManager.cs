@@ -187,7 +187,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
     /// What the saves of this transaction have changed, staged as one journal batch that Commit writes. A save
     /// stages into a copy and <see cref="Publish"/>es it only when the whole save is accepted.
     /// </summary>
-    internal JsonColdStoreJournalBatch Batch { get; private set; } = new();
+    internal JsonColdStoreJournalBatch Batch { get; private set; } = new(keepsDocuments: true);
 
     /// <summary>The session of the transaction, or null while nothing was saved in it.</summary>
     internal JsonColdStoreDatabaseSession? Session => _session;

@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -38,6 +39,9 @@ internal sealed class JsonColdStoreHashStore
         string recordId,
         CancellationToken cancellationToken = default)
     {
+        if (Held(entityName) is { } held)
+            return held.Hashes.GetValueOrDefault(recordId);
+
         var hashes = await ReadDocumentAsync(entityName, cancellationToken).ConfigureAwait(false);
         return hashes.TryGetValue(recordId, out var hash) ? hash : null;
     }
@@ -48,6 +52,13 @@ internal sealed class JsonColdStoreHashStore
         string hash,
         CancellationToken cancellationToken = default)
     {
+        if (_batch is { KeepsDocuments: true })
+        {
+            var held = await HoldAsync(entityName, cancellationToken).ConfigureAwait(false);
+            _batch.StageDocument(GetPathSegments(entityName), held.With(held.Hashes.SetItem(recordId, hash)));
+            return;
+        }
+
         var hashes = await ReadDocumentAsync(entityName, cancellationToken).ConfigureAwait(false);
         hashes[recordId] = hash;
         await WriteDocumentAsync(entityName, hashes, cancellationToken).ConfigureAwait(false);
@@ -58,6 +69,14 @@ internal sealed class JsonColdStoreHashStore
         string recordId,
         CancellationToken cancellationToken = default)
     {
+        if (_batch is { KeepsDocuments: true })
+        {
+            var held = await HoldAsync(entityName, cancellationToken).ConfigureAwait(false);
+            if (held.Hashes.ContainsKey(recordId))
+                _batch.StageDocument(GetPathSegments(entityName), held.With(held.Hashes.Remove(recordId)));
+            return;
+        }
+
         var hashes = await ReadDocumentAsync(entityName, cancellationToken).ConfigureAwait(false);
         if (hashes.Remove(recordId))
             await WriteDocumentAsync(entityName, hashes, cancellationToken).ConfigureAwait(false);
@@ -74,10 +93,25 @@ internal sealed class JsonColdStoreHashStore
         CancellationToken cancellationToken = default) =>
         WriteDocumentAsync(entityName, hashes, cancellationToken);
 
+    private JsonColdStoreHeldHashes? Held(string entityName) =>
+        _batch?.FindDocument(GetPathSegments(entityName)) as JsonColdStoreHeldHashes;
+
+    // The document the batch holds, or else the one on disk (or staged as bytes), not yet held.
+    private async Task<JsonColdStoreHeldHashes> HoldAsync(string entityName, CancellationToken cancellationToken) =>
+        Held(entityName)
+        ?? new JsonColdStoreHeldHashes(
+            this,
+            ImmutableSortedDictionary.CreateRange(
+                StringComparer.Ordinal,
+                await ReadDocumentAsync(entityName, cancellationToken).ConfigureAwait(false)));
+
     private async Task<Dictionary<string, string>> ReadDocumentAsync(
         string entityName,
         CancellationToken cancellationToken)
     {
+        if (Held(entityName) is { } held)
+            return new Dictionary<string, string>(held.Hashes, StringComparer.Ordinal);
+
         var segments = GetPathSegments(entityName);
         byte[] bytes;
         if (_batch is not null && _batch.TryGet(segments, out var pending))
@@ -115,9 +149,7 @@ internal sealed class JsonColdStoreHashStore
         Dictionary<string, string> hashes,
         CancellationToken cancellationToken)
     {
-        var ordered = new SortedDictionary<string, string>(hashes, StringComparer.Ordinal);
-        var json = JsonSerializer.SerializeToUtf8Bytes(ordered, HashJsonOptions);
-        var bytes = _protectDocuments ? JsonColdStorePayloadCodec.Encode(json, _options) : json;
+        var bytes = Serialize(hashes);
         var segments = GetPathSegments(entityName);
         if (_batch is not null)
         {
@@ -127,6 +159,14 @@ internal sealed class JsonColdStoreHashStore
 
         await JsonColdStoreAtomicFileWriter.WriteAsync(_options, segments, bytes, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    /// <summary>The file bytes of a hash document.</summary>
+    internal byte[] Serialize(IEnumerable<KeyValuePair<string, string>> hashes)
+    {
+        var ordered = new SortedDictionary<string, string>(new Dictionary<string, string>(hashes), StringComparer.Ordinal);
+        var json = JsonSerializer.SerializeToUtf8Bytes(ordered, HashJsonOptions);
+        return _protectDocuments ? JsonColdStorePayloadCodec.Encode(json, _options) : json;
     }
 
     internal static string[] GetPathSegments(string entityName) =>

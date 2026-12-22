@@ -14,10 +14,41 @@ internal sealed class JsonColdStoreJournalBatch
 {
     private readonly Dictionary<string, int> _positions = new(StringComparer.Ordinal);
     private readonly List<JsonColdStoreJournalPlannedFile> _files = [];
+    private readonly Dictionary<string, IJsonColdStoreBatchDocument> _documents = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// With <paramref name="keepsDocuments"/>, as for a transaction, the hash and index documents are held parsed
+    /// until the commit instead of being written into the batch at every change.
+    /// </summary>
+    internal JsonColdStoreJournalBatch(bool keepsDocuments = false) => KeepsDocuments = keepsDocuments;
+
+    internal bool KeepsDocuments { get; }
 
     internal bool IsEmpty => _files.Count == 0;
 
+    /// <summary>The changes in the order they were first made. A held document's content is empty until <see cref="Materialize"/>.</summary>
     internal IReadOnlyList<JsonColdStoreJournalPlannedFile> Files => _files;
+
+    internal void StageDocument(string[] target, IJsonColdStoreBatchDocument document)
+    {
+        Set(target, []);
+        _documents[Key(target)] = document;
+    }
+
+    internal IJsonColdStoreBatchDocument? FindDocument(IReadOnlyList<string> target) =>
+        _documents.Count == 0 ? null : _documents.GetValueOrDefault(Key(target));
+
+    /// <summary>Writes every held document into its place in the batch.</summary>
+    internal void Materialize()
+    {
+        foreach (var (key, document) in _documents)
+        {
+            var position = _positions[key];
+            _files[position] = _files[position] with { Content = document.ToFileBytes() };
+        }
+
+        _documents.Clear();
+    }
 
     internal void Stage(string[] target, byte[] content) => Set(target, content);
 
@@ -27,12 +58,16 @@ internal sealed class JsonColdStoreJournalBatch
     {
         _positions.Clear();
         _files.Clear();
+        _documents.Clear();
     }
 
     /// <summary>A batch with the same changes, to stage a save into: kept only if the whole save succeeds.</summary>
     internal JsonColdStoreJournalBatch Clone()
     {
-        var clone = new JsonColdStoreJournalBatch();
+        var clone = new JsonColdStoreJournalBatch(KeepsDocuments);
+        foreach (var (key, document) in _documents)
+            clone._documents[key] = document;
+
         foreach (var (key, position) in _positions)
             clone._positions[key] = position;
 
@@ -48,7 +83,9 @@ internal sealed class JsonColdStoreJournalBatch
     {
         if (_positions.TryGetValue(Key(target), out var position))
         {
-            content = _files[position].Content;
+            content = _documents.TryGetValue(Key(target), out var document)
+                ? document.ToFileBytes()
+                : _files[position].Content;
             return true;
         }
 
@@ -68,6 +105,7 @@ internal sealed class JsonColdStoreJournalBatch
         }
 
         var key = Key(target);
+        _documents.Remove(key);
         var file = new JsonColdStoreJournalPlannedFile(target, content);
         if (_positions.TryGetValue(key, out var position))
         {
@@ -188,6 +226,7 @@ internal sealed class JsonColdStoreJournal
                 _unfinished);
         }
 
+        batch.Materialize();
         var entry = await StageAsync(batch, cancellationToken).ConfigureAwait(false);
         batch.Clear();
 
