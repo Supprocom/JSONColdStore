@@ -1528,6 +1528,33 @@ internal sealed class JsonColdStoreEntityRecordStore
             indexKey,
             StringComparison.Ordinal);
 
+    /// <summary>
+    /// The record ids that the key in a record's own JSON can have in the given entity folder, for a repair that
+    /// has a file whose name doesn't give its id. None for a folder of no type of the model and for a record whose
+    /// key can't be read.
+    /// </summary>
+    internal IEnumerable<string> RecordIdsOfDocument(string entityFolder, byte[] payload)
+    {
+        var descriptor = _modelDescriptor.Entities.FirstOrDefault(candidate => string.Equals(
+            JsonColdStoreNameEncoder.EncodePathSegment(candidate.EntityName),
+            entityFolder,
+            StringComparison.Ordinal));
+        if (descriptor is null)
+            return [];
+
+        try
+        {
+            return DeserializeEntity(payload, descriptor) is { } entity
+                ? [descriptor.CreateRecordIdFromEntity(entity)]
+                : [];
+        }
+        catch (Exception exception) when (exception is JsonException or InvalidDataException
+            or InvalidOperationException or NotSupportedException or FormatException)
+        {
+            return [];
+        }
+    }
+
     internal static object? DeserializeEntity(
         byte[] payload,
         JsonColdStoreEntityDescriptor descriptor)

@@ -95,16 +95,22 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (!LegacyDirectoryExistsAndIsSafe(entityDirectory))
             yield break;
 
+        var names = JsonColdStoreRecordNames.For(_options, Path.GetFileName(entityDirectory));
+        var listed = new HashSet<string>(StringComparer.Ordinal);
         foreach (var file in Directory.EnumerateFiles(entityDirectory, "*.json").Order(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             if (!JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName(
                     Path.GetFileName(file),
-                    out var recordId))
+                    out var stem))
             {
                 continue;
             }
+
+            var recordId = names.OldLayoutId(stem);
+            if (!listed.Add(recordId))
+                continue;
 
             var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken);
             yield return new JsonColdStoreLegacyRecord(
@@ -507,10 +513,20 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (string.IsNullOrWhiteSpace(recordId))
             throw new ArgumentException("A record id is required.", nameof(recordId));
 
-        return JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            GetLegacyEntityDirectoryName(descriptor),
-            recordId + ".json");
+        var folder = GetLegacyEntityDirectoryName(descriptor);
+        var names = JsonColdStoreRecordNames.For(_options, folder);
+        if (names.Sealed)
+        {
+            var sealedPath = JsonColdStorePathValidator.GetSafeChildPath(
+                _options.DatabaseDirectory,
+                folder,
+                names.OldLayoutName(recordId) + ".json");
+            if (File.Exists(sealedPath))
+                return sealedPath;
+        }
+
+        // Also the path of a record that is not there.
+        return JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, folder, recordId + ".json");
     }
 
     private bool LegacyRecordFileExists(JsonColdStoreEntityDescriptor descriptor, string recordId)

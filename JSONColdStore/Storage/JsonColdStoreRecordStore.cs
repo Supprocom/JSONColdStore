@@ -57,13 +57,15 @@ internal sealed class JsonColdStoreRecordStore
     {
         RequireStorageMutations();
         ThrowIfRecordNameTooLong(entityName, recordId);
-        var recordPath = GetRecordPathSegments(entityName, recordId);
+        var names = Names(entityName);
+        var recordPath = RecordPath(names, names.Name(recordId));
         JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, recordPath);
         var payload = JsonColdStorePayloadCodec.Encode(
             utf8Json.Span,
             _writeOptions,
             JsonColdStoreFilePath.Of(recordPath));
         batch.Stage(recordPath, payload);
+        StageOtherNameDeletes(batch, names, recordId);
         return JsonColdStoreHashStore.ComputeHash(payload);
     }
 
@@ -71,9 +73,68 @@ internal sealed class JsonColdStoreRecordStore
     {
         RequireStorageMutations();
         ThrowIfRecordNameTooLong(entityName, recordId);
-        var recordPath = GetRecordPathSegments(entityName, recordId);
+        var names = Names(entityName);
+        var recordPath = RecordPath(names, names.Name(recordId));
         JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, recordPath);
         batch.Delete(recordPath);
+        StageOtherNameDeletes(batch, names, recordId);
+    }
+
+    /// <summary>Puts into a save the removal of the files the record has under its other names.</summary>
+    internal void StageOtherNameDeletes(JsonColdStoreJournalBatch batch, JsonColdStoreRecordNames names, string recordId)
+    {
+        foreach (var segments in OtherNames(names, recordId))
+        {
+            if (File.Exists(FullPath(segments)))
+                batch.Delete(segments);
+        }
+    }
+
+    private void DeleteOtherNames(JsonColdStoreRecordNames names, string recordId)
+    {
+        foreach (var segments in OtherNames(names, recordId))
+            DeleteFileIfExists(FullPath(segments));
+    }
+
+    private static IEnumerable<string[]> OtherNames(JsonColdStoreRecordNames names, string recordId) =>
+        names.AllNames(recordId).Skip(1).Select(name => RecordPath(names, name));
+
+    private JsonColdStoreRecordNames Names(string entityName) =>
+        JsonColdStoreRecordNames.ForEntity(_options, entityName);
+
+    private static string[] RecordPath(JsonColdStoreRecordNames names, string fileName) =>
+        ["entities", names.Folder, "records", fileName + ".jcs"];
+
+    private string FullPath(string[] segments) =>
+        JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. segments]);
+
+    // Where the record is: under the first of the names a lookup tries that has it, else under the name a write gives.
+    private string[] ResolveRecordPath(string entityName, string recordId)
+    {
+        var names = Names(entityName);
+        string[]? first = null;
+        foreach (var name in names.LookupNames(recordId))
+        {
+            var segments = RecordPath(names, name);
+            first ??= segments;
+            if (Overlay is not null && Overlay.TryGet(segments, out var staged))
+            {
+                if (staged is not null)
+                    return segments;
+            }
+            else if (File.Exists(FullPath(segments)))
+            {
+                return segments;
+            }
+        }
+
+        return first!;
+    }
+
+    private string[] WrittenRecordPath(string entityName, string recordId)
+    {
+        var names = Names(entityName);
+        return RecordPath(names, names.Name(recordId));
     }
 
     private async Task CommitSingleAsync(
@@ -121,9 +182,7 @@ internal sealed class JsonColdStoreRecordStore
         if (SavedHashes(segment, reload: false).ContainsKey(recordId)
             && SavedHashes(segment, reload: true).ContainsKey(recordId))
         {
-            throw JsonColdStoreHeads.Changed(_options, JsonColdStorePathValidator.GetSafeChildPath(
-                _options.DatabaseDirectory,
-                [.. GetRecordPathSegments(entityName, recordId)]));
+            throw JsonColdStoreHeads.Changed(_options, FullPath(WrittenRecordPath(entityName, recordId)));
         }
     }
 
@@ -133,24 +192,17 @@ internal sealed class JsonColdStoreRecordStore
         if (!Checked)
             return;
 
-        bool Missing(string recordId) => !File.Exists(JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            "entities",
-            entitySegment,
-            "records",
-            JsonColdStoreNameEncoder.EncodeRecordName(recordId) + ".jcs"));
+        var names = JsonColdStoreRecordNames.For(_options, entitySegment);
+        bool Missing(string recordId) =>
+            // A file left under an old name is there; reading it says what is wrong with it.
+            names.AllNames(recordId).All(name => !File.Exists(FullPath(RecordPath(names, name))));
 
         var missing = SavedHashes(entitySegment, reload: false).Keys.FirstOrDefault(Missing);
         if (missing is not null)
             missing = SavedHashes(entitySegment, reload: true).Keys.FirstOrDefault(Missing);
         if (missing is not null)
         {
-            throw JsonColdStoreHeads.Changed(_options, JsonColdStorePathValidator.GetSafeChildPath(
-                _options.DatabaseDirectory,
-                "entities",
-                entitySegment,
-                "records",
-                JsonColdStoreNameEncoder.EncodeRecordName(missing) + ".jcs"));
+            throw JsonColdStoreHeads.Changed(_options, FullPath(RecordPath(names, names.Name(missing))));
         }
     }
 
@@ -174,7 +226,8 @@ internal sealed class JsonColdStoreRecordStore
         }
 
         // Before anything is written: a pending save that can't be applied would stop every later opening.
-        var recordPath = GetRecordPathSegments(entityName, recordId);
+        var names = Names(entityName);
+        var recordPath = RecordPath(names, names.Name(recordId));
         JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, recordPath);
         var payload = JsonColdStorePayloadCodec.Encode(
             utf8Json.Span,
@@ -199,6 +252,7 @@ internal sealed class JsonColdStoreRecordStore
         try
         {
             PublishStagedWrite(manifest);
+            DeleteOtherNames(names, recordId);
             DeleteIfExists(manifestPath);
             await _eventLog.AppendAsync(
                 "record.write",
@@ -231,7 +285,8 @@ internal sealed class JsonColdStoreRecordStore
             return;
         }
 
-        var recordPath = GetRecordPathSegments(entityName, recordId);
+        var names = Names(entityName);
+        var recordPath = RecordPath(names, names.Name(recordId));
         JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, recordPath);
         var manifest = JsonColdStoreWriteManifest.CreateDelete(recordPath);
         var manifestPath = GetPendingManifestPathSegments(manifest.ManifestId);
@@ -248,6 +303,7 @@ internal sealed class JsonColdStoreRecordStore
             [.. recordPath]);
 
         DeleteFileIfExists(targetPath);
+        DeleteOtherNames(names, recordId);
 
         DeleteIfExists(manifestPath);
         await _eventLog.AppendAsync(
@@ -263,7 +319,7 @@ internal sealed class JsonColdStoreRecordStore
         string recordId,
         CancellationToken cancellationToken = default)
     {
-        var recordPath = GetRecordPathSegments(entityName, recordId);
+        var recordPath = ResolveRecordPath(entityName, recordId);
         var activeRecordPath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
             [.. recordPath]);
@@ -297,7 +353,7 @@ internal sealed class JsonColdStoreRecordStore
 
     internal bool RecordExists(string entityName, string recordId)
     {
-        var recordPath = GetRecordPathSegments(entityName, recordId);
+        var recordPath = ResolveRecordPath(entityName, recordId);
         if (Overlay is not null && Overlay.TryGet(recordPath, out var staged))
             return staged is not null;
 
@@ -354,10 +410,11 @@ internal sealed class JsonColdStoreRecordStore
         if (!CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory))
             yield break;
 
-        foreach (var recordPath in Directory.EnumerateFiles(recordsDirectory, "*.jcs").Order(StringComparer.Ordinal))
+        var names = Names(entityName);
+        foreach (var recordPath in names.ListFiles(recordsDirectory))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var recordId = DecodeCurrentRecordId(recordPath);
+            var recordId = DecodeCurrentRecordId(recordPath, names);
             var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
             ThrowIfNotAsSaved(recordPath, recordId, payload);
             byte[] decoded;
@@ -477,13 +534,28 @@ internal sealed class JsonColdStoreRecordStore
         var recordPaths = EnumerateCurrentRecordPathsForMaintenance(entitiesDirectory)
             .ToArray();
 
+        var named = new Dictionary<string, JsonColdStoreRecordNames>(StringComparer.Ordinal);
+        // The file may be sound and only hashes.json lost: it is not moved for that.
+        foreach (var recordPath in recordPaths)
+        {
+            var stem = Path.GetFileNameWithoutExtension(recordPath);
+            var names = NamesOfFile(recordPath, named);
+            if (names.Sealed && JsonColdStoreSealedNames.IsLong(stem) && names.TryId(stem) is null)
+            {
+                throw new InvalidOperationException(
+                    $"Record file '{recordPath}' can't be named, because hashes.json doesn't list its key. "
+                    + "Nothing was changed. Call RepairJsonColdStoreAsync(takeFilesAsTheyAre: true), or restore "
+                    + "the whole store from a backup.");
+            }
+        }
+
         foreach (var recordPath in recordPaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!File.Exists(recordPath))
                 continue;
 
-            if (!TryDecodeCurrentRecordIdForRepair(recordPath))
+            if (!TryDecodeCurrentRecordIdForRepair(recordPath, NamesOfFile(recordPath, named)))
             {
                 if (Checked)
                     await QuarantineAndUnlistAsync(recordPath, cancellationToken);
@@ -513,16 +585,18 @@ internal sealed class JsonColdStoreRecordStore
     // A copy is kept first; the record and its entry in hashes.json then go in one save.
     private async Task QuarantineAndUnlistAsync(string recordPath, CancellationToken cancellationToken)
     {
+        // Read before anything changes: a long name is known only while hashes.json lists it.
+        var recordId = JsonColdStoreRecordNames.ForDirectory(_options, Path.GetDirectoryName(recordPath)!)
+            .TryId(Path.GetFileNameWithoutExtension(recordPath));
         QuarantineRecordPath(recordPath, keepOriginal: true);
         var batch = new JsonColdStoreJournalBatch();
         var target = JsonColdStoreFilePath.In(_options.DatabaseDirectory, recordPath).Value.Split('/');
         batch.Delete(target);
         try
         {
-            var recordId = JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(recordPath));
             var segment = target[1];
             var saved = JsonColdStoreHeads.ReadRecordHashes(_options, segment);
-            if (saved.Remove(recordId))
+            if (recordId is not null && saved.Remove(recordId))
             {
                 string[] segments = ["entities", segment, "hashes.json"];
                 batch.Stage(segments, JsonColdStorePayloadCodec.Encode(
@@ -577,13 +651,23 @@ internal sealed class JsonColdStoreRecordStore
         }
     }
 
-    private string DecodeCurrentRecordId(string recordPath)
+    // One per records folder, so that hashes.json is read once for all its long names.
+    private JsonColdStoreRecordNames NamesOfFile(string recordPath, Dictionary<string, JsonColdStoreRecordNames> named)
+    {
+        var directory = Path.GetDirectoryName(recordPath)!;
+        if (!named.TryGetValue(directory, out var names))
+            named[directory] = names = JsonColdStoreRecordNames.For(_options, Path.GetFileName(Path.GetDirectoryName(directory)) ?? "");
+
+        return names;
+    }
+
+    private string DecodeCurrentRecordId(string recordPath, JsonColdStoreRecordNames? names = null)
     {
         try
         {
             ValidateCurrentRecordPathShape(recordPath);
-            return JsonColdStoreNameEncoder.DecodeRecordName(
-                Path.GetFileNameWithoutExtension(recordPath));
+            names ??= JsonColdStoreRecordNames.ForDirectory(_options, Path.GetDirectoryName(recordPath)!);
+            return names.Id(Path.GetFileNameWithoutExtension(recordPath));
         }
         catch (InvalidDataException) when (!Checked)
         {
@@ -592,13 +676,12 @@ internal sealed class JsonColdStoreRecordStore
         }
     }
 
-    private bool TryDecodeCurrentRecordIdForRepair(string recordPath)
+    private bool TryDecodeCurrentRecordIdForRepair(string recordPath, JsonColdStoreRecordNames names)
     {
         try
         {
             ValidateCurrentRecordPathShape(recordPath);
-            _ = JsonColdStoreNameEncoder.DecodeRecordName(
-                Path.GetFileNameWithoutExtension(recordPath));
+            _ = names.Id(Path.GetFileNameWithoutExtension(recordPath));
             return true;
         }
         catch (InvalidDataException)

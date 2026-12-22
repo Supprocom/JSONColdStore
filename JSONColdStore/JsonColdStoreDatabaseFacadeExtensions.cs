@@ -263,6 +263,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             _ = await JsonColdStoreHeads.TakeAsTheyAreAsync(
                 session.Options,
                 session.Metadata.Policy.EncryptionEnabled,
+                entityStore.RecordIdsOfDocument,
                 cancellationToken);
         }
 

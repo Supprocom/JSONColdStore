@@ -599,7 +599,11 @@ internal sealed class JsonColdStoreJournal
                     JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "hash", hashesPath);
                 var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, _options, JsonColdStoreFilePath.Of(hashesTarget));
                 var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
-                var recordId = JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(look.TargetPath));
+                var names = JsonColdStoreRecordNames.For(_options, look.Operation.Target[1]);
+                foreach (var listed in hashes?.Keys ?? Enumerable.Empty<string>())
+                    names.Learn(listed);
+
+                var recordId = names.Id(Path.GetFileNameWithoutExtension(look.TargetPath));
                 expected = hashes is not null && hashes.TryGetValue(recordId, out var found) ? found : null;
             }
             catch (Exception exception) when (exception is JsonException or InvalidDataException or CryptographicException)

@@ -273,6 +273,11 @@ internal sealed class JsonColdStoreEncryptionConversion
             return files;
         }
 
+        // Before they are wrapped, so that each is bound to the name it keeps. Files under _transactions/failed are
+        // named by their save, not by a key.
+        RenameQuarantinedFiles();
+        Step("quarantine-names");
+
         files += await ReplaceFilesAsync(
             Path.Combine(_root, "_transactions", "failed"),
             "*",
@@ -320,8 +325,10 @@ internal sealed class JsonColdStoreEncryptionConversion
         if (Exists(recordsDirectory))
         {
             JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(recordsDirectory);
-            foreach (var path in Directory.EnumerateFiles(recordsDirectory).Where(IsRecordFileName).Order(StringComparer.Ordinal).ToArray())
-                files += await ConvertFileAsync(path, cancellationToken).ConfigureAwait(false);
+            files += await ConvertRecordsAsync(
+                Path.GetFileName(entityDirectory),
+                recordsDirectory,
+                cancellationToken).ConfigureAwait(false);
         }
 
         var indexesDirectory = Path.Combine(entityDirectory, "indexes");
@@ -337,6 +344,189 @@ internal sealed class JsonColdStoreEncryptionConversion
     }
 
     private static bool IsRecordFileName(string path) => path.EndsWith(".jcs", StringComparison.Ordinal);
+
+    // In an encrypted store a record moves to its sealed name; otherwise it keeps its name.
+    private async Task<int> ConvertRecordsAsync(
+        string folder,
+        string recordsDirectory,
+        CancellationToken cancellationToken)
+    {
+        var files = 0;
+        var names = JsonColdStoreRecordNames.For(_options, folder);
+        Dictionary<string, string>? hashes = null;
+        // One file per record, the one a read returns: a copy under another name goes in the same step.
+        foreach (var path in names.ListFiles(recordsDirectory).ToArray())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var stem = Path.GetFileNameWithoutExtension(path);
+            var recordId = names.TryId(stem);
+            var newStem = recordId is not null && names.Sealed ? names.Name(recordId) : stem;
+            if (string.Equals(newStem, stem, StringComparison.Ordinal))
+            {
+                files += await ConvertFileAsync(path, cancellationToken).ConfigureAwait(false);
+                await RemoveOtherNamesAsync(names, recordId, path, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
+                .ConfigureAwait(false);
+            string[] target = ["entities", folder, RecordsDirectoryName, newStem + ".jcs"];
+            var from = JsonColdStoreFilePath.In(_options.DatabaseDirectory, path);
+            var encoded = Protect(bytes, from, JsonColdStoreFilePath.Of(target));
+            // A file that can't be decrypted keeps its name, and its other copies too.
+            if (encoded is null)
+                continue;
+
+            var batch = new JsonColdStoreJournalBatch();
+            batch.Stage(target, encoded);
+            batch.Delete(from.Value.Split('/'));
+            StageOtherNameDeletes(batch, names, recordId!);
+            // A long name doesn't give its id back: hashes.json lists it from the step that renames the file.
+            if (JsonColdStoreSealedNames.IsLong(newStem))
+            {
+                string[] hashesPath = ["entities", folder, "hashes.json"];
+                hashes ??= ReadHashes(hashesPath);
+                hashes[recordId!] = JsonColdStoreHashStore.ComputeHash(encoded);
+                batch.Stage(hashesPath, JsonColdStorePayloadCodec.Encode(
+                    JsonSerializer.SerializeToUtf8Bytes(hashes),
+                    _options,
+                    JsonColdStoreFilePath.Of(hashesPath)));
+            }
+
+            await CommitAsync(batch, cancellationToken).ConfigureAwait(false);
+            files++;
+            Step("file");
+        }
+
+        return files;
+    }
+
+    private async Task RemoveOtherNamesAsync(
+        JsonColdStoreRecordNames names,
+        string? recordId,
+        string keptPath,
+        CancellationToken cancellationToken)
+    {
+        // A file that stays because it can't be decrypted keeps its other copies.
+        if (recordId is null
+            || _undecryptable.Contains(JsonColdStoreFilePath.In(_options.DatabaseDirectory, keptPath).Value))
+        {
+            return;
+        }
+
+        var batch = new JsonColdStoreJournalBatch();
+        StageOtherNameDeletes(batch, names, recordId);
+        if (!batch.IsEmpty)
+            await CommitAsync(batch, cancellationToken).ConfigureAwait(false);
+    }
+
+    private Dictionary<string, string> ReadHashes(string[] segments)
+    {
+        var path = JsonColdStorePathValidator.GetSafeChildPath(_root, segments);
+        if (JsonColdStoreHeads.ReadIfExists(path) is not { } bytes)
+            return new Dictionary<string, string>(StringComparer.Ordinal);
+
+        var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, _options, JsonColdStoreFilePath.Of(segments));
+        return new Dictionary<string, string>(
+            JsonSerializer.Deserialize<Dictionary<string, string>>(json) ?? [],
+            StringComparer.Ordinal);
+    }
+
+    private void StageOtherNameDeletes(JsonColdStoreJournalBatch batch, JsonColdStoreRecordNames names, string recordId)
+    {
+        foreach (var name in names.AllNames(recordId).Skip(1))
+        {
+            string[] segments = ["entities", names.Folder, RecordsDirectoryName, name + ".jcs"];
+            if (Exists(JsonColdStorePathValidator.GetSafeChildPath(_root, segments)))
+                batch.Delete(segments);
+        }
+    }
+
+    // The files of one step become valid together.
+    private async Task CommitAsync(JsonColdStoreJournalBatch batch, CancellationToken cancellationToken)
+    {
+        var journal = new JsonColdStoreJournal(_options, protectManifests: _options.Files is { Encrypted: true });
+        await journal.CommitAsync(batch, cancellationToken).ConfigureAwait(false);
+        journal.ThrowIfUnfinished();
+    }
+
+    // ----- quarantined files: the key leaves their names -----------------------------------------
+
+    // The time and unique part that a repair puts before the record's file name: 21 digits, '-', 32 hex digits.
+    private const int QuarantinePrefixLength = 54;
+
+    private void RenameQuarantinedFiles()
+    {
+        var quarantine = Path.Combine(_root, "_quarantine");
+        if (!Exists(quarantine))
+            return;
+
+        foreach (var path in JsonColdStoreDirectoryWalker.EnumerateFiles(quarantine, "*", null, IsLink).ToArray())
+        {
+            if (!IsRecordFileName(path))
+                continue;
+
+            var stem = Path.GetFileNameWithoutExtension(path);
+            var extension = Path.GetExtension(path);
+            var directory = Path.GetDirectoryName(path)!;
+            // _quarantine/<kind>/<entity folder>/<file>; 0.2.0 wrote the files without the entity folder.
+            var parts = Path.GetRelativePath(quarantine, path).Split(Path.DirectorySeparatorChar);
+            var folder = parts.Length == 3 && parts[1] != "_none" ? parts[1] : null;
+
+            if (stem.Length > QuarantinePrefixLength + 1
+                && stem[QuarantinePrefixLength] == '-'
+                && IsQuarantinePrefix(stem.AsSpan(0, QuarantinePrefixLength)))
+            {
+                var prefix = stem[..QuarantinePrefixLength];
+                var name = stem[(QuarantinePrefixLength + 1)..];
+                if (folder is null)
+                {
+                    // Without its folder no sealed name can be made: the key is left out.
+                    File.Move(path, Path.Combine(directory, prefix + extension), overwrite: false);
+                    continue;
+                }
+
+                if (SealedName(folder, name) is not { } sealedName)
+                    continue;
+
+                var fileName = prefix + "-" + sealedName + extension;
+                if (Encoding.UTF8.GetByteCount(fileName) > JsonColdStoreNameEncoder.MaxFileNameLength)
+                {
+                    fileName = prefix + extension;
+                    File.WriteAllText(
+                        Path.Combine(directory, prefix + JsonColdStoreRecordStore.QuarantineNoteExtension),
+                        $"entities/{folder}/records/{sealedName}{extension}");
+                }
+
+                File.Move(path, Path.Combine(directory, fileName), overwrite: false);
+                continue;
+            }
+
+            // A file with a short name has a note beside it that says which record file it was.
+            var note = Path.ChangeExtension(path, JsonColdStoreRecordStore.QuarantineNoteExtension);
+            if (folder is null || !Exists(note))
+                continue;
+
+            var noted = Path.GetFileNameWithoutExtension(File.ReadAllText(note));
+            if (SealedName(folder, noted) is { } renamed)
+                File.WriteAllText(note, $"entities/{folder}/records/{renamed}{extension}");
+        }
+    }
+
+    private static bool IsQuarantinePrefix(ReadOnlySpan<char> prefix) =>
+        prefix[21] == '-'
+        && prefix[..21].IndexOfAnyExceptInRange('0', '9') < 0
+        && Guid.TryParseExact(prefix[22..], "N", out _);
+
+    // The sealed name for a record file name made of a key, or null when it is sealed already or no record name.
+    private string? SealedName(string folder, string name)
+    {
+        var names = JsonColdStoreRecordNames.For(_options, folder);
+        if (!names.Sealed || JsonColdStoreSealedNames.IsSealed(name) || JsonColdStoreSealedNames.IsLong(name))
+            return null;
+
+        return names.TryId(name) is { } recordId ? names.Name(recordId) : null;
+    }
 
     /// <summary>Encrypts a record, an index or the model under its own name when it is not encrypted yet.</summary>
     private async Task<int> ConvertFileAsync(string path, CancellationToken cancellationToken)
@@ -503,14 +693,23 @@ internal sealed class JsonColdStoreEncryptionConversion
 
                 var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken)
                     .ConfigureAwait(false);
-                if (JsonColdStoreLegacyRecordStore.IsEncrypted(bytes))
+                var encrypted = JsonColdStoreLegacyRecordStore.IsEncrypted(bytes);
+                var names = JsonColdStoreRecordNames.For(_options, name);
+                var stem = Path.GetFileNameWithoutExtension(file);
+                // The one document of a shared type has no key in its name.
+                var target = names.Sealed && !fileName.StartsWith('_')
+                    ? names.OldLayoutName(names.OldLayoutId(stem))
+                    : stem;
+                if (encrypted && string.Equals(target, stem, StringComparison.Ordinal))
                     continue;
 
-                await JsonColdStoreAtomicFileWriter.WriteAsync(
-                    _options,
-                    Path.GetRelativePath(_root, file).Split(Path.DirectorySeparatorChar),
-                    _legacy.Encrypt(bytes),
-                    cancellationToken).ConfigureAwait(false);
+                // The new name and the removal of the old one in one step: a kill leaves one of them as the record.
+                var batch = new JsonColdStoreJournalBatch();
+                batch.Stage([name, target + ".json"], encrypted ? bytes : _legacy.Encrypt(bytes));
+                if (!string.Equals(target, stem, StringComparison.Ordinal))
+                    batch.Delete([name, fileName]);
+
+                await CommitAsync(batch, cancellationToken).ConfigureAwait(false);
                 files++;
                 Step("file");
             }
@@ -584,9 +783,13 @@ internal sealed class JsonColdStoreEncryptionConversion
     /// on read. Another envelope is decoded and encoded again; one that cannot be decoded is kept whole inside the
     /// new envelope.
     /// </summary>
-    private byte[]? Protect(byte[] bytes, JsonColdStoreFilePath place)
+    private byte[]? Protect(byte[] bytes, JsonColdStoreFilePath place) => Protect(bytes, place, place);
+
+    private byte[]? Protect(byte[] bytes, JsonColdStoreFilePath from, JsonColdStoreFilePath to)
     {
-        if (JsonColdStorePayloadCodec.IsBoundEnvelope(bytes)
+        // A file is bound to its path, so one that gets another name is written anew.
+        if (from == to
+            && JsonColdStorePayloadCodec.IsBoundEnvelope(bytes)
             && (_options.Encryption is null || JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
             && (_options.Integrity.Key is null || JsonColdStorePayloadCodec.HasKeyedChecksum(bytes)))
         {
@@ -594,7 +797,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         }
 
         if (!JsonColdStorePayloadCodec.IsEnvelope(bytes))
-            return JsonColdStorePayloadCodec.Encode(bytes, _options, place);
+            return JsonColdStorePayloadCodec.Encode(bytes, _options, to);
 
         var decodeOptions = _options with
         {
@@ -606,18 +809,18 @@ internal sealed class JsonColdStoreEncryptionConversion
         try
         {
             return JsonColdStorePayloadCodec.Encode(
-                JsonColdStorePayloadCodec.Decode(bytes, decodeOptions, place),
+                JsonColdStorePayloadCodec.Decode(bytes, decodeOptions, from),
                 _options,
-                place);
+                to);
         }
         catch (InvalidDataException)
         {
-            return JsonColdStorePayloadCodec.Encode(bytes, _options, place);
+            return JsonColdStorePayloadCodec.Encode(bytes, _options, to);
         }
         catch (CryptographicException)
         {
             // Damaged without a checksum, or another key id: it stays as it is, and every other file is converted.
-            _undecryptable.Add(place.Value);
+            _undecryptable.Add(from.Value);
             return null;
         }
     }

@@ -259,6 +259,14 @@ public sealed class JsonColdStoreBoundFilesTests
             }
 
             File.WriteAllBytes(file, JsonColdStorePayloadCodec.Encode(plain, options));
+            // A store of format 1 names its record files by the key.
+            if (Path.GetFileName(Path.GetDirectoryName(file)) == "records")
+            {
+                var id = (string)JsonNode.Parse(plain)!["Id"]!;
+                File.Move(file, Path.Combine(
+                    Path.GetDirectoryName(file)!,
+                    JsonColdStoreNameEncoder.EncodeRecordName(id) + ".jcs"));
+            }
         }
     }
 
