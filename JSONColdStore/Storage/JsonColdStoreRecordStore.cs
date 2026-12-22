@@ -1469,19 +1469,37 @@ internal sealed class JsonColdStoreRecordStore
             entityFolder);
 
         var quarantinedAt = DateTimeOffset.UtcNow;
-        var keptFileName =
-            quarantinedAt.ToString("yyyyMMddHHmmssfffffff", CultureInfo.InvariantCulture)
-            + "-"
-            + Guid.NewGuid().ToString("N")
-            + "-"
-            + Path.GetFileName(recordPath);
-        var keptPath = Path.Combine(keptDirectory, keptFileName);
+        var keptPath = GetQuarantinePath(keptDirectory, recordPath, quarantinedAt);
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             keptPath,
             "The quarantine target cannot be a reparse point.");
         File.Move(recordPath, keptPath, overwrite: false);
         File.SetLastWriteTimeUtc(keptPath, quarantinedAt.UtcDateTime);
         return keptPath;
+    }
+
+    private const string QuarantineNoteExtension = ".name";
+
+    // The kept name is the time, a unique part and the record's file name. A long record file name leaves no room
+    // for the first two: the kept file then gets a short name, and a note beside it says which file it was.
+    private string GetQuarantinePath(string quarantineDirectory, string recordPath, DateTimeOffset quarantinedAt)
+    {
+        var shortName = quarantinedAt.ToString("yyyyMMddHHmmssfffffff", CultureInfo.InvariantCulture)
+            + "-"
+            + Guid.NewGuid().ToString("N");
+        var fileName = Path.GetFileName(recordPath);
+        var fullName = shortName + "-" + fileName;
+        if (System.Text.Encoding.UTF8.GetByteCount(fullName) <= JsonColdStoreNameEncoder.MaxFileNameLength)
+            return Path.Combine(quarantineDirectory, fullName);
+
+        // Written before the file is moved, so that there is never a kept file without its name.
+        var notePath = Path.Combine(quarantineDirectory, shortName + QuarantineNoteExtension);
+        JsonColdStoreFileGuard.ThrowIfReparsePoint(notePath, "The quarantine target cannot be a reparse point.");
+        File.WriteAllText(
+            notePath,
+            Path.GetRelativePath(Path.GetFullPath(_options.DatabaseDirectory), recordPath)
+                .Replace(Path.DirectorySeparatorChar, '/'));
+        return Path.Combine(quarantineDirectory, shortName + Path.GetExtension(fileName));
     }
 
     // Lenient on purpose: pruning only ever deletes expired files after the move that matters has been done.
@@ -1522,7 +1540,10 @@ internal sealed class JsonColdStoreRecordStore
                     continue;
 
                 if (File.GetLastWriteTimeUtc(file) < cutoff)
+                {
                     File.Delete(file);
+                    File.Delete(Path.ChangeExtension(file, QuarantineNoteExtension));
+                }
             }
             catch (IOException)
             {
