@@ -435,4 +435,35 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
 
         Assert.False((await DiagnosticsAsync(directory, key)).EncryptionPending);
     }
+
+    [Fact]
+    public async Task AnIncompleteSnapshotThatCantBeDeletedIsNamedAfterTheRestIsEncryptedAndPendingStaysTrue()
+    {
+        Assert.False(OperatingSystem.IsWindows(), "The folder is made undeletable with a Unix file mode.");
+        var store = await T.BuildPlainStoreAsync(T.Variant.Plain);
+        var leftover = T.Marker("LEFTOVER");
+        var snapshots = Path.Combine(store.Directory, "_snapshots");
+        var incomplete = ".incomplete-dead";
+        WriteFile(store.Directory, "_snapshots/" + incomplete + "/Customer/records/x.json", leftover);
+        using var key = T.NewKey();
+
+        File.SetUnixFileMode(snapshots, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveWithKeyAsync(store.Directory, key));
+
+            Assert.Contains(incomplete, exception.Message);
+            Assert.Contains("Repair or delete", exception.Message);
+            Assert.DoesNotContain(T.FindMarkers(store.Directory, [.. store.Markers, leftover]), hit => !hit.StartsWith("_snapshots/" + incomplete));
+            Assert.True((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
+        }
+        finally
+        {
+            File.SetUnixFileMode(snapshots, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        await SaveWithKeyAsync(store.Directory, key);
+        Assert.Empty(T.FindMarkers(store.Directory, [.. store.Markers, leftover]));
+        Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
+    }
 }

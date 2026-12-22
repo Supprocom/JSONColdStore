@@ -588,6 +588,9 @@ internal sealed class JsonColdStoreEncryptionConversion
             {
                 // Under the writer lock a leftover belongs to nobody, and it may hold the plain text.
                 JsonColdStoreSnapshotStore.DeleteSnapshotDirectoryIfSafe(snapshot);
+                if (Directory.Exists(snapshot))
+                    failures.Add($"'{snapshot}' (an incomplete snapshot that could not be deleted)");
+
                 continue;
             }
 
