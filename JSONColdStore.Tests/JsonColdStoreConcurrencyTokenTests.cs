@@ -406,6 +406,47 @@ public sealed class JsonColdStoreConcurrencyTokenTests
         Assert.True(counters["rowversion"] > 0);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("{\"rowversion\":12")]
+    [InlineData("not json")]
+    [InlineData("null")]
+    public async Task AnUnreadableCounterFileIsAnErrorUntilRepairReplacesIt(string content)
+    {
+        var directory = NewDirectory();
+        TokenTestContext Store() => new(directory, inMemory: false);
+        ulong stored;
+        using (var context = Store())
+        {
+            var row = new Versioned { Id = 10, Text = "new" };
+            context.Add(row);
+            context.SaveChanges();
+            stored = row.Unsigned;
+        }
+
+        var file = Path.Combine(directory, "_transactions", "counters.json");
+        File.WriteAllText(file, content);
+        using (var context = Store())
+        {
+            context.Set<Versioned>().Find(10)!.Text = "changed";
+            var error = Assert.Throws<InvalidDataException>(() => context.SaveChanges());
+            Assert.Contains(file, error.Message, StringComparison.Ordinal);
+            Assert.Contains("delete the file", error.Message, StringComparison.Ordinal);
+            var verified = await Assert.ThrowsAsync<InvalidDataException>(() => context.Database.VerifyJsonColdStoreAsync());
+            Assert.Contains(file, verified.Message, StringComparison.Ordinal);
+        }
+
+        using var after = Store();
+        await after.Database.RepairJsonColdStoreAsync();
+        var options = new JsonColdStoreOptions { DatabaseDirectory = directory };
+        Assert.Equal(stored, (await JsonColdStoreCounters.ReadAsync(options, default))["rowversion"]);
+        await after.Database.VerifyJsonColdStoreAsync();
+        var again = after.Set<Versioned>().Find(10)!;
+        again.Text = "after the repair";
+        after.SaveChanges();
+        Assert.True(again.Unsigned > stored);
+    }
+
     [Fact]
     public async Task ASaveOfAnotherProcessIsNoticed()
     {

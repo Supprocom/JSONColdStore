@@ -13,9 +13,12 @@ namespace JSONColdStore.Storage;
 internal static class JsonColdStoreCounters
 {
     private const string FileName = "counters.json";
-    private const string RowVersion = "rowversion";
+    internal const string RowVersion = "rowversion";
 
-    /// <summary>All counters; empty without a file. A file that can't be read is an error, never a start from 0.</summary>
+    /// <summary>
+    /// All counters; empty without a file. A file that can't be read is an <see cref="InvalidDataException"/>,
+    /// never a start from 0.
+    /// </summary>
     internal static Task<Dictionary<string, ulong>> ReadAsync(
         JsonColdStoreOptions options,
         CancellationToken cancellationToken)
@@ -26,10 +29,24 @@ internal static class JsonColdStoreCounters
             return Task.FromResult(new Dictionary<string, ulong>(StringComparer.Ordinal));
 
         JsonColdStoreFileGuard.ThrowIfReparsePoint(path, "The JSONColdStore counter file cannot be a reparse point.");
-        return Task.FromResult(
-            JsonSerializer.Deserialize<Dictionary<string, ulong>>(JsonColdStoreFileReader.ReadAllBytesShared(path))
-                ?? throw new InvalidDataException($"The JSONColdStore counter file '{path}' holds no counters."));
+        try
+        {
+            return Task.FromResult(
+                JsonSerializer.Deserialize<Dictionary<string, ulong>>(JsonColdStoreFileReader.ReadAllBytesShared(path))
+                    ?? throw Unreadable(path, null));
+        }
+        catch (JsonException exception)
+        {
+            throw Unreadable(path, exception);
+        }
     }
+
+    private static InvalidDataException Unreadable(string path, Exception? inner) =>
+        new(
+            $"The JSONColdStore counter file '{path}' can't be read: it is cut off, empty or not the JSON that was written. "
+            + "Run RepairJsonColdStoreAsync, or delete the file: row versions then go on from the present time and "
+            + "generated keys from the highest stored number.",
+            inner);
 
     /// <summary>Replaces the file, so <paramref name="counters"/> must be all of them, as read and then raised.</summary>
     internal static Task WriteAsync(

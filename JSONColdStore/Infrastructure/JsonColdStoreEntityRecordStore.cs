@@ -924,6 +924,42 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
     }
 
+    /// <summary>The counters as far as the stored records tell them: the highest row version and generated keys.</summary>
+    internal async Task<Dictionary<string, ulong>> ReadStoredCountersAsync(CancellationToken cancellationToken)
+    {
+        var counters = new Dictionary<string, ulong>(StringComparer.Ordinal);
+        void Raise(string name, ulong number)
+        {
+            if (number > counters.GetValueOrDefault(name))
+                counters[name] = number;
+        }
+
+        foreach (var descriptor in _modelDescriptor.Entities)
+        {
+            var versions = descriptor.Properties
+                .Where(property => property.Metadata is { } metadata && JsonColdStoreConcurrencyTokens.IsGenerated(metadata))
+                .ToArray();
+            var keys = descriptor.Properties
+                .Where(property => property.Metadata is { } metadata && JsonColdStoreKeyGeneration.IsGenerated(metadata))
+                .ToArray();
+            if (versions.Length == 0 && keys.Length == 0)
+                continue;
+
+            await foreach (var entity in ScanOwnEntitiesAsync(descriptor, cancellationToken))
+            {
+                foreach (var version in versions)
+                    Raise(JsonColdStoreCounters.RowVersion, JsonColdStoreConcurrencyTokens.NumberOf(version.GetValue(entity)));
+                foreach (var key in keys)
+                {
+                    var number = Convert.ToInt64(key.GetValue(entity), System.Globalization.CultureInfo.InvariantCulture);
+                    Raise(JsonColdStoreKeyGeneration.CounterName(key.Metadata!), (ulong)Math.Max(number, 0));
+                }
+            }
+        }
+
+        return counters;
+    }
+
     internal async IAsyncEnumerable<object> ScanEntitiesAsync(
         JsonColdStoreEntityDescriptor descriptor,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)

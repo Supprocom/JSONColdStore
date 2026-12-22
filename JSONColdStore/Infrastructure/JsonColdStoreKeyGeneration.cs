@@ -88,9 +88,9 @@ internal static class JsonColdStoreKeyGeneration
         var counters = await JsonColdStoreCounters.ReadAsync(options, cancellationToken).ConfigureAwait(false);
         var changed = false;
         var listed = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var (entry, property) in keyed.DistinctBy(item => CounterName(item.Entry, item.Property)))
+        foreach (var (entry, property) in keyed.DistinctBy(item => CounterName(item.Property)))
         {
-            var name = CounterName(entry, property);
+            var name = CounterName(property);
             // Numbers the application set itself, and those of records the context holds.
             var held = tracked
                 .Where(other => other.EntityType.GetRootType() == entry.EntityType.GetRootType()
@@ -116,7 +116,7 @@ internal static class JsonColdStoreKeyGeneration
 
         foreach (var (entry, property, _) in pending)
         {
-            var name = CounterName(entry, property);
+            var name = CounterName(property);
             var next = checked((long)counters[name] + 1);
             // The number is taken after all (a store that an older version wrote to since): read the names.
             if (!listed.Contains(name)
@@ -139,8 +139,9 @@ internal static class JsonColdStoreKeyGeneration
         ThrowIfATemporaryValueIsLeft(entries, pending.Select(item => item.Temporary).ToHashSet());
     }
 
-    private static string CounterName(IUpdateEntry entry, IProperty property) =>
-        $"key:{entry.EntityType.GetRootType().Name}.{property.Name}";
+    // A primary key is declared by the root of its hierarchy.
+    internal static string CounterName(IReadOnlyProperty property) =>
+        $"key:{property.DeclaringType.Name}.{property.Name}";
 
     private static object Value(IProperty property, long number) =>
         Convert.ChangeType(number, Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType, CultureInfo.InvariantCulture);

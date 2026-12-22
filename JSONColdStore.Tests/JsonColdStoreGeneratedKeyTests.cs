@@ -115,6 +115,32 @@ public sealed class JsonColdStoreGeneratedKeyTests
         Assert.Equal(Read(memory), Read(after));
     }
 
+    [Fact]
+    public async Task RepairWritesAnUnreadableCounterFileAnewFromTheStoredKeys()
+    {
+        using var stores = new Stores();
+        using (var c = stores.Jcs())
+        {
+            c.Add(new Big { Name = "b1" });
+            c.Add(new Big { Name = "b2" });
+            c.Add(new Doc { Id = "d1", Lines = { NewLine("a") } });
+            c.SaveChanges();
+        }
+
+        File.WriteAllText(Path.Combine(stores.Path, "_transactions", "counters.json"), "{");
+        using var context = stores.Jcs();
+        await context.Database.RepairJsonColdStoreAsync();
+
+        var counters = await JSONColdStore.Storage.JsonColdStoreCounters.ReadAsync(
+            new JsonColdStoreOptions { DatabaseDirectory = stores.Path }, default);
+        Assert.Equal(2UL, counters[$"key:{context.Model.FindEntityType(typeof(Big))!.Name}.Id"]);
+        Assert.Equal(2, counters.Count(counter => counter.Key.StartsWith("key:", StringComparison.Ordinal) && counter.Value > 0));
+        var added = new Big { Name = "b3" };
+        context.Add(added);
+        context.SaveChanges();
+        Assert.Equal(3L, added.Id);
+    }
+
     // The numbers of the store: per type, one more than the highest ever given.
     [Fact]
     public void ItemsOfAllOwnersAreNumberedInOneSequence()
