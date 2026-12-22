@@ -361,6 +361,200 @@ public sealed class JsonColdStoreRecoveryTests
         Assert.Single(lines);
     }
 
+    // ----- G7 and rule 4: a read finishes the save first, or throws and says why. Never old values in silence. -----
+
+    [Fact]
+    public async Task AQueryAfterAKilledWriterFinishesItsSaveAndReturnsQuickly()
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+        using var seed = NewContext(root);
+        await StageSaveAsync(FastOptionsFor(root), seed.Model);
+        Assert.Single(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        using var context = NewContext(root);
+        var names = context.Accounts.AsNoTracking().OrderBy(a => a.Id).Select(a => a.Name).ToList();
+        watch.Stop();
+
+        Assert.Equal(["renamed", "new"], names);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
+        Assert.Empty(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
+    }
+
+    [Fact]
+    public async Task AQueryDoesNotTouchTheSaveOfAWriterThatIsStillAlive()
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+        var options = FastOptionsFor(root);
+        using var seed = NewContext(root);
+        var entry = await StageSaveAsync(options, seed.Model);
+        var staged = Path.Combine(root, "_transactions", "staged", entry.JournalId.ToString("N"));
+        var before = Snapshot(root);
+
+        using var writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(options);
+        var read = Task.Run(() =>
+        {
+            using var context = NewContext(root);
+            return context.Accounts.AsNoTracking().OrderBy(a => a.Id).Select(a => a.Name).ToList();
+        });
+        await Task.Delay(700);
+
+        Assert.False(read.IsCompleted);
+        Assert.Equal(before, Snapshot(root));
+        Assert.True(Directory.Exists(staged));
+
+        // The writer finishes (here: dies and lets go); the reader then finishes the save and reads it.
+        writerLock.Dispose();
+        Assert.Equal(["renamed", "new"], await read);
+    }
+
+    [Fact]
+    public async Task AReadOfAReadOnlyCopyWithAPendingSaveThrowsAtOnceAndSaysWhy()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var root = NewDirectory();
+        SeedStore(root);
+        using var seed = NewContext(root);
+        await StageSaveAsync(FastOptionsFor(root), seed.Model);
+        MakeReadOnly(root, true);
+        try
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            using var context = NewContext(root);
+            var exception = Assert.Throws<IOException>(() => context.Accounts.AsNoTracking().ToList());
+            watch.Stop();
+
+            Assert.Contains("already counted", exception.Message, StringComparison.Ordinal);
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
+        }
+        finally
+        {
+            MakeReadOnly(root, false);
+        }
+    }
+
+    public static TheoryData<string> Reads => new()
+    {
+        "key", "find", "no-tracking-query", "scan", "index-query", "any", "count",
+        "facade-read", "facade-scan", "facade-index", "facade-verify",
+    };
+
+    [Theory]
+    [MemberData(nameof(Reads))]
+    public async Task AFileBlockedForLongerThanTheLimitMakesEveryReadThrowAndOnceItIsFreeEveryReadSeesTheNewValues(string read)
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+        using var blocker = new ReplaceBlocker(RecordsDirectory(root, "JournalAccount"));
+        using var saving = NewContext(root);
+        saving.Accounts.Single(a => a.Id == 1).Name = "after";
+        blocker.Block();
+        Assert.Equal(1, saving.SaveChanges());
+        saving.ChangeTracker.Clear();
+        Assert.Single(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
+
+        // Same context and a new one, blocked: the read says why. Never the old value.
+        foreach (var context in new[] { saving, NewContext(root) })
+        {
+            var exception = await Assert.ThrowsAsync<IOException>(() => ReadAsync(root, context, read));
+            Assert.Contains("already counted", exception.Message, StringComparison.Ordinal);
+            context.ChangeTracker.Clear();
+        }
+
+        // Unblocked: the read finishes the save first.
+        blocker.Dispose();
+        using var fresh = NewContext(root);
+        Assert.Equal("after", await ReadAsync(root, fresh, read));
+        Assert.Empty(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
+    }
+
+    private static async Task<string> ReadAsync(string root, RecoveryContext context, string read)
+    {
+        switch (read)
+        {
+            case "key":
+                return context.Accounts.AsNoTracking().Single(a => a.Id == 1).Name;
+            case "find":
+                return (await context.Accounts.FindAsync(1))!.Name;
+            case "no-tracking-query":
+                return context.Accounts.AsNoTracking().OrderBy(a => a.Id).ToList()[0].Name;
+            case "scan":
+                return context.Accounts.AsNoTracking().Where(a => a.Version >= 0).OrderBy(a => a.Id).ToList()[0].Name;
+            case "index-query":
+                return context.Accounts.AsNoTracking().Single(a => a.Name == "after").Name;
+            case "any":
+                return context.Accounts.AsNoTracking().Any(a => a.Name == "after") ? "after" : "a";
+            case "count":
+                return context.Accounts.AsNoTracking().Count(a => a.Name == "after") == 1 ? "after" : "a";
+            case "facade-read":
+                return (await context.Database.ReadJsonColdStoreAsync<JournalAccount>(1))!.Name;
+            case "facade-scan":
+                return (await context.Database.ScanJsonColdStoreAsync<JournalAccount>()).Single(a => a.Id == 1).Name;
+            case "facade-index":
+                return (await context.Database.ReadJsonColdStoreIndexAsync<JournalAccount>("Name", "after")).Single().Name;
+            case "facade-verify":
+                // Verify reads every record and index: it must not run on a half-applied store either.
+                _ = await context.Database.VerifyJsonColdStoreAsync();
+                return ReadAccountName(root, 1);
+            default:
+                throw new ArgumentOutOfRangeException(nameof(read));
+        }
+    }
+
+    [Fact]
+    public async Task ASecondSaveWhileTheFirstIsUnfinishedThrowsAndDoesNotCountThenBothAreComplete()
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+        using var blocker = new ReplaceBlocker(RecordsDirectory(root, "JournalAccount"));
+        using (var first = NewContext(root))
+        {
+            first.Accounts.Single(a => a.Id == 1).Name = "first";
+            blocker.Block();
+            first.SaveChanges();
+        }
+
+        using (var second = NewContext(root))
+        {
+            second.Accounts.Add(new JournalAccount { Id = 8, Name = "eight", Version = 1 });
+            var exception = Assert.Throws<IOException>(() => second.SaveChanges());
+            Assert.Contains("already counted", exception.Message, StringComparison.Ordinal);
+        }
+
+        Assert.False(File.Exists(RecordPath(root, "JournalAccount", "8")));
+        blocker.Dispose();
+        using (var third = NewContext(root))
+        {
+            third.Accounts.Add(new JournalAccount { Id = 8, Name = "eight", Version = 1 });
+            third.SaveChanges();
+        }
+
+        using var verify = NewContext(root);
+        Assert.Equal("first", verify.Accounts.AsNoTracking().Single(a => a.Id == 1).Name);
+        Assert.Equal("eight", verify.Accounts.AsNoTracking().Single(a => a.Id == 8).Name);
+        await Task.CompletedTask;
+    }
+
+    private static void MakeReadOnly(string root, bool readOnly)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var directories = Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories).Append(root);
+        foreach (var directory in readOnly ? directories.OrderByDescending(d => d.Length) : directories.OrderBy(d => d.Length))
+        {
+            File.SetUnixFileMode(
+                directory,
+                readOnly
+                    ? UnixFileMode.UserRead | UnixFileMode.UserExecute
+                    : UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
     private static async Task OpenAndDisposeAsync(JsonColdStoreOptions options, string hold)
     {
         // A second handle that shares nothing: the manifest can't be read while it is open.
@@ -492,7 +686,7 @@ public sealed class JsonColdStoreRecoveryTests
             root,
             store =>
             {
-                store.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
+                store.UseFsyncOnWrite(false).UseWriterLockTimeout(TimeSpan.FromSeconds(3)).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
                 if (!defaultReplay)
                     store.UseTransactionReplay(0);
             });

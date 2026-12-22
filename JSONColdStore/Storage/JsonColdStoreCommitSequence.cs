@@ -99,6 +99,10 @@ internal static class JsonColdStoreCommitSequence
             var before = ReadCount(options);
             if (HasPendingManifest(options))
             {
+                // A save whose writer is gone is finished here, and the read starts again with a fresh count.
+                if (await JsonColdStoreDatabaseSession.TryFinishPendingSaveAsync(options, cancellationToken).ConfigureAwait(false))
+                    continue;
+
                 if (stopwatch.Elapsed >= options.WriterLockTimeout)
                     throw new InvalidOperationException("The JSONColdStore store is still being written.");
             }

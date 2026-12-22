@@ -81,26 +81,25 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             if (acquireWriterLock && writerLock is null)
                 writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(options, cancellationToken);
 
-            var deletedTemporaryFiles = acquireWriterLock
-                ? JsonColdStoreTemporaryFileCleaner.DeleteOrphanedAtomicTempFiles(options.DatabaseDirectory)
-                : 0;
-            var catalog = new JsonColdStoreCatalog(options);
-            var metadata = acquireWriterLock
-                ? await catalog.EnsureInitializedAsync(cancellationToken)
-                : await catalog.LoadIfExistsOrCreateTransientAsync(cancellationToken);
-            var records = new JsonColdStoreRecordStore(
-                options,
-                metadata.Policy.EncryptionEnabled,
-                allowStorageMutations: acquireWriterLock,
-                protectRecordPayloads: metadata.Policy.EncryptionEnabled);
-            var legacyRecords = new JsonColdStoreLegacyRecordStore(options);
-            var recoveryResult = acquireWriterLock
-                ? await records.RecoverPendingManifestsAsync(cancellationToken)
-                : new JsonColdStoreRecoveryResult(0, 0);
-            recoveryResult = recoveryResult with
+            JsonColdStoreStoreMetadata metadata;
+            JsonColdStoreRecordStore records;
+            JsonColdStoreRecoveryResult recoveryResult;
+            if (acquireWriterLock)
             {
-                DeletedTemporaryFiles = deletedTemporaryFiles,
-            };
+                (metadata, records, recoveryResult) = await RecoverAsync(options, cancellationToken);
+            }
+            else
+            {
+                metadata = await new JsonColdStoreCatalog(options).LoadIfExistsOrCreateTransientAsync(cancellationToken);
+                records = new JsonColdStoreRecordStore(
+                    options,
+                    metadata.Policy.EncryptionEnabled,
+                    allowStorageMutations: false,
+                    protectRecordPayloads: metadata.Policy.EncryptionEnabled);
+                recoveryResult = new JsonColdStoreRecoveryResult(0, 0);
+            }
+
+            var legacyRecords = new JsonColdStoreLegacyRecordStore(options);
             var startupValidationResult = options.StartupMode == JsonColdStoreStartupMode.FullHydration
                 ? await records.VerifyAllRecordsAsync(cancellationToken)
                 : new JsonColdStoreStartupValidationResult(0);
@@ -122,6 +121,72 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             throw;
         }
     }
+
+    /// <summary>
+    /// The steps that finish what an earlier writer left: its temporary files, the store's metadata and its
+    /// pending saves. The caller holds the writer lock.
+    /// </summary>
+    private static async Task<(JsonColdStoreStoreMetadata Metadata, JsonColdStoreRecordStore Records, JsonColdStoreRecoveryResult Result)> RecoverAsync(
+        JsonColdStoreOptions options,
+        CancellationToken cancellationToken)
+    {
+        var deletedTemporaryFiles = JsonColdStoreTemporaryFileCleaner.DeleteOrphanedAtomicTempFiles(options.DatabaseDirectory);
+        var metadata = await new JsonColdStoreCatalog(options).EnsureInitializedAsync(cancellationToken);
+        var records = new JsonColdStoreRecordStore(
+            options,
+            metadata.Policy.EncryptionEnabled,
+            allowStorageMutations: true,
+            protectRecordPayloads: metadata.Policy.EncryptionEnabled);
+        JsonColdStoreRecoveryResult result;
+        try
+        {
+            result = await records.RecoverPendingManifestsAsync(cancellationToken);
+        }
+        catch (Exception exception) when (JsonColdStoreRecordStore.IsTransientReplayException(exception))
+        {
+            throw CannotFinish(exception);
+        }
+
+        return (metadata, records, result with { DeletedTemporaryFiles = deletedTemporaryFiles });
+    }
+
+    /// <summary>
+    /// For a reader that meets a pending save: takes the writer lock once, without waiting. Got it, the writer
+    /// is gone, so the save is finished here and true is returned. Taken, a writer is at work: false.
+    /// When the save can't be finished, or the folder can't be written, it throws at once.
+    /// </summary>
+    internal static async Task<bool> TryFinishPendingSaveAsync(
+        JsonColdStoreOptions options,
+        CancellationToken cancellationToken)
+    {
+        JsonColdStoreDatabaseLock writerLock;
+        try
+        {
+            writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(
+                options with { WriterLockTimeout = TimeSpan.Zero },
+                cancellationToken);
+        }
+        catch (InvalidOperationException exception) when (exception.InnerException is not UnauthorizedAccessException)
+        {
+            return false;
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            throw CannotFinish(exception);
+        }
+
+        using (writerLock)
+            _ = await RecoverAsync(options, cancellationToken);
+
+        return true;
+    }
+
+    private static IOException CannotFinish(Exception reason) =>
+        new(
+            "A save that already counted can't be finished, so reading would show old values. "
+            + (reason.InnerException ?? reason).Message
+            + " Once that's gone, read again.",
+            reason);
 
     public void Dispose()
     {
