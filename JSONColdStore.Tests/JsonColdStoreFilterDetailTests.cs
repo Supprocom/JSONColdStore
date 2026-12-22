@@ -53,6 +53,25 @@ public sealed class JsonColdStoreFilterDetailTests
         }
     }
 
+    [Fact]
+    public void AQueryFilterThatAsksForARelatedRecordByNameOrHandsOnTheWholeRecordIsRefused()
+    {
+        using var context = Related();
+
+        Refused(() => context.Set<NamedChild>().ToList());
+        Refused(() => context.Set<NamedChild>().Find(1));
+        Refused(() => context.Holders.Include(holder => holder.ByName).ToList());
+        Refused(() => context.Set<HandedChild>().ToList());
+        Refused(() => context.Set<HandedChild>().Find(1));
+        Refused(() => context.Holders.Include(holder => holder.Handed).ToList());
+
+        static void Refused(Func<object?> query)
+        {
+            var error = Assert.Throws<NotSupportedException>(() => query());
+            Assert.True(error.Message.Contains("query filter of", StringComparison.Ordinal), error.Message);
+        }
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
@@ -90,7 +109,9 @@ public sealed class JsonColdStoreFilterDetailTests
             seed.AddRange(
                 new Parent { Id = 1, TenantId = 2 },
                 new Holder { Id = 1 },
-                new Child { Id = 1, ParentId = 1, HolderId = 1 });
+                new Child { Id = 1, ParentId = 1, HolderId = 1 },
+                new NamedChild { Id = 1, ParentId = 1, HolderId = 1 },
+                new HandedChild { Id = 1, ParentId = 1, HolderId = 1 });
             seed.SaveChanges();
         }
 
@@ -114,6 +135,8 @@ public sealed class JsonColdStoreFilterDetailTests
 
         public DbSet<Folder> Folders => Set<Folder>();
 
+        private static bool Visible(HandedChild row) => row.Parent == null || row.Parent.TenantId == 1;
+
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
             options.UseJsonColdStoreDatabase(
                 directory,
@@ -131,6 +154,12 @@ public sealed class JsonColdStoreFilterDetailTests
             modelBuilder.Entity<Folder>().HasMany(row => row.Hidden).WithOne().HasForeignKey(row => row.FolderId);
             modelBuilder.Entity<Holder>().HasMany(row => row.Children).WithOne().HasForeignKey(row => row.HolderId);
             modelBuilder.Entity<Child>().HasOne(row => row.Parent).WithMany().HasForeignKey(row => row.ParentId);
+            modelBuilder.Entity<Holder>().HasMany(row => row.ByName).WithOne().HasForeignKey(row => row.HolderId);
+            modelBuilder.Entity<Holder>().HasMany(row => row.Handed).WithOne().HasForeignKey(row => row.HolderId);
+            modelBuilder.Entity<NamedChild>().HasOne(row => row.Parent).WithMany().HasForeignKey(row => row.ParentId);
+            modelBuilder.Entity<HandedChild>().HasOne(row => row.Parent).WithMany().HasForeignKey(row => row.ParentId);
+            modelBuilder.Entity<NamedChild>().HasQueryFilter(row => EF.Property<Parent>(row, "Parent") == null);
+            modelBuilder.Entity<HandedChild>().HasQueryFilter(row => Visible(row));
             foreach (var type in modelBuilder.Model.GetEntityTypes())
                 type.FindProperty("Id")!.ValueGenerated = ValueGenerated.Never;
         }
@@ -155,9 +184,35 @@ public sealed class JsonColdStoreFilterDetailTests
         public int Id { get; set; }
 
         public List<Child> Children { get; set; } = [];
+
+        public List<NamedChild> ByName { get; set; } = [];
+
+        public List<HandedChild> Handed { get; set; } = [];
     }
 
     private sealed class Child
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+
+        public int HolderId { get; set; }
+
+        public Parent? Parent { get; set; }
+    }
+
+    private sealed class NamedChild
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+
+        public int HolderId { get; set; }
+
+        public Parent? Parent { get; set; }
+    }
+
+    private sealed class HandedChild
     {
         public int Id { get; set; }
 
