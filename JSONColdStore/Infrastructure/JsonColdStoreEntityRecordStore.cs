@@ -393,6 +393,45 @@ internal sealed class JsonColdStoreEntityRecordStore
         return keys;
     }
 
+    // A lookup by primary key where the record's name can't be built from the searched value (1.5m for a
+    // record named "1.50"): the names are read from the folder, each one that might be the searched
+    // value is read, and the filter decides. A name that can't be judged is a candidate.
+    internal async Task<IReadOnlyList<TEntity>> ReadEntitiesByKeyNameAsync<TEntity>(
+        Func<string, bool> mightMatch,
+        CancellationToken cancellationToken = default)
+        where TEntity : class
+    {
+        var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
+        await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+        var results = new List<TEntity>();
+        var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var recordId in _session.Records.EnumerateRecordIds(descriptor.EntityName).ToList())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            seenRecordIds.Add(recordId);
+            if (!mightMatch(recordId))
+                continue;
+
+            var record = await _session.Records.ReadNamedRecordAsync(
+                descriptor.EntityName,
+                recordId,
+                cancellationToken);
+            if (DeserializeEntity(record, descriptor) is TEntity entity)
+                results.Add(entity);
+        }
+
+        await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(descriptor, cancellationToken))
+        {
+            if (seenRecordIds.Contains(legacyRecord.RecordId) || !mightMatch(legacyRecord.RecordId))
+                continue;
+
+            if (DeserializeEntity(legacyRecord.Payload, descriptor) is TEntity entity)
+                results.Add(entity);
+        }
+
+        return results;
+    }
+
     internal async Task<IReadOnlyList<TEntity>> ReadEntitiesByIndexAsync<TEntity>(
         string propertyName,
         object indexValue,

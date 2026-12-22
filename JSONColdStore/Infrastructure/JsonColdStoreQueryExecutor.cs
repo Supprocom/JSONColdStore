@@ -1438,6 +1438,25 @@ internal static class JsonColdStoreQueryExecutor
             return indexed.ToList();
         }
 
+        // Equality on the primary key is never refused for needing a scan: the caller named the key. Where the
+        // record's name can't be built from the searched value, the names say which records to read, or all
+        // of them are read; the filter decides either way.
+        var keyAccess = TryCreateKeyEqualityAccess(queryContext, entityDescriptor, plan);
+        if (keyAccess is not null)
+        {
+            if (keyAccess.Matcher is not null)
+            {
+                return (await entityStore.ReadEntitiesByKeyNameAsync<TEntity>(keyAccess.Matcher, cancellationToken)
+                    .ConfigureAwait(false)).ToList();
+            }
+
+            var all = new List<TEntity>();
+            await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(cancellationToken))
+                all.Add(entity);
+
+            return all;
+        }
+
         var boundedScanLimit = TryCreateUnorderedPureScanLimit(queryContext, plan);
         if (boundedScanLimit is not null)
         {
@@ -1639,6 +1658,72 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         return CompileLambda<TEntity, bool>(queryContext, filter);
+    }
+
+    private sealed record JsonColdStoreKeyEqualityAccess(Func<string, bool>? Matcher);
+
+    private static JsonColdStoreKeyEqualityAccess? TryCreateKeyEqualityAccess(
+        QueryContext queryContext,
+        JsonColdStoreEntityDescriptor descriptor,
+        JsonColdStoreQueryPlan plan)
+    {
+        if (descriptor.Key.PropertyNames.Count != 1)
+            return null;
+
+        var keyName = descriptor.Key.PropertyNames[0];
+        var keyType = FindPropertyType(descriptor, keyName);
+        foreach (var filter in plan.Filters)
+        {
+            var seek = TryCreateSeek(queryContext, filter);
+            if (seek is not null && string.Equals(seek.PropertyName, keyName, StringComparison.Ordinal) && seek.Value is not null)
+                return new JsonColdStoreKeyEqualityAccess(JsonColdStoreIndexLookup.KeyNameMatcher(keyType, seek.Value));
+
+            var contains = TryCreateContains(queryContext, filter);
+            if (contains is not null && string.Equals(contains.PropertyName, keyName, StringComparison.Ordinal))
+            {
+                var matchers = new List<Func<string, bool>>();
+                var unjudged = false;
+                foreach (var value in contains.Values.Where(value => value is not null))
+                {
+                    if (JsonColdStoreIndexLookup.ForKey(keyType, value) is { Kind: JsonColdStoreLookupKind.None })
+                        continue;
+
+                    var matcher = JsonColdStoreIndexLookup.KeyNameMatcher(keyType, value!);
+                    if (matcher is null)
+                        unjudged = true;
+                    else
+                        matchers.Add(matcher);
+                }
+
+                return new JsonColdStoreKeyEqualityAccess(
+                    unjudged ? null : name => matchers.Any(matcher => matcher(name)));
+            }
+
+            // A comparison of the key with something that couldn't be turned into a lookup (long == double).
+            if (IsEqualityOnMember(filter, keyName))
+                return new JsonColdStoreKeyEqualityAccess(null);
+        }
+
+        return null;
+    }
+
+    private static bool IsEqualityOnMember(LambdaExpression filter, string propertyName)
+    {
+        if (filter.Body is not BinaryExpression { NodeType: ExpressionType.Equal } binary)
+            return false;
+
+        static bool IsMember(Expression expression, ParameterExpression parameter, string name)
+        {
+            while (expression.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked)
+                expression = ((UnaryExpression)expression).Operand;
+
+            return expression is MemberExpression { Expression: ParameterExpression memberParameter, Member: PropertyInfo property }
+                && memberParameter == parameter
+                && string.Equals(property.Name, name, StringComparison.Ordinal);
+        }
+
+        return IsMember(binary.Left, filter.Parameters[0], propertyName)
+            || IsMember(binary.Right, filter.Parameters[0], propertyName);
     }
 
     private static Type FindPropertyType(JsonColdStoreEntityDescriptor descriptor, string propertyName) =>
