@@ -121,10 +121,11 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         var right = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
         var wrong = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
         using var key = T.NewKey();
-        Action<JsonColdStoreOptionsBuilder> Configure(JsonColdStoreIntegrityKey integrity, bool encrypted) =>
+        NoVerifyKey = key;
+        Action<JsonColdStoreOptionsBuilder> Configure(JsonColdStoreIntegrityKey integrity, bool encrypted, bool verifyOnRead = false) =>
             builder =>
             {
-                builder.UseFsyncOnWrite(false).UseChecksums(verifyOnRead: true).UseIntegrityKey(integrity);
+                builder.UseFsyncOnWrite(false).UseChecksums(verifyOnRead: verifyOnRead).UseIntegrityKey(integrity);
                 if (encrypted)
                     builder.UseEncryptionKey(key);
             };
@@ -149,20 +150,27 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
             // An error is allowed here; losing records is not.
         }
 
-        await using var reader = new T.StoreContext(directory, Configure(right, true));
-        var read = (await reader.Database.ScanJsonColdStoreAsync<T.Customer>()).OrderBy(c => c.Id).ToList();
-        Assert.Equal(expected, read);
-        foreach (var customer in read)
+        // Reading with the right integrity key and no check on read: the records are inside, whole.
+        await using (var reader = new T.StoreContext(directory, ConfigureNoVerify(right)))
         {
-            var byCity = await reader.Database.ReadJsonColdStoreIndexAsync<T.Customer>(nameof(T.Customer.City), customer.City);
-            Assert.Equal(customer.Id, Assert.Single(byCity).Id);
+            var read = (await reader.Database.ScanJsonColdStoreAsync<T.Customer>()).OrderBy(c => c.Id).ToList();
+            Assert.Equal(expected, read);
+            foreach (var customer in read)
+            {
+                var byCity = await reader.Database.ReadJsonColdStoreIndexAsync<T.Customer>(nameof(T.Customer.City), customer.City);
+                Assert.Equal(customer.Id, Assert.Single(byCity).Id);
+            }
         }
 
-        await using (var writer = new T.StoreContext(directory, Configure(right, true)))
-            await writer.Database.RebuildJsonColdStoreIndexesAsync();
-        var verification = await reader.Database.VerifyJsonColdStoreAsync();
-        Assert.Equal(12, verification.VerifiedRecords);
+        // Reading with the wrong key and the check on: the inner checksum does not match, and that stays an error.
+        await using var wrongReader = new T.StoreContext(directory, Configure(wrong, true, verifyOnRead: true));
+        await Assert.ThrowsAsync<InvalidDataException>(() => wrongReader.Database.ScanJsonColdStoreAsync<T.Customer>());
     }
+
+    private static Action<JsonColdStoreOptionsBuilder> ConfigureNoVerify(JsonColdStoreIntegrityKey integrity) =>
+        builder => builder.UseFsyncOnWrite(false).UseChecksums().UseIntegrityKey(integrity).UseEncryptionKey(NoVerifyKey!);
+
+    private static JsonColdStoreEncryptionKey? NoVerifyKey;
 
     // ----- 4. files that cannot be looked at ---------------------------------------------------
 

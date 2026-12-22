@@ -88,7 +88,10 @@ internal static class JsonColdStorePayloadCodec
         return WriteEnvelope(flags, compression, encryption, keyIdBytes, nonce, tag, checksum, payload);
     }
 
-    internal static byte[] Decode(ReadOnlySpan<byte> encoded, JsonColdStoreOptions options)
+    internal static byte[] Decode(ReadOnlySpan<byte> encoded, JsonColdStoreOptions options) =>
+        Decode(encoded, options, allowInnerEnvelope: true);
+
+    private static byte[] Decode(ReadOnlySpan<byte> encoded, JsonColdStoreOptions options, bool allowInnerEnvelope)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -126,6 +129,17 @@ internal static class JsonColdStorePayloadCodec
 
         if (envelope.Compressed)
             payload = DecompressBrotli(payload);
+
+        // Encrypting a plain store keeps a file whole inside the new envelope when it cannot be decoded
+        // there (a checksum that does not match the configured key, for one). JSON never starts with the
+        // magic, so an envelope in the payload is that file: decode it with every check, once.
+        if (allowInnerEnvelope && IsEnvelope(payload))
+        {
+            var inner = options.Encryption is null
+                ? options
+                : options with { Encryption = options.Encryption with { RequireEncryptedStore = false } };
+            return Decode(payload, inner, allowInnerEnvelope: false);
+        }
 
         return payload;
     }
