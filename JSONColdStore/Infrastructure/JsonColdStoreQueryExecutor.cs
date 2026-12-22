@@ -1486,9 +1486,19 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         var targetFilter = filterResolver.Find(navigation.TargetClrType);
+        if (!joinDescriptor.IsSharedType)
+        {
+            await filterResolver.PrepareAsync(entityStore, modelDescriptor, joinDescriptor.ClrType, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var joinFilter = filterResolver.FindJoin(joinDescriptor);
         var joinEntities = new List<object>();
         await foreach (var joinEntity in entityStore.ScanEntitiesAsync(joinDescriptor, cancellationToken))
-            joinEntities.Add(joinEntity);
+        {
+            if (joinFilter is null || joinFilter(joinEntity))
+                joinEntities.Add(joinEntity);
+        }
 
         var allRelatedEntities = new List<object>();
         // Keys are matched as the lookups find them, an own comparer's other spellings included.
@@ -3638,12 +3648,19 @@ internal static class JsonColdStoreQueryFilterBinder
         QueryContext queryContext,
         Type entityClrType,
         JsonColdStoreIgnoredFilters ignoredFilters,
+        Expression entity) =>
+        CreateBodies(queryContext, queryContext.Context.Model.FindEntityType(entityClrType), ignoredFilters, entity);
+
+    internal static IEnumerable<Expression> CreateBodies(
+        QueryContext queryContext,
+        IEntityType? entityType,
+        JsonColdStoreIgnoredFilters ignoredFilters,
         Expression entity)
     {
         if (ignoredFilters.IgnoreAll)
             yield break;
 
-        for (var type = queryContext.Context.Model.FindEntityType(entityClrType);
+        for (var type = entityType;
              type is not null;
              type = type.BaseType)
         {
@@ -3746,23 +3763,55 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
         if (cache.TryGetValue(entityClrType, out var cached))
             return cached;
 
+        var paths = new HashSet<string>(StringComparer.Ordinal);
+        var predicate = Build(
+            queryContext.Context.Model.FindEntityType(entityClrType),
+            entityClrType,
+            entityClrType.Name,
+            JsonColdStoreQueryGuard.ModeFor(queryContext.Context.Model, entityClrType),
+            paths);
+        if (paths.Count > 0)
+            relatedPaths[entityClrType] = paths.Select(path => path.Split('.')).ToArray();
+
+        cache[entityClrType] = predicate;
+        return predicate;
+    }
+
+    // The query filter of a skip navigation's join record. A shared-type join is known by its name, not by
+    // its CLR type, and has no navigations: everything it holds is there for the filter.
+    internal Func<object, bool>? FindJoin(JsonColdStoreEntityDescriptor join) =>
+        join.IsSharedType
+            ? Build(
+                queryContext.Context.Model.FindEntityType(join.EntityName),
+                join.ClrType,
+                join.EntityName,
+                JsonColdStoreQueryGuard.WalkMode.Lenient,
+                new HashSet<string>(StringComparer.Ordinal))
+            : Find(join.ClrType);
+
+    private Func<object, bool>? Build(
+        IEntityType? entityType,
+        Type entityClrType,
+        string name,
+        JsonColdStoreQueryGuard.WalkMode mode,
+        HashSet<string> paths)
+    {
         var input = Expression.Parameter(typeof(object), "o");
         var typed = Expression.Convert(input, entityClrType);
-        var paths = new HashSet<string>(StringComparer.Ordinal);
         Expression? combined = null;
         foreach (var body in JsonColdStoreQueryFilterBinder.CreateBodies(
                      queryContext,
-                     entityClrType,
+                     entityType,
                      ignoredFilters,
                      typed))
         {
             JsonColdStoreQueryGuard.Check(
                 queryContext.Context.Model,
-                $"The query filter of '{entityClrType.Name}'",
+                $"The query filter of '{name}'",
                 body,
                 typed,
                 paths,
-                JsonColdStoreQueryGuard.ModeFor(queryContext.Context.Model, entityClrType));
+                mode);
             combined = combined is null ? body : Expression.AndAlso(combined, body);
         }
 
@@ -3778,10 +3827,6 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
             predicate = Expression.Lambda<Func<object, bool>>(bound, input).Compile();
         }
 
-        if (paths.Count > 0)
-            relatedPaths[entityClrType] = paths.Select(path => path.Split('.')).ToArray();
-
-        cache[entityClrType] = predicate;
         return predicate;
     }
 
