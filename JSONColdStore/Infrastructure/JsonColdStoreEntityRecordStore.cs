@@ -324,7 +324,13 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         }
 
         await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry, cancellationToken);
-        StageLegacyRecordDelete(descriptor, recordId);
+        // The import removes each file it has brought over itself.
+        await StageLegacyRecordDeleteAsync(
+            descriptor,
+            recordId,
+            descriptor.Key.GetKeyValues(entity, updateEntry),
+            underEveryName: source is null,
+            cancellationToken);
         await CommitIfStandaloneAsync(cancellationToken);
     }
 
@@ -2149,12 +2155,60 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         if (TracksHandEdits)
             await _stampStore.RemoveAsync(descriptor.EntityName, recordId, cancellationToken);
         await RemoveIndexesAsync(descriptor, recordId, cancellationToken);
-        StageLegacyRecordDelete(descriptor, recordId);
+        await StageLegacyRecordDeleteAsync(
+            descriptor,
+            recordId,
+            descriptor.Key.GetKeyValues(entity, updateEntry),
+            underEveryName: true,
+            cancellationToken);
         await CommitIfStandaloneAsync(cancellationToken);
     }
 
-    private void StageLegacyRecordDelete(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
-        _session.LegacyRecords.StageDelete(_batch, descriptor, recordId);
+    // The old layout's files of a saved or deleted key go in the same save: one left behind, also one that spells
+    // the key in another way, would be brought over later. A file that holds another key is a record of its own.
+    private async Task StageLegacyRecordDeleteAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        IReadOnlyList<object?> keyValues,
+        bool underEveryName,
+        CancellationToken cancellationToken)
+    {
+        if (!_session.LegacyRecords.EntityHasRecords(descriptor))
+            return;
+
+        var candidates = new HashSet<string>(StringComparer.Ordinal) { recordId };
+        if (underEveryName && !descriptor.Key.NeverEncodedName)
+        {
+            var names = JsonColdStoreKeyNames.For(descriptor.Key, keyValues);
+            if (names.OldId is { } oldId)
+                candidates.Add(oldId);
+            candidates.Add(names.ExactId);
+            if (JsonColdStoreKeyNames.HasSeveralSpellings(descriptor.Key))
+                candidates.UnionWith(OtherSpellings(descriptor, keyValues));
+        }
+
+        foreach (var candidate in candidates)
+        {
+            if (!_session.LegacyRecords.RecordExists(descriptor, candidate))
+                continue;
+
+            // A file that can't be opened or decrypted stops the save.
+            var payload = await _session.LegacyRecords.ReadRecordAsync(descriptor, candidate, cancellationToken);
+            bool goes;
+            try
+            {
+                goes = HoldsKey(descriptor, DeserializeEntity(payload, descriptor), payload, keyValues);
+            }
+            catch (Exception exception) when (exception is JsonException or InvalidDataException)
+            {
+                // Not readable as a record: the file under the record's own name goes, as before.
+                goes = string.Equals(candidate, recordId, StringComparison.Ordinal);
+            }
+
+            if (goes)
+                _session.LegacyRecords.StageDelete(_batch, descriptor, candidate);
+        }
+    }
 
     internal Task LoadModelStateAsync(CancellationToken cancellationToken = default) =>
         EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
