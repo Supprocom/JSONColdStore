@@ -71,6 +71,77 @@ internal sealed class JsonColdStoreEncryptionConversion
     }
 
     /// <summary>
+    /// Before anything is written to a plain store that a key is added to: when an integrity key is configured and
+    /// the store's own keyed checksum (in _store.json, else _model.json, else the first record that has one) does
+    /// not match it, refuse. Otherwise the whole store would end up under two keys that neither opens with a check on read.
+    /// </summary>
+    internal static async Task RefuseWrongIntegrityKeyAsync(
+        JsonColdStoreOptions options,
+        CancellationToken cancellationToken)
+    {
+        if (options.Encryption is null || options.Integrity.Key is null)
+            return;
+
+        var metadata = await new JsonColdStoreCatalog(options)
+            .LoadIfExistsOrCreateTransientAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (metadata.Policy.EncryptionEnabled)
+            return;
+
+        var root = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory);
+        foreach (var path in EnumerateCheckedFiles(root))
+        {
+            // Only the start of a file that may be a plain record: the magic says whether it is worth reading.
+            await using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                var magic = new byte[4];
+                if (await stream.ReadAsync(magic, cancellationToken).ConfigureAwait(false) < 4
+                    || !JsonColdStorePayloadCodec.IsEnvelope(magic))
+                {
+                    continue;
+                }
+            }
+
+            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(options, path, cancellationToken).ConfigureAwait(false);
+            if (JsonColdStorePayloadCodec.MatchesKeyedIntegrity(bytes, options.Integrity.Key) is not { } matches)
+                continue;
+
+            if (!matches)
+            {
+                throw new InvalidOperationException(
+                    "The integrity key doesn't match the one this store was written with. Nothing was changed. "
+                    + "Use the store's own integrity key, then add the encryption key.");
+            }
+
+            return;
+        }
+    }
+
+    private static IEnumerable<string> EnumerateCheckedFiles(string root)
+    {
+        foreach (var name in new[] { JsonColdStoreCatalog.StoreFileName, "_model.json" })
+        {
+            var path = Path.Combine(root, name);
+            if (File.Exists(path))
+                yield return path;
+        }
+
+        var entities = Path.Combine(root, "entities");
+        if (!Directory.Exists(entities))
+            yield break;
+
+        foreach (var entity in Directory.EnumerateDirectories(entities).Order(StringComparer.Ordinal))
+        {
+            var records = Path.Combine(entity, RecordsDirectoryName);
+            if (!Directory.Exists(records))
+                continue;
+
+            foreach (var file in Directory.EnumerateFiles(records).Where(JsonColdStoreRecordFiles.IsRecordFileName).Order(StringComparer.Ordinal))
+                yield return file;
+        }
+    }
+
+    /// <summary>
     /// The one entry point, for writers: switches a plain store to encrypted when a key is configured,
     /// and converts it while the metadata says so. Returns the store's new metadata and record store.
     /// </summary>

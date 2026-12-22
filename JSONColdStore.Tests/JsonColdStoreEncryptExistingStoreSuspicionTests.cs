@@ -322,4 +322,83 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         Assert.Empty(T.FindMarkers(store.Directory, store.Markers));
         Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
+
+    // ----- 3b. refusing before the switch when the integrity key is the wrong one --------------
+
+    private static Action<JsonColdStoreOptionsBuilder> Keyed(JsonColdStoreIntegrityKey integrity, JsonColdStoreEncryptionKey? key = null, bool verifyOnRead = false) =>
+        builder =>
+        {
+            builder.UseFsyncOnWrite(false).UseChecksums(verifyOnRead: verifyOnRead).UseIntegrityKey(integrity);
+            if (key is not null)
+                builder.UseEncryptionKey(key);
+        };
+
+    private static Dictionary<string, string> FolderBytes(string directory) =>
+        Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
+            .Where(file => !file.Contains($"{Path.DirectorySeparatorChar}_locks{Path.DirectorySeparatorChar}"))
+            .ToDictionary(file => Path.GetRelativePath(directory, file), file => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))));
+
+    private static async Task<string> BuildKeyedStoreAsync(JsonColdStoreIntegrityKey right)
+    {
+        var directory = T.NewDirectory();
+        await using var context = new T.StoreContext(directory, Keyed(right));
+        for (var i = 1; i <= 12; i++)
+            context.Customers.Add(T.NewCustomer(i));
+        await context.SaveChangesAsync();
+        return directory;
+    }
+
+    [Fact]
+    public async Task AWrongIntegrityKeyRefusesTheConversionBeforeAnythingIsWrittenAndTheRightKeyConvertsAfterwards()
+    {
+        var right = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var wrong = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var directory = await BuildKeyedStoreAsync(right);
+        using var key = T.NewKey();
+        var before = FolderBytes(directory);
+
+        await using (var context = new T.StoreContext(directory, Keyed(wrong, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
+            Assert.Equal(
+                "The integrity key doesn't match the one this store was written with. Nothing was changed. "
+                + "Use the store's own integrity key, then add the encryption key.",
+                exception.Message);
+        }
+
+        Assert.Equal(before, FolderBytes(directory));
+
+        await using (var context = new T.StoreContext(directory, Keyed(right, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            await context.SaveChangesAsync();
+        }
+
+        await using var reader = new T.StoreContext(directory, Keyed(right, key, verifyOnRead: true));
+        Assert.Equal(13, (await reader.Database.ScanJsonColdStoreAsync<T.Customer>()).Count);
+        Assert.Equal(13, (await reader.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
+    }
+
+    [Fact]
+    public async Task AFewRecordsSavedUnderAWrongKeyDoNotStopTheConversionWhenTheFirstRecordMatches()
+    {
+        var right = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var wrong = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var directory = await BuildKeyedStoreAsync(right);
+        await using (var context = new T.StoreContext(directory, Keyed(wrong)))
+        {
+            context.Customers.Add(T.NewCustomer(99));
+            await context.SaveChangesAsync();
+        }
+
+        using var key = T.NewKey();
+        await using (var context = new T.StoreContext(directory, Keyed(right, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            await context.SaveChangesAsync();
+        }
+
+        Assert.False((await DiagnosticsAsync(directory, key)).EncryptionPending);
+    }
 }

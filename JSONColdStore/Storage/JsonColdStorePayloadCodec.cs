@@ -40,6 +40,33 @@ internal static class JsonColdStorePayloadCodec
         && IsEnvelope(encoded)
         && (encoded[5] & KeyedIntegrityFlag) != 0;
 
+    /// <summary>
+    /// Whether the key matches the keyed checksum the envelope carries, or null when the bytes are no envelope
+    /// or carry no keyed checksum (so they say nothing about the key).
+    /// </summary>
+    internal static bool? MatchesKeyedIntegrity(ReadOnlySpan<byte> encoded, JsonColdStoreIntegrityKey key)
+    {
+        if (encoded.Length < HeaderLength || !IsEnvelope(encoded))
+            return null;
+
+        Envelope envelope;
+        try
+        {
+            envelope = ReadEnvelope(encoded);
+        }
+        catch (InvalidDataException)
+        {
+            return null;
+        }
+
+        if (!envelope.HasChecksum || !envelope.HasKeyedIntegrity)
+            return null;
+
+        return CryptographicOperations.FixedTimeEquals(
+            ComputeIntegrityTag(envelope.Payload.Span, key),
+            envelope.Checksum.Span);
+    }
+
     /// <summary>Whether the bytes are an envelope whose header says the payload is encrypted.</summary>
     internal static bool IsEncryptedEnvelope(ReadOnlySpan<byte> encoded) =>
         encoded.Length >= HeaderLength
