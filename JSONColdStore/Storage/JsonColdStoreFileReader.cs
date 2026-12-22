@@ -10,13 +10,16 @@ internal static class JsonColdStoreFileReader
         ArgumentNullException.ThrowIfNull(options);
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            path,
-            "The JSONColdStore file read target cannot be a reparse point.");
-
         return JsonColdStoreRetryPolicy.ExecuteAsync(
             options.ReadRetry,
-            token => ReadAllBytesSharedAsync(path, token),
+            token =>
+            {
+                // Before every try: between two of them the file can be exchanged for a link.
+                JsonColdStoreFileGuard.ThrowIfReparsePoint(
+                    path,
+                    "The JSONColdStore file read target cannot be a reparse point.");
+                return ReadAllBytesSharedAsync(path, token);
+            },
             IsTransientReadException,
             cancellationToken);
     }
@@ -42,5 +45,6 @@ internal static class JsonColdStoreFileReader
     }
 
     private static bool IsTransientReadException(Exception exception) =>
-        exception is IOException or UnauthorizedAccessException;
+        exception is IOException
+        || (exception is UnauthorizedAccessException and not JsonColdStoreUnsafePathException);
 }
