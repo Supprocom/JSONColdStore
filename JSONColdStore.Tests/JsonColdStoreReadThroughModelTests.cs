@@ -229,5 +229,4 @@ public sealed class JsonColdStoreReadThroughModelTests
         Assert.Equal(3, row.Priority);
         Assert.Null(row.When);
     }
-    }
 }
