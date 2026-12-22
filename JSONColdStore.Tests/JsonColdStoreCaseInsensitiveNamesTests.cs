@@ -44,7 +44,7 @@ public sealed class JsonColdStoreCaseInsensitiveNamesTests
     }
 
     [Fact]
-    public async Task TheFirstSaveOfANewStoreRefusesTwoKeysThatShareAFileOnAFolderThatIgnoresCase()
+    public async Task TheFirstSaveOfANewStoreGivesTwoSuchKeysTwoFilesOnAFolderThatIgnoresCase()
     {
         var options = Options(NewDirectory());
         using (JsonColdStoreKeyCheck.PretendFolderIgnoresCase())
@@ -52,19 +52,16 @@ public sealed class JsonColdStoreCaseInsensitiveNamesTests
             await using var context = new KeyDb<KeyRow<string>>(options);
             context.Add(new KeyRow<string> { Key = Low, Val = "low" });
             context.Add(new KeyRow<string> { Key = High, Val = "high" });
-            var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
-            Assert.Contains("ignores case", ex.Message);
-            Assert.Contains("would share one file", ex.Message);
-            Assert.Contains(Low, ex.Message);
-            Assert.Contains(High, ex.Message);
-            Assert.Contains("Nothing was saved", ex.Message);
+            await context.SaveChangesAsync();
         }
 
-        Assert.Empty(Keys(options));
+        Assert.Equal([High, Low], Keys(options));
+        await using var read = new KeyDb<KeyRow<string>>(options);
+        Assert.Empty((await read.Database.VerifyJsonColdStoreAsync()).FileNamesDifferingOnlyInCase);
     }
 
     [Fact]
-    public async Task TheSameTwoKeysAreTwoRecordsOnAFolderThatKeepsCaseAndRefusedOnOneThatIgnoresIt()
+    public async Task TheSameTwoKeysAreTwoRecordsWhateverTheFolderAndVerifyNamesAPairThatDiffersOnlyInCase()
     {
         var directory = NewDirectory();
         var options = Options(directory);
@@ -76,39 +73,32 @@ public sealed class JsonColdStoreCaseInsensitiveNamesTests
         {
             context.Add(new KeyRow<string> { Key = Low, Val = "low" });
             context.Add(new KeyRow<string> { Key = High, Val = "high" });
-            if (ignoresCase)
-            {
-                var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
-                Assert.Contains("would share one file", ex.Message);
-            }
-            else
-            {
-                await context.SaveChangesAsync();
-            }
+            await context.SaveChangesAsync();
         }
 
-        Assert.Equal(ignoresCase ? [] : new List<string> { High, Low }, Keys(options));
+        Assert.Equal([High, Low], Keys(options));
+        await using var read = new KeyDb<KeyRow<string>>(options);
+        var verified = await read.Database.VerifyJsonColdStoreAsync();
+        Assert.Equal(2, verified.VerifiedRecords);
+        Assert.Equal(ignoresCase ? 0 : 1, verified.FileNamesDifferingOnlyInCase.Count);
     }
 
     [Fact]
-    public async Task ATransactionWithTwoSavesRefusesThemAtCommitAndWritesNothing()
+    public async Task ATransactionWithTwoSavesGivesSuchKeysTwoFiles()
     {
         var options = Options(NewDirectory());
         using (JsonColdStoreKeyCheck.PretendFolderIgnoresCase())
         {
             await using var context = new KeyDb<KeyRow<string>>(options);
-            await Assert.ThrowsAsync<DbUpdateException>(async () =>
-            {
-                await using var transaction = await context.Database.BeginTransactionAsync();
-                context.Add(new KeyRow<string> { Key = Low, Val = "low" });
-                await context.SaveChangesAsync();
-                context.Add(new KeyRow<string> { Key = High, Val = "high" });
-                await context.SaveChangesAsync();
-                await transaction.CommitAsync();
-            });
+            await using var transaction = await context.Database.BeginTransactionAsync();
+            context.Add(new KeyRow<string> { Key = Low, Val = "low" });
+            await context.SaveChangesAsync();
+            context.Add(new KeyRow<string> { Key = High, Val = "high" });
+            await context.SaveChangesAsync();
+            await transaction.CommitAsync();
         }
 
-        Assert.Empty(Keys(options));
+        Assert.Equal([High, Low], Keys(options));
     }
 
     [Fact]
@@ -155,17 +145,17 @@ public sealed class JsonColdStoreCaseInsensitiveNamesTests
             await using (var context = new KeyDb<KeyRow<string>>(options))
             {
                 context.Add(new KeyRow<string> { Key = Low, Val = "new" });
-                var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
-                Assert.Contains("would share one file", ex.Message);
-                Assert.Contains(Low, ex.Message);
-                Assert.Contains(High, ex.Message);
+                await context.SaveChangesAsync();
             }
+
+            await using (var context = new KeyDb<KeyRow<string>>(options))
+                Assert.Equal("new", context.Find<KeyRow<string>>(Low)!.Val);
         }
 
         // A scan names a file that is under the name of another key, so it is put back first.
         var moved = Path.Combine(Path.GetDirectoryName(file)!, lowFile + Path.GetExtension(file));
         File.Move(moved, file);
-        Assert.Equal([High], Keys(options));
+        Assert.Equal([High, Low], Keys(options));
     }
 
     [Fact]
