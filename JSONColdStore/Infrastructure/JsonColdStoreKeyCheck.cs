@@ -204,10 +204,11 @@ internal static class JsonColdStoreKeyCheck
             var holds = operation.Descriptor.Key.ReadsBackExactly()
                 ? operation.Descriptor.Key.DescribeKey(stored[0].Values)
                 : "(" + string.Join(", ", stored[0].Json) + ")";
+            IReadOnlyList<IUpdateEntry> entries = operation.Entry is null ? [] : [operation.Entry];
             throw new DbUpdateConcurrencyException(
                 $"The JSONColdStore entity '{operation.Descriptor.EntityName}' has no record with key "
                 + $"{requested}: the file for that key holds key {holds}. Nothing was saved.",
-                operation.Entry is null ? [] : [operation.Entry]);
+                entries);
         }
     }
 }
