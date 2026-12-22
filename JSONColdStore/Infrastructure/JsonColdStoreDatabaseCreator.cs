@@ -40,6 +40,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         _currentDbContext = currentDbContext ?? throw new ArgumentNullException(nameof(currentDbContext));
         _database = database ?? throw new ArgumentNullException(nameof(database));
         _updateAdapterFactory = updateAdapterFactory ?? throw new ArgumentNullException(nameof(updateAdapterFactory));
+
+        // CanConnect and EnsureDeleted never read the model, so the model's checks run here, at first use.
+        JsonColdStoreConverterCheck.CheckOnce(_currentDbContext.Context.Model);
     }
 
     public bool EnsureDeleted()
