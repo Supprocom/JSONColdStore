@@ -110,17 +110,49 @@ internal sealed class JsonColdStoreEntityRecordStore
                 report);
 
             // Records of one type exist and none of them can be read: a wrong key or setting, or a class that fails
-            // for every row. An empty index marked as rebuilt would hide them once that is fixed, so nothing is written.
+            // for every row. Its index files are deleted in the same entry (an empty index marked as rebuilt would hide
+            // the records once that is fixed); the next use of such an index says it is missing, and the other types go on.
             if (readable == 0 && report.Unreadable.Count > unreadableBefore)
             {
-                throw new InvalidDataException(
-                    $"None of the records of '{descriptor.EntityName}' could be read, so the indexes of this JSONColdStore store "
-                    + "were not rebuilt and nothing was written. Check the key and settings it was written with and the class. First: "
-                    + report.Unreadable.Items[unreadableBefore]);
+                foreach (var index in descriptor.Indexes)
+                {
+                    batch.Delete(
+                    [
+                        "entities",
+                        JsonColdStoreNameEncoder.EncodePathSegment(descriptor.EntityName),
+                        "indexes",
+                        JsonColdStoreNameEncoder.EncodePathSegment(index.StorageName) + ".json",
+                    ]);
+                }
+
+                report.TypesWithoutReadableRecords.Add(
+                    $"{descriptor.EntityName}, first: {report.Unreadable.Items[unreadableBefore]}");
             }
 
             records += readable;
             indexes += descriptor.Indexes.Count;
+        }
+
+        // Index files of folders the model doesn't know (another context on this store, a removed class) can't be
+        // trusted either, and nobody rebuilds them: they go in the same entry.
+        var known = _modelDescriptor.Entities
+            .Select(entity => JsonColdStoreNameEncoder.EncodePathSegment(entity.EntityName))
+            .ToHashSet(StringComparer.Ordinal);
+        var entitiesDirectory = JsonColdStorePathValidator.GetSafeChildPath(_session.Options.DatabaseDirectory, "entities");
+        if (Directory.Exists(entitiesDirectory))
+        {
+            foreach (var folder in Directory.EnumerateDirectories(entitiesDirectory).Order(StringComparer.Ordinal))
+            {
+                var name = Path.GetFileName(folder);
+                var indexes = Path.Combine(folder, "indexes");
+                if (known.Contains(name) || !Directory.Exists(indexes))
+                    continue;
+
+                foreach (var file in Directory.EnumerateFiles(indexes, "*.json").Order(StringComparer.Ordinal))
+                    batch.Delete(["entities", name, "indexes", Path.GetFileName(file)]);
+
+                report.UnknownTypesCleared.Add(name);
+            }
         }
 
         var marked = metadata with { IndexesRebuiltAt = DateTimeOffset.UtcNow };
@@ -669,8 +701,8 @@ internal sealed class JsonColdStoreEntityRecordStore
 
             if (report is not null && index.IsUnique)
             {
-                foreach (var (value, ids) in buckets.Where(pair => pair.Value.Count > 1))
-                    report.Duplicates.Add($"{descriptor.EntityName}.{index.StorageName} = '{value}' in records {string.Join(", ", ids.Order(StringComparer.Ordinal))}");
+                foreach (var (_, ids) in buckets.Where(pair => pair.Value.Count > 1))
+                    report.Duplicates.Add($"{descriptor.EntityName}.{index.StorageName}: records {string.Join(", ", ids.Order(StringComparer.Ordinal))} hold the same value");
             }
 
             await (target ?? _indexStore).ReplaceAsync(

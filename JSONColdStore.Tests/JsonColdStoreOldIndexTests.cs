@@ -276,7 +276,9 @@ public sealed class JsonColdStoreOldIndexTests
 
         await SaveOneAsync(directory, log: log);
 
-        Assert.Contains(log, line => line.Contains("'c0'", StringComparison.Ordinal) && line.Contains("u0, u1", StringComparison.Ordinal));
+        Assert.Contains(log, line => line.Contains("u0, u1", StringComparison.Ordinal) && line.Contains("Uq.Code", StringComparison.Ordinal));
+        Assert.DoesNotContain(log, line => line.Contains("c0", StringComparison.Ordinal) && !line.Contains("u0", StringComparison.Ordinal));
+        Assert.DoesNotContain(log, line => line.Contains("'c0'", StringComparison.Ordinal));
         Assert.Equal(6, (await ScanUqsAsync(directory)).Count);
         await using var db = new Db(directory);
         db.Uqs.Add(new Uq { Id = "u7", Code = "c0" });
@@ -334,7 +336,7 @@ public sealed class JsonColdStoreOldIndexTests
     }
 
     [Fact]
-    public async Task WhenNoRecordCanBeReadNothingIsMarkedAndTheErrorSaysSo()
+    public async Task WhenNoRecordOfAnyTypeCanBeReadTheIndexFilesAreGoneAndTheSaveSaysWhichRecordIsBroken()
     {
         var directory = await OldStoreAsync(dropIndexEntry: false);
         foreach (var record in Directory.GetFiles(Path.Combine(directory, "entities"), "*.json", SearchOption.AllDirectories)
@@ -345,34 +347,101 @@ public sealed class JsonColdStoreOldIndexTests
 
         var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveOneAsync(directory));
 
-        Assert.Contains("None of the records", exception.ToString(), StringComparison.Ordinal);
-        Assert.Null((await MetadataAsync(directory)).IndexesRebuiltAt);
+        Assert.Contains(".json", exception.Message, StringComparison.Ordinal);
+        Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
+        Assert.Empty(Directory.GetFiles(Path.Combine(directory, "entities"), "*.json", SearchOption.AllDirectories)
+            .Where(file => Path.GetFileName(Path.GetDirectoryName(file)) == "indexes"));
     }
 
     [Fact]
-    public async Task OneTypeWithNoReadableRecordStopsTheRebuildThenTheFixedClassGetsAWholeIndex()
+    public async Task OneTypeWithNoReadableRecordLosesItsIndexFilesAndTheOtherTypesAreRebuilt()
     {
         var directory = await OldStoreAsync(withFragile: true);
+        var fragileIndex = Path.Combine(
+            directory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(EntityName(typeof(Fragile))),
+            "indexes",
+            JsonColdStoreNameEncoder.EncodePathSegment("Name") + ".json");
+        Assert.True(File.Exists(fragileIndex));
+        var log = new List<string>();
         Fragile.Break = true;
         try
         {
-            var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveOneAsync(directory));
-            Assert.Contains("Fragile", exception.ToString(), StringComparison.Ordinal);
-            Assert.Null((await MetadataAsync(directory)).IndexesRebuiltAt);
-            Assert.Equal("i0,i1,i3,i4,i5", string.Join(",", await TagIndexAsync(directory)));
+            await SaveOneAsync(directory, log: log);
+
+            Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
+            Assert.Equal(Six + ",i9", string.Join(",", await TagIndexAsync(directory)));
+            Assert.False(File.Exists(fragileIndex));
+            Assert.Contains(log, line => line.Contains("Fragile", StringComparison.Ordinal) && line.Contains("InvalidOperationException", StringComparison.Ordinal));
+            await using var db = new Db(directory);
+            var exception = await Assert.ThrowsAnyAsync<Exception>(() => db.Database.ReadJsonColdStoreIndexAsync<Fragile>("Name", "n"));
+            Assert.Contains("missing", exception.ToString(), StringComparison.OrdinalIgnoreCase);
         }
         finally
         {
             Fragile.Break = false;
         }
 
-        await SaveOneAsync(directory);
+        // The class is fixed: the next save of that type builds the index whole.
+        await using (var db = new Db(directory))
+        {
+            db.Fragiles.Add(new Fragile { Id = "f9", Name = "n" });
+            await db.SaveChangesAsync();
+        }
 
-        Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
-        await using var db = new Db(directory);
-        var found = await db.Database.ReadJsonColdStoreIndexAsync<Fragile>("Name", "n");
-        Assert.Equal("f0,f1,f2", string.Join(",", found.Select(item => item.Id).Order(StringComparer.Ordinal)));
+        await using var read = new Db(directory);
+        var found = await read.Database.ReadJsonColdStoreIndexAsync<Fragile>("Name", "n");
+        Assert.Equal("f0,f1,f2,f9", string.Join(",", found.Select(item => item.Id).Order(StringComparer.Ordinal)));
     }
+
+    private sealed class ItemOnlyDb(string directory) : DbContext
+    {
+        public DbSet<Item> Items => Set<Item>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            modelBuilder.Entity<Item>(entity =>
+            {
+                entity.HasKey(value => value.Id);
+                entity.HasIndex(value => value.Tag);
+            });
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+    }
+
+    [Fact]
+    public async Task IndexFilesOfTypesThisModelDoesNotKnowAreDeletedWithTheRebuild()
+    {
+        var directory = await OldStoreAsync();
+        var uqIndex = Path.Combine(
+            directory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(EntityName(typeof(Uq))),
+            "indexes",
+            JsonColdStoreNameEncoder.EncodePathSegment("Code") + ".json");
+        Assert.True(File.Exists(uqIndex));
+
+        await using (var other = new ItemOnlyDb(directory))
+        {
+            other.Items.Add(new Item { Id = "i9", Tag = "other" });
+            await other.SaveChangesAsync();
+        }
+
+        Assert.False(File.Exists(uqIndex));
+        Assert.Equal(Six + ",i9", string.Join(",", await TagIndexAsync(directory)));
+        Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
+
+        // The context that knows the type builds its index from the records at its next save.
+        await using var db = new Db(directory);
+        db.Uqs.Add(new Uq { Id = "u9", Code = "c9" });
+        await db.SaveChangesAsync();
+        Assert.Equal("u0,u1,u2,u3,u4,u5,u9", string.Join(",", await UqIndexAsync(directory)));
+    }
+
+    private static async Task<IReadOnlyList<string>> UqIndexAsync(string directory) =>
+        (await new JsonColdStoreIndexStore(Options(directory), false)
+            .ReadAllRecordIdsAsync(EntityName(typeof(Uq)), "Code")).ToArray();
 
     [Fact]
     public async Task AnEncryptedStoreIsRebuiltToo()

@@ -7,13 +7,19 @@ using Microsoft.Extensions.Logging;
 
 namespace JSONColdStore.Infrastructure;
 
-/// <summary>What the one-time rebuild of the indexes of a store written before 0.2.0 met.</summary>
+/// <summary>What the one-time rebuild of the indexes of a store written before 0.2.0 met. It holds no value of any record.</summary>
 internal sealed class JsonColdStoreIndexRebuildReport
 {
     internal UnreadableRecords Unreadable { get; } = new();
 
-    /// <summary>Values of a unique index that more than one record holds. Both stay in the index.</summary>
+    /// <summary>A unique index whose value more than one record holds: type, index and the record names. Both stay in the index.</summary>
     internal List<string> Duplicates { get; } = [];
+
+    /// <summary>Types that have records and not one can be read: their index files were deleted instead of rebuilt.</summary>
+    internal List<string> TypesWithoutReadableRecords { get; } = [];
+
+    /// <summary>Folders of types the model doesn't know: their index files were deleted.</summary>
+    internal List<string> UnknownTypesCleared { get; } = [];
 
     internal sealed class UnreadableRecords
     {
@@ -23,7 +29,12 @@ internal sealed class JsonColdStoreIndexRebuildReport
 
         internal IReadOnlyList<string> Items => _items;
 
-        internal void Add(string record, Exception reason) => _items.Add($"{record} ({reason.Message})");
+        // The kind of problem only: a reader's message can quote a value of the record, and values stay out of the log.
+        internal void Add(string record, Exception reason) =>
+            _items.Add(
+                $"{record} ({reason.GetType().Name}"
+                + (reason is System.Text.Json.JsonException { Path: { Length: > 0 } path } ? " at " + path : string.Empty)
+                + ")");
     }
 }
 
@@ -64,7 +75,7 @@ internal static class JsonColdStoreOldIndexes
         var detail = $"Rebuilt the indexes of {directory}: {records} records, {indexes} indexes. This happened once and won't again for this store.";
         if (report.Duplicates.Count > 0)
         {
-            detail += " Unique index values held by more than one record (nothing was deleted, both stay in the index, "
+            detail += " Unique indexes with a value held by more than one record (nothing was deleted, both stay in the index, "
                 + "new duplicates are refused): " + string.Join("; ", report.Duplicates) + ".";
         }
 
@@ -72,6 +83,18 @@ internal static class JsonColdStoreOldIndexes
         {
             detail += " Records that could not be read and are not in any index: "
                 + string.Join("; ", report.Unreadable.Items) + ".";
+        }
+
+        if (report.TypesWithoutReadableRecords.Count > 0)
+        {
+            detail += " Types with records of which none could be read, so their index files were deleted (the next save or index read of such a type says the index is missing, or builds it once its records can be read): "
+                + string.Join("; ", report.TypesWithoutReadableRecords) + ".";
+        }
+
+        if (report.UnknownTypesCleared.Count > 0)
+        {
+            detail += " Index files of folders that are not in this model were deleted: "
+                + string.Join(", ", report.UnknownTypesCleared) + ".";
         }
 
         JsonColdStoreWarnings.Warn(logger, Rebuilt, "{Detail}", directory, detail);
