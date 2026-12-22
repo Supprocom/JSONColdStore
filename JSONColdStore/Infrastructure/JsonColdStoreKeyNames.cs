@@ -38,8 +38,13 @@ internal static class JsonColdStoreKeyNames
     internal static string ExactText(JsonColdStoreKeyDescriptor key, IReadOnlyList<object?> keyValues) =>
         string.Join('\u001F', keyValues.Select((value, index) => Part(Stored(key.Properties[index], value))));
 
+    // A key of a type that is not read back as it was written (a struct with a constructor and no setters comes
+    // back as its default value) says nothing about which record this is: every instance is its own.
     internal static string Identity(JsonColdStoreEntityDescriptor descriptor, object entity) =>
-        ExactText(descriptor.Key, descriptor.Key.GetKeyValues(entity));
+        descriptor.Key.ReadsBackExactly()
+            ? ExactText(descriptor.Key, descriptor.Key.GetKeyValues(entity))
+            : "\u001E" + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(entity)
+                .ToString(CultureInfo.InvariantCulture);
 
     // Groups keys as the lookups find them: by the exact text, or by the key's comparer where a key has
     // several spellings.

@@ -1396,7 +1396,9 @@ internal sealed class JsonColdStoreEntityRecordStore
                     caseOnly.Add($"{folder}{fileNames[fileName]} and {folder}{fileName}");
                 }
 
-                var identity = JsonColdStoreKeyNames.Identity(descriptor, entity);
+                var identity = descriptor.Key.ReadsBackExactly()
+                    ? JsonColdStoreKeyNames.Identity(descriptor, entity)
+                    : record.RecordId;
                 if (!recordOfKey.TryAdd(identity, record.RecordId))
                     throw new InvalidDataException(KeyStoredTwice(descriptor, recordOfKey[identity], record.RecordId).Message);
                 VerifyHierarchyOwnership(descriptor, record.RecordId, entity, keyOwners, uniqueOwners);
@@ -1447,7 +1449,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         var keyName = string.Join(
             '\u001F',
             descriptor.HierarchyEntityNames[0],
-            entity is null ? recordId : JsonColdStoreKeyNames.Identity(descriptor, entity));
+            entity is null || !descriptor.Key.ReadsBackExactly() ? recordId : JsonColdStoreKeyNames.Identity(descriptor, entity));
         if (keyOwners.TryGetValue(keyName, out var otherType) && !string.Equals(otherType, descriptor.EntityName, StringComparison.Ordinal))
             throw new InvalidDataException(KeyInTwoTypes(recordId, otherType, descriptor.EntityName).Message);
 
@@ -2499,6 +2501,10 @@ internal sealed class JsonColdStoreEntityRecordStore
             {
                 throw JsonColdStorePlainRecord.Error(filePath, PositionOf(string.Empty), ex.Message);
             }
+
+            // An exact name can't be checked against a key that is not read back as it was written.
+            if (JsonColdStoreNameEncoder.IsExactId(record.RecordId) && !descriptor.Key.ReadsBackExactly())
+                checkFileName = false;
 
             if (checkFileName && !string.Equals(computedRecordId, record.RecordId, StringComparison.Ordinal))
             {
