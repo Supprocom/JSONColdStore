@@ -201,8 +201,8 @@ internal static class JsonColdStorePayloadCodec
         {
             // The conversion leaves an older file only when the key can't decrypt it.
             throw new InvalidDataException(
-                envelope.Encrypted && !Decrypts(envelope, options)
-                    ? "The file couldn't be decrypted with the store's key and wasn't converted."
+                envelope.Encrypted && !Decrypts(envelope, options, [])
+                    ? NotConverted(file)
                     : "The payload is in an older file format than the store's.");
         }
 
@@ -220,7 +220,13 @@ internal static class JsonColdStorePayloadCodec
             && options.Integrity is { EnableChecksums: true, Key: not null }
             && options.Files is null or { Keyed: true, Pending: false };
         if (keyRequired && !envelope.HasKeyedIntegrity)
-            throw new InvalidDataException("The payload does not contain a keyed checksum.");
+        {
+            // The conversion also leaves a bound file without one when the key can't decrypt it.
+            throw new InvalidDataException(
+                envelope.Encrypted && !Decrypts(envelope, options, context)
+                    ? NotConverted(file)
+                    : "The payload does not contain a keyed checksum.");
+        }
 
         var payload = envelope.Payload.ToArray();
         if (options.Integrity.VerifyOnRead || keyRequired)
@@ -269,8 +275,11 @@ internal static class JsonColdStorePayloadCodec
         return payload;
     }
 
-    // For a file of the first format, whose encryption is bound to nothing.
-    private static bool Decrypts(Envelope envelope, JsonColdStoreOptions options)
+    private static string NotConverted(JsonColdStoreFilePath file) =>
+        $"The file couldn't be decrypted with the store's key and wasn't converted. File: {file.Value}";
+
+    // The context is empty for a file of the first format, whose encryption is bound to nothing.
+    private static bool Decrypts(Envelope envelope, JsonColdStoreOptions options, ReadOnlySpan<byte> context)
     {
         if (!string.IsNullOrEmpty(envelope.KeyId)
             && !string.IsNullOrEmpty(options.Encryption!.KeyId)
@@ -281,7 +290,7 @@ internal static class JsonColdStorePayloadCodec
 
         try
         {
-            _ = Decrypt(envelope.Payload.Span, envelope.Nonce.Span, envelope.Tag.Span, options.Encryption!.Key, []);
+            _ = Decrypt(envelope.Payload.Span, envelope.Nonce.Span, envelope.Tag.Span, options.Encryption!.Key, context);
             return true;
         }
         catch (CryptographicException)

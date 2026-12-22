@@ -260,17 +260,32 @@ internal sealed class JsonColdStoreCatalog
         if (StoreFileExists(storeFile))
             return await LoadAndValidateAsync(cancellationToken);
 
-        // A reader of a folder without a store file holds it to the same minimum.
+        var metadata = JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
+
+        // A reader of a folder without a store file holds it to the same minimum, and reads the files as what
+        // they were found to be: the store file a writer would write.
         if (_options.MinimumFileFormat > 1)
         {
             var empty = !HoldsStoreContent();
             var found = !empty && (_options.Encryption is not null || _options.Integrity.Key is not null)
                 ? FindBoundFile()
                 : null;
-            ThrowIfFoundFilesAreBelowMinimum(empty, found, !empty && HasHeadsFile());
+            var hasHeads = !empty && HasHeadsFile();
+            ThrowIfFoundFilesAreBelowMinimum(empty, found, hasHeads);
+            if (found is { } bound)
+            {
+                metadata = metadata with
+                {
+                    FileFormat = hasHeads
+                        ? JsonColdStoreFileBinding.CheckedFormat
+                        : JsonColdStoreFileBinding.BoundFormat,
+                    KeyedChecksums = _options.Integrity.Key is not null && bound.Keyed,
+                    StoreId = bound.StoreId,
+                };
+            }
         }
 
-        return JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
+        return metadata;
     }
 
     internal async Task<JsonColdStoreStoreMetadata> LoadAndValidateAsync(

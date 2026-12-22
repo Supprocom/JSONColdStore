@@ -503,6 +503,54 @@ public sealed class JsonColdStoreBoundFilesTests
         Assert.Equal(before, Snapshot(directory));
     }
 
+    [Fact]
+    public async Task ARefusedStoreKeepsItsTemporaryFiles()
+    {
+        var store = await BuildPlainStoreAsync(Plain);
+        var storeFile = Path.Combine(store.Directory, "_store.json");
+        var node = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllBytesAsync(storeFile))!.AsObject();
+        node["fileFormat"] = 4;
+        await File.WriteAllTextAsync(storeFile, node.ToJsonString());
+        var orphan = Path.Combine(store.Directory, "entities", "left.json.tmp-1");
+        await File.WriteAllTextAsync(orphan, "{}");
+
+        await using var context = new StoreContext(store.Directory, Configure(Plain, key: null));
+        context.Customers.Add(NewCustomer(20));
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+
+        Assert.Contains("file format 4", exception.ToString());
+        Assert.True(File.Exists(orphan));
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task AReaderWithoutTheStoreFileRefusesAnOldRecord(int minimum)
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        var options = Options(directory, key);
+        var file = Directory.GetFiles(Records(directory)).Order(StringComparer.Ordinal).First();
+        var json = JsonColdStorePayloadCodec.Decode(
+            await File.ReadAllBytesAsync(file),
+            options,
+            JsonColdStoreFilePath.In(directory, file));
+        await File.WriteAllBytesAsync(file, JsonColdStorePayloadCodec.Encode(json, options, default));
+        File.Delete(Path.Combine(directory, "_store.json"));
+        if (minimum == 2)
+            File.Delete(Path.Combine(directory, JsonColdStoreHeads.FileName));
+        var before = Snapshot(directory);
+
+        await using var context = new StoreContext(directory, builder =>
+        {
+            Configure(Plain, key).Apply(builder);
+            builder.UseMinimumFileFormat(minimum);
+        });
+
+        await Assert.ThrowsAnyAsync<Exception>(() => context.Customers.ToListAsync());
+        Assert.Equal(before, Snapshot(directory));
+    }
+
     // The files of a store as the first format has them: no binding, and nothing of the newer format beside them.
     private static async Task RewriteInTheFirstFormatAsync(
         string directory,

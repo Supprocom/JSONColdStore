@@ -412,11 +412,12 @@ internal sealed class JsonColdStoreRecordStore
             && kept.Commits == commits
             && kept.Changed == changed)
         {
-            ThrowIfListedIsNotAmong(entityName, kept.Ids);
             return kept.Ids;
         }
 
         var ids = JsonColdStoreRecordFiles.Enumerate(directory).Select(DecodeCurrentRecordId).ToArray();
+        // Only a listing that has been compared is kept.
+        ThrowIfListedIsNotAmong(entityName, ids);
         if (!pending
             && !JsonColdStoreCommitSequence.HasPendingManifest(_options)
             && JsonColdStoreCommitSequence.ReadCount(_options) == commits)
@@ -424,7 +425,6 @@ internal sealed class JsonColdStoreRecordStore
             ListedRecordIds[directory] = (commits, changed, ids);
         }
 
-        ThrowIfListedIsNotAmong(entityName, ids);
         return ids;
     }
 
