@@ -204,12 +204,18 @@ internal sealed class JsonColdStoreIndexStore
             return;
         }
 
+        if (JsonColdStoreHeads.Applies(_options))
+        {
+            await JsonColdStoreHeads.CommitAsync(
+                _options, _protectDocuments, GetIndexPathSegments(entityName, indexName), bytes, cancellationToken);
+            return;
+        }
+
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             _options,
             GetIndexPathSegments(entityName, indexName),
             bytes,
             cancellationToken);
-        await JsonColdStoreHeads.UpdateAsync(_options, GetIndexPathSegments(entityName, indexName), bytes, cancellationToken);
     }
 
     private byte[] EncodeDocument(ReadOnlySpan<byte> json, string[] segments) =>

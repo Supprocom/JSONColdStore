@@ -162,6 +162,142 @@ public sealed class JsonColdStoreBoundFilesTests
         Assert.Equal(customers + 1, (await context.Customers.ToListAsync()).Count);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task ASaveKilledAfterAnyStepIsFinishedAtTheNextOpen(int applied)
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        var entityName = JsonColdStoreNameEncoder.DecodePathSegment(Path.GetFileName(Entity(directory)));
+        JsonColdStoreJournalEntry entry;
+        await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(Options(directory, key)))
+        {
+            // A save of one record, stopped after its manifest is written.
+            var batch = new JsonColdStoreJournalBatch();
+            var hashes = new JsonColdStoreHashStore(session.Options, protectDocuments: true, batch);
+            var recordId = session.Records.ListRecordIds(entityName).First();
+            var payload = await session.Records.ReadRecordAsync(entityName, recordId);
+            var hash = session.Records.StageRecordWrite(batch, entityName, recordId, payload);
+            await hashes.SetAsync(entityName, recordId, hash);
+            JsonColdStoreHeads.AddTo(session.Options, batch);
+            entry = await session.Records.Journal.StageAsync(batch);
+        }
+
+        Assert.Equal(3, entry.Manifest.Operations.Length);
+        foreach (var operation in entry.Manifest.Operations.Take(applied))
+        {
+            File.Move(
+                Path.Combine([directory, .. operation.Staged!]),
+                Path.Combine([directory, .. operation.Target]),
+                overwrite: true);
+        }
+
+        await using var context = Open(directory, key);
+        context.Customers.Add(NewCustomer(20));
+        await context.SaveChangesAsync();
+
+        Assert.Equal(4, (await context.Customers.ToListAsync()).Count);
+    }
+
+    [Theory]
+    [InlineData("record")]
+    [InlineData("heads")]
+    public async Task ARepairAskedToTakeTheFilesAsTheyAreNamesWhatDiffered(string which)
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        var record = Directory.GetFiles(Records(directory)).Order(StringComparer.Ordinal).First();
+        var earlier = await File.ReadAllBytesAsync(record);
+        await using (var context = Open(directory, key))
+        {
+            foreach (var customer in await context.Customers.ToListAsync())
+                customer.Name += "x";
+            await context.SaveChangesAsync();
+        }
+
+        var file = which == "record" ? record : Path.Combine(directory, JsonColdStoreHeads.FileName);
+        if (which == "record")
+            await File.WriteAllBytesAsync(file, earlier);
+        else
+            File.Delete(file);
+
+        await using var repaired = Open(directory, key);
+        var result = await repaired.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
+
+        Assert.Contains(
+            which == "record" ? result.ChangedFiles : result.MissingFiles,
+            path => Path.GetFileName(path) == Path.GetFileName(file));
+        Assert.Equal(3, (await repaired.Customers.ToListAsync()).Count);
+    }
+
+    [Fact]
+    public async Task ARepairDoesNotTakeARecordFromAnotherPlace()
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        var records = Directory.GetFiles(Records(directory)).Order(StringComparer.Ordinal).ToArray();
+        var other = await File.ReadAllBytesAsync(records[1]);
+        await File.WriteAllBytesAsync(records[0], other);
+
+        await using var context = Open(directory, key);
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => context.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true));
+
+        Assert.Contains(Path.GetFileName(records[0]), exception.Message);
+        Assert.Equal(other, await File.ReadAllBytesAsync(records[0]));
+    }
+
+    [Fact]
+    public async Task AnIntegrityKeyCanBeAddedToAConvertedStore()
+    {
+        using var key = NewKey();
+        using var integrity = JsonColdStoreIntegrityKey.FromBytes(new byte[32]);
+        var directory = await NewStoreAsync(key);
+        Action<JsonColdStoreOptionsBuilder> both = builder =>
+        {
+            Configure(Plain, key).Apply(builder);
+            builder.UseIntegrityKey(integrity);
+        };
+
+        await using (var context = new StoreContext(directory, both))
+        {
+            context.Customers.Add(NewCustomer(20));
+            await context.SaveChangesAsync();
+        }
+
+        await using var again = new StoreContext(directory, both);
+        Assert.Equal(4, (await again.Customers.ToListAsync()).Count);
+        Assert.True(JsonColdStorePayloadCodec.HasKeyedChecksum(
+            await File.ReadAllBytesAsync(Directory.GetFiles(Records(directory)).First())));
+    }
+
+    [Fact]
+    public async Task AConversionWithEncryptionRequiredStopsAtAPlainFileAndChangesNothing()
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        using var integrity = JsonColdStoreIntegrityKey.FromBytes(new byte[32]);
+        var plain = Path.Combine(Records(directory), "byhand.json");
+        await File.WriteAllTextAsync(plain, "{}");
+        var storeFile = Path.Combine(directory, "_store.json");
+        var before = await File.ReadAllBytesAsync(storeFile);
+
+        await using var context = new StoreContext(directory, builder =>
+        {
+            Configure(Plain, key).Apply(builder);
+            builder.UseEncryption(new JsonColdStoreEncryptionOptions { Key = key, RequireEncryptedStore = true });
+            builder.UseIntegrityKey(integrity);
+        });
+        context.Customers.Add(NewCustomer(20));
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+
+        Assert.Contains("byhand.json", exception.ToString());
+        Assert.Equal(before, await File.ReadAllBytesAsync(storeFile));
+    }
+
     // The files as releases before this format wrote them: the same content in the first format.
     [Theory]
     [InlineData(true)]

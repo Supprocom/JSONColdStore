@@ -275,8 +275,20 @@ public static class JsonColdStoreDatabaseFacadeExtensions
     /// <summary>
     /// Verifies JSONColdStore records and quarantines corrupt JSONColdStore record files.
     /// </summary>
+    public static Task<JsonColdStoreRepairResult> RepairJsonColdStoreAsync(
+        this DatabaseFacade database,
+        CancellationToken cancellationToken = default) =>
+        database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: false, cancellationToken);
+
+    /// <summary>
+    /// The same repair. With <paramref name="takeFilesAsTheyAre"/>, for a store whose files no longer agree with
+    /// what was last saved, as after restoring a single file from a backup or losing <c>hashes.json</c>: the files
+    /// are taken as they are when every record and the model can be read at its own place with the store's keys,
+    /// and the result names what differed. Use it only when you know why they differ.
+    /// </summary>
     public static async Task<JsonColdStoreRepairResult> RepairJsonColdStoreAsync(
         this DatabaseFacade database,
+        bool takeFilesAsTheyAre,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(database);
@@ -292,6 +304,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                 // Repair checks the checksums itself; the index rebuild after it must read records that carry none.
                 VerifyOnRead = false,
             },
+            // The check of every record at the start would stop on the very files to be repaired.
+            StartupMode = takeFilesAsTheyAre ? JsonColdStoreStartupMode.MetadataOnly : storeOptions.StartupMode,
         };
 
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
@@ -306,6 +320,12 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context));
+        var taken = takeFilesAsTheyAre && JsonColdStoreHeads.Applies(session.Options)
+            ? await JsonColdStoreHeads.TakeAsTheyAreAsync(
+                session.Options,
+                session.Metadata.Policy.EncryptionEnabled,
+                cancellationToken)
+            : null;
         var result = await session.Records.RepairAllRecordsAsync(cancellationToken);
         var rebuiltIndexRecordCount = await entityStore.RebuildIndexesAsync(cancellationToken);
         session.Records.Journal.ThrowIfUnfinished();
@@ -318,6 +338,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         {
             QuarantinedFiles = result.MovedFiles,
             RecordsWithoutChecksum = result.WithoutChecksum,
+            ChangedFiles = taken?.Changed ?? [],
+            AddedFiles = taken?.Added ?? [],
+            MissingFiles = taken?.Missing ?? [],
         };
     }
 

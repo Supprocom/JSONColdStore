@@ -129,9 +129,15 @@ internal sealed class JsonColdStoreHashStore
             return;
         }
 
+        if (JsonColdStoreHeads.Applies(_options))
+        {
+            await JsonColdStoreHeads.CommitAsync(_options, _protectDocuments, segments, bytes, cancellationToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
         await JsonColdStoreAtomicFileWriter.WriteAsync(_options, segments, bytes, cancellationToken)
             .ConfigureAwait(false);
-        await JsonColdStoreHeads.UpdateAsync(_options, segments, bytes, cancellationToken).ConfigureAwait(false);
     }
 
     internal static string[] GetPathSegments(string entityName) =>

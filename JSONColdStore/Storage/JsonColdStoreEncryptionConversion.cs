@@ -249,7 +249,8 @@ internal sealed class JsonColdStoreEncryptionConversion
             ? await conversion.ConvertAsync(cancellationToken).ConfigureAwait(false)
             : await conversion.ConvertSnapshotsAsync(cancellationToken).ConfigureAwait(false);
         // What the files hold is written down before others are refused.
-        await JsonColdStoreHeads.RebuildAsync(options, cancellationToken).ConfigureAwait(false);
+        await JsonColdStoreHeads.RebuildAsync(options, metadata.Policy.EncryptionEnabled, cancellationToken)
+            .ConfigureAwait(false);
         settings.AfterStep?.Invoke("heads");
         metadata = metadata with
         {

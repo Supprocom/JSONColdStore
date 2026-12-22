@@ -134,12 +134,17 @@ internal sealed class JsonColdStoreModelCatalog
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(document, CatalogJsonOptions);
         var bytes = EncodeDocument(json);
+        if (JsonColdStoreHeads.Applies(_options))
+        {
+            await JsonColdStoreHeads.CommitAsync(_options, _protectDocument, [ModelFileName], bytes, cancellationToken);
+            return;
+        }
+
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             _options,
             [ModelFileName],
             bytes,
             cancellationToken);
-        await JsonColdStoreHeads.UpdateAsync(_options, [ModelFileName], bytes, cancellationToken);
     }
 
     private byte[] EncodeDocument(ReadOnlySpan<byte> json) =>

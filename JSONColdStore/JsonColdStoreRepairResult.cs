@@ -13,6 +13,15 @@ public sealed record JsonColdStoreRepairResult(
 
     /// <summary>Record files that carry no checksum while checksums are on. They are not damaged and stay where they are.</summary>
     public IReadOnlyList<string> RecordsWithoutChecksum { get; init; } = [];
+
+    /// <summary>With <c>takeFilesAsTheyAre</c>: files that differed from what was last saved and were taken.</summary>
+    public IReadOnlyList<string> ChangedFiles { get; init; } = [];
+
+    /// <summary>With <c>takeFilesAsTheyAre</c>: files that no save had written and were taken.</summary>
+    public IReadOnlyList<string> AddedFiles { get; init; } = [];
+
+    /// <summary>With <c>takeFilesAsTheyAre</c>: files that were saved and are not there.</summary>
+    public IReadOnlyList<string> MissingFiles { get; init; } = [];
 }
 
 /// <summary>A file that a repair moved to quarantine.</summary>
