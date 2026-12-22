@@ -13,7 +13,7 @@ public sealed class JsonColdStoreChangeSafetyTests
     {
         public int N { get; set; } = 1;
         public string Now => DateTime.UtcNow.Ticks.ToString();
-        public Guid Tag { get; init; } = Guid.NewGuid();
+        public Guid Tag { get; } = Guid.NewGuid();
     }
 
     public sealed class Town
@@ -279,16 +279,21 @@ public sealed class JsonColdStoreChangeSafetyTests
         new { s.Set, s.Sorted, s.Map, s.SortedMap, s.Nested, s.MapOfLists, s.Jagged, s.Uris });
 
     [Fact]
-    public void AClassOfOneOwnIsComparedByReferenceAsBefore() => InStore(directory =>
+    public void AChangeInAClassOfOneOwnIsSavedWithWhatItsPrivateSettersHold() => InStore(directory =>
     {
-        Seed(directory, new Holder { Id = 1 });
-        using var context = new Context(directory);
-        var town = context.Holders.Single().Town;
-        var before = Files(directory);
+        var holder = new Holder { Id = 1 };
+        holder.Town.Move("Split");
+        Seed(directory, holder);
+        using (var context = new Context(directory))
+        {
+            context.Holders.Single().Town.Tags.Add("x");
+            Assert.Equal(1, context.SaveChanges());
+        }
 
-        town.Tags.Add("x");
-        Assert.Equal(0, context.SaveChanges());
-        Assert.Equal(before, Files(directory));
+        using var reader = new Context(directory);
+        var town = reader.Holders.Single().Town;
+        Assert.Equal("Split", town.City);
+        Assert.Equal(["x"], town.Tags);
     });
 
     [Fact]

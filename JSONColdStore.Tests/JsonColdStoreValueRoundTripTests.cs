@@ -12,6 +12,65 @@ public readonly struct RtGetOnly
     public int V { get; }
 }
 
+// The property shows a private field and has no setter: nothing sets it when the value is read.
+public readonly struct RtShown
+{
+    private readonly int _v;
+
+    public RtShown(int v) { _v = v; }
+
+    public int V => _v;
+}
+
+// Nothing of it is in its JSON, which is {}.
+public class RtClosed
+{
+    private int _v;
+
+    public int Read() => _v;
+
+    public RtClosed With(int v)
+    {
+        _v = v;
+        return this;
+    }
+}
+
+// Public properties that are different at every call, and a private field that counts.
+public class RtTimed
+{
+    private int _runs;
+
+    public string Name { get; set; } = "n";
+
+    public long Now => System.Diagnostics.Stopwatch.GetTimestamp();
+
+    public Guid Next => Guid.NewGuid();
+
+    public int Run() => ++_runs;
+}
+
+// Private helpers that have no JSON, and one that would wait for ever if its Result were read.
+public class RtHelped
+{
+    private readonly SemaphoreSlim _gate = new(1);
+
+    private readonly Task<int> _pending = new TaskCompletionSource<int>().Task;
+
+    private readonly Dictionary<Type, string> _names = new() { [typeof(int)] = "int" };
+
+    public string Name { get; set; } = "n";
+
+    public bool Use() => _gate.Wait(0) && !_pending.IsCompleted && _names.TryAdd(typeof(string), "string");
+}
+
+public class RtOld
+{
+    public int Id { get; set; }
+
+    public RtShown P { get; set; }
+}
+
 public struct RtFields
 {
     public int V;
@@ -77,6 +136,15 @@ public class RtPlace
     public string City { get; set; } = "";
 
     public RtFields Spot { get; set; }
+
+    public RtShown Tower { get; set; }
+}
+
+public class RtRoute
+{
+    public int Id { get; set; }
+
+    public List<RtPlace> Stops { get; set; } = [];
 }
 
 public class RtPlaced
@@ -127,6 +195,8 @@ public sealed class JsonColdStoreValueRoundTripTests
         return (
             new DbContextOptionsBuilder()
                 .UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+                // A warning that nobody hears goes to standard error, which other tests look at.
+                .LogTo(_ => { }, Microsoft.Extensions.Logging.LogLevel.Warning)
                 .Options,
             directory);
     }
@@ -177,7 +247,7 @@ public sealed class JsonColdStoreValueRoundTripTests
     public Task ABigIntegerIsRefusedAtSave() => AssertRefused(new BigInteger(12345678901234567L) * 1000);
 
     [Fact]
-    public Task AStructWithOnlyAGetOnlyPropertyIsRefusedAtSave() => AssertRefused(new RtGetOnly(3), "V");
+    public Task AStructThatShowsAFieldWithoutASetterIsRefusedAtSave() => AssertRefused(new RtShown(3), "V");
 
     [Fact]
     public Task AStructWithFieldsIsRefusedAtSave() => AssertRefused(new RtFields { V = 3 }, "V");
@@ -189,7 +259,72 @@ public sealed class JsonColdStoreValueRoundTripTests
     public Task ADerivedValueInABaseTypedPropertyIsRefusedAtSave() => AssertRefused<RtBase>(new RtDerived { X = 1, Y = 2 });
 
     [Fact]
-    public Task AClassWithAValueThatItNeverShowsIsRefusedAtSave() => AssertRefused(new RtHidden().With(3), "_v");
+    public Task AClassWhoseJsonHoldsNothingOfItIsRefusedAtSave() => AssertRefused(new RtClosed().With(3));
+
+    [Fact]
+    public async Task AClassWithAValueThatItNeverShowsIsSavedWithOneWarning()
+    {
+        var log = new List<string>();
+        var directory = Path.Combine(Path.GetTempPath(), "jcs-rt-" + Guid.NewGuid().ToString("N"));
+        var options = new DbContextOptionsBuilder()
+            .UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .LogTo(log.Add, Microsoft.Extensions.Logging.LogLevel.Warning)
+            .Options;
+        await using (var context = new RtDb<RtHolder<List<RtHidden>>>(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Add(new RtHolder<List<RtHidden>> { Id = 1, P = [new RtHidden().With(3), new RtHidden { Name = "x" }.With(4)] });
+            await context.SaveChangesAsync();
+            context.Add(new RtHolder<List<RtHidden>> { Id = 2, P = [new RtHidden().With(5)] });
+            await context.SaveChangesAsync();
+        }
+
+        var warning = Assert.Single(log, line => line.Contains("HiddenMemberNotStored", StringComparison.Ordinal));
+        Assert.Contains("'_v'", warning);
+        Assert.Contains($"'{typeof(RtHidden)}'", warning);
+        Assert.Contains("[JsonConstructor]", warning);
+        Assert.Contains("[JsonIgnore]", warning);
+        await using var read = new RtDb<RtHolder<List<RtHidden>>>(options);
+        Assert.Equal(["n", "x"], read.Set<RtHolder<List<RtHidden>>>().AsNoTracking().Single(row => row.Id == 1).P.Select(part => part.Name));
+    }
+
+    [Fact]
+    public async Task AWarningThatTheAppMakesAnErrorStopsEverySave()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "jcs-rt-" + Guid.NewGuid().ToString("N"));
+        var options = new DbContextOptionsBuilder()
+            .UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .ConfigureWarnings(warnings => warnings.Throw(new Microsoft.Extensions.Logging.EventId(63051)))
+            .Options;
+        await using (var context = new RtDb<RtHolder<RtHidden>>(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Add(new RtHolder<RtHidden> { Id = 7, P = new RtHidden().With(3) });
+            await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
+            await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
+        }
+
+        await using var read = new RtDb<RtHolder<RtHidden>>(options);
+        Assert.Empty(read.Set<RtHolder<RtHidden>>().AsNoTracking().ToList());
+    }
+
+    [Fact]
+    public async Task PrivateHelpersOfAClassDoNotStopTheSave()
+    {
+        var value = new RtHelped { Name = "x" };
+        Assert.True(value.Use());
+
+        Assert.Equal("x", (await SaveAndRead(Store().Options, value)).Name);
+    }
+
+    [Fact]
+    public async Task APropertyThatIsDifferentAtEveryCallDoesNotStopTheSave()
+    {
+        var value = new RtTimed { Name = "x" };
+        value.Run();
+
+        Assert.Equal("x", (await SaveAndRead(Store().Options, value)).Name);
+    }
 
     [Fact]
     public Task AListOfAClassOfOnesOwnThatLosesItsLabelIsRefusedAtSave() =>
@@ -216,6 +351,7 @@ public sealed class JsonColdStoreValueRoundTripTests
     public async Task WhatInMemoryGivesBackIsGivenBackOrRefused()
     {
         await Same(new RtReadable { V = 3 });
+        await Same(new RtGetOnly(3));
         await Same(new List<int> { 3, 1, 2 });
         await Same(new[] { 1.5, -0.0, double.MaxValue });
         await Same(new DateTime(2026, 12, 22, 1, 2, 3, DateTimeKind.Utc).AddTicks(1234567));
@@ -224,7 +360,7 @@ public sealed class JsonColdStoreValueRoundTripTests
         await Same(1.10m);
         await Same(ConsoleColor.Red);
         await Refused(new RtFields { V = 3 });
-        await Refused(new RtGetOnly(3));
+        await Refused(new RtShown(3));
         await Refused(new BigInteger(3));
         await Refused((1, 2));
 
@@ -355,6 +491,7 @@ public sealed class JsonColdStoreValueRoundTripTests
             {
                 home.Property(place => place.City);
                 home.Property(place => place.Spot);
+                home.Property(place => place.Tower);
             });
         }
     }
@@ -378,15 +515,227 @@ public sealed class JsonColdStoreValueRoundTripTests
     public async Task ADefaultValueOfATypeThatCannotComeBackIsStoredBecauseNothingIsLost()
     {
         var (options, _) = Store();
-        await using (var context = new RtDb<RtHolder<RtGetOnly>>(options))
+        await using (var context = new RtDb<RtHolder<RtShown>>(options))
         {
             await context.Database.EnsureCreatedAsync();
-            context.Add(new RtHolder<RtGetOnly> { Id = 1 });
+            context.Add(new RtHolder<RtShown> { Id = 1 });
             await context.SaveChangesAsync();
         }
 
-        await using var read = new RtDb<RtHolder<RtGetOnly>>(options);
-        Assert.Equal(0, read.Set<RtHolder<RtGetOnly>>().AsNoTracking().Single().P.V);
+        await using var read = new RtDb<RtHolder<RtShown>>(options);
+        Assert.Equal(0, read.Set<RtHolder<RtShown>>().AsNoTracking().Single().P.V);
+    }
+
+    // A file written before such values were refused: it holds 5, and the value read from it shows 0.
+    private static async Task<(DbContextOptions Options, string File)> StoreWithAValueThatOnlyTheFileHolds()
+    {
+        var (options, directory) = Store();
+        await SaveAndRead(options, default(RtShown));
+        var file = Directory.EnumerateFiles(directory, "7.json", SearchOption.AllDirectories).Single();
+        ReplaceInFile(file, "\"V\": 0", "\"V\": 5");
+        return (options, file);
+    }
+
+    private static void ReplaceInFile(string file, string old, string replacement)
+    {
+        var text = File.ReadAllText(file);
+        Assert.Contains(old, text);
+        File.WriteAllText(file, text.Replace(old, replacement, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("another property")]
+    [InlineData("Update")]
+    [InlineData("Update of a detached record")]
+    [InlineData("ExecuteUpdate")]
+    [InlineData("twice in a transaction")]
+    public async Task AValueThatOnlyTheFileHoldsStaysInItWhenTheRecordIsSaved(string how)
+    {
+        var (options, file) = await StoreWithAValueThatOnlyTheFileHolds();
+        await using (var context = new RtDb<RtHolder<RtShown>>(options))
+        {
+            var rows = context.Set<RtHolder<RtShown>>();
+            if (how == "ExecuteUpdate")
+            {
+                Assert.Equal(1, await rows.Where(row => row.Id == 7)
+                    .ExecuteUpdateAsync(update => update.SetProperty(row => row.Other, "changed")));
+            }
+            else if (how == "Update of a detached record")
+            {
+                context.Update(new RtHolder<RtShown> { Id = 7, Other = "changed" });
+                Assert.Equal(1, await context.SaveChangesAsync());
+            }
+            else
+            {
+                await using var transaction = how == "twice in a transaction" ? await context.Database.BeginTransactionAsync() : null;
+                var row = rows.Single();
+                if (transaction is not null)
+                {
+                    row.Other = "first";
+                    Assert.Equal(1, await context.SaveChangesAsync());
+                }
+
+                row.Other = "changed";
+                if (how == "Update")
+                    context.Update(row);
+                Assert.Equal(1, await context.SaveChangesAsync());
+                if (transaction is not null)
+                    await transaction.CommitAsync();
+            }
+        }
+
+        var text = File.ReadAllText(file);
+        Assert.Contains("\"V\": 5", text);
+        Assert.Contains("\"changed\"", text);
+        await using var read = new RtDb<RtHolder<RtShown>>(options);
+        Assert.Equal("changed", read.Set<RtHolder<RtShown>>().AsNoTracking().Single().Other);
+    }
+
+    [Fact]
+    public async Task ANewValueThatWouldNotComeBackIsRefusedAndTheFileKeepsTheOldOne()
+    {
+        var (options, file) = await StoreWithAValueThatOnlyTheFileHolds();
+        await using var context = new RtDb<RtHolder<RtShown>>(options);
+        context.Set<RtHolder<RtShown>>().Single().P = new RtShown(3);
+
+        AssertNamed(await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync()), typeof(RtShown), "P", "V");
+        Assert.Contains("\"V\": 5", File.ReadAllText(file));
+    }
+
+    [Fact]
+    public async Task AChangedValueThatComesBackIsWritten()
+    {
+        var (options, _) = Store();
+        await SaveAndRead(options, new List<RtReadable> { new() { V = 5 } });
+        await using (var context = new RtDb<RtHolder<List<RtReadable>>>(options))
+        {
+            context.Set<RtHolder<List<RtReadable>>>().Single().P = [new RtReadable { V = 6 }];
+            await context.SaveChangesAsync();
+        }
+
+        await using var read = new RtDb<RtHolder<List<RtReadable>>>(options);
+        Assert.Equal(6, Assert.Single(read.Set<RtHolder<List<RtReadable>>>().AsNoTracking().Single().P).V);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AValueInAComplexPropertyThatOnlyTheFileHoldsStaysInIt(bool update)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "jcs-rt-" + Guid.NewGuid().ToString("N"));
+        var options = new DbContextOptionsBuilder<PlacedDb>()
+            .UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .Options;
+        await using (var context = new PlacedDb(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Add(new RtPlaced { Id = 7, Home = new RtPlace { City = "c" } });
+            await context.SaveChangesAsync();
+        }
+
+        var file = Directory.EnumerateFiles(directory, "7.json", SearchOption.AllDirectories).Single();
+        ReplaceInFile(file, "\"V\": 0", "\"V\": 5");
+        await using (var context = new PlacedDb(options))
+        {
+            var row = context.Set<RtPlaced>().Single();
+            row.Home.City = "changed";
+            if (update)
+                context.Update(row);
+            Assert.Equal(1, await context.SaveChangesAsync());
+        }
+
+        Assert.Contains("\"V\": 5", File.ReadAllText(file));
+        Assert.Contains("\"changed\"", File.ReadAllText(file));
+    }
+
+    // The second item moves to the first place and takes its own value along, not that of the item that is gone.
+    [Fact]
+    public async Task AnItemOfAComplexCollectionKeepsItsOwnValueWhenAnotherIsRemoved()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "jcs-rt-" + Guid.NewGuid().ToString("N"));
+        var options = new DbContextOptionsBuilder<RouteDb>()
+            .UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .Options;
+        await using (var context = new RouteDb(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Add(new RtRoute { Id = 7, Stops = [new RtPlace { City = "a" }, new RtPlace { City = "b" }] });
+            await context.SaveChangesAsync();
+        }
+
+        var file = Directory.EnumerateFiles(directory, "7.json", SearchOption.AllDirectories).Single();
+        var text = File.ReadAllText(file);
+        var second = text.LastIndexOf("\"V\": 0", StringComparison.Ordinal);
+        Assert.True(second > text.IndexOf("\"V\": 0", StringComparison.Ordinal));
+        text = text[..second].Replace("\"V\": 0", "\"V\": 5", StringComparison.Ordinal)
+            + text[second..].Replace("\"V\": 0", "\"V\": 6", StringComparison.Ordinal);
+        File.WriteAllText(file, text);
+        await using (var context = new RouteDb(options))
+        {
+            context.Set<RtRoute>().Single().Stops.RemoveAt(0);
+            Assert.Equal(1, await context.SaveChangesAsync());
+        }
+
+        Assert.Contains("\"V\": 6", File.ReadAllText(file));
+        Assert.DoesNotContain("\"V\": 5", File.ReadAllText(file));
+    }
+
+    private sealed class RouteDb(DbContextOptions<RouteDb> options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<RtRoute>().Property(x => x.Id).ValueGeneratedNever();
+            modelBuilder.Entity<RtRoute>().ComplexCollection(x => x.Stops, stop =>
+            {
+                stop.Property(place => place.City);
+                stop.Property(place => place.Spot);
+                stop.Property(place => place.Tower);
+            });
+        }
+    }
+
+    [Fact]
+    public async Task ARecordOfTheOldLayoutIsTakenOverWithWhatOnlyItsFileHolds()
+    {
+        var (options, directory) = Store();
+        await using (var first = new RtDb<RtOld>(options))
+            await first.Database.EnsureCreatedAsync();
+
+        Directory.CreateDirectory(Path.Combine(directory, nameof(RtOld)));
+        File.WriteAllText(Path.Combine(directory, nameof(RtOld), "7.json"), "{\"Id\":7,\"P\":{\"V\":5}}");
+        await using var context = new RtDb<RtOld>(options);
+        await context.Database.EnsureCreatedAsync();
+
+        var file = Directory.EnumerateFiles(Path.Combine(directory, "entities"), "7.json", SearchOption.AllDirectories).Single();
+        Assert.Contains("\"V\": 5", File.ReadAllText(file));
+    }
+
+    [Fact]
+    public async Task AValueThatItsConverterMakesReadableIsStored()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "jcs-rt-" + Guid.NewGuid().ToString("N"));
+        var options = new DbContextOptionsBuilder<ConvertedDb>()
+            .UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .Options;
+        await using (var context = new ConvertedDb(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Add(new RtHolder<RtFields> { Id = 7, P = new RtFields { V = 3 } });
+            await context.SaveChangesAsync();
+        }
+
+        await using var read = new ConvertedDb(options);
+        Assert.Equal(3, read.Set<RtHolder<RtFields>>().AsNoTracking().Single().P.V);
+    }
+
+    private sealed class ConvertedDb(DbContextOptions<ConvertedDb> options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<RtHolder<RtFields>>().Property(x => x.Id).ValueGeneratedNever();
+            modelBuilder.Entity<RtHolder<RtFields>>().Property(x => x.P)
+                .HasConversion(value => value.V, stored => new RtFields { V = stored });
+        }
     }
 
     [Fact]

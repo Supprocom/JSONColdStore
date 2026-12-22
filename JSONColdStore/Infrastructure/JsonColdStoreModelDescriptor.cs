@@ -329,7 +329,7 @@ internal sealed record JsonColdStoreEntityDescriptor(
         return Key.CreateRecordIdFromEntity(entity, updateEntry);
     }
 
-    internal IReadOnlyDictionary<string, object?> CreateRecordPayload(
+    internal Dictionary<string, object?> CreateRecordPayload(
         object entity,
         IUpdateEntry? updateEntry = null)
     {
@@ -363,10 +363,6 @@ internal sealed record JsonColdStoreEntityDescriptor(
             JsonColdStoreComplexValues.AddTo(EntityType, entity, payload);
 
         JsonColdStoreHalfCharacters.ThrowIfAny(this, payload, updateEntry);
-
-        // Only what an app saves: a record taken over from an older layout holds what was read from it.
-        if (updateEntry is not null)
-            JsonColdStoreValueRoundTrip.ThrowIfLost(this, payload, entity, updateEntry);
 
         return payload;
     }

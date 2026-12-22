@@ -260,12 +260,14 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             updateEntry: null,
             cancellationToken);
 
+    // The source is the record this one is made from when it is brought over from the old layout.
     internal async Task WriteEntityAsync(
         object entity,
         JsonColdStoreEntityDescriptor descriptor,
         IReadOnlySet<string>? ignoredRecordIds,
         IUpdateEntry? updateEntry,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        byte[]? source = null)
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(descriptor);
@@ -280,9 +282,24 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             ignoredRecordIds,
             updateEntry,
             cancellationToken);
-        var payload = JsonSerializer.SerializeToUtf8Bytes(
-            descriptor.CreateRecordPayload(entity, updateEntry),
-            EntityWriteJsonOptions);
+        var values = descriptor.CreateRecordPayload(entity, updateEntry);
+        IReadOnlySet<string> kept = new HashSet<string>();
+        if ((updateEntry is null || !JsonColdStoreDatabase.IsInsert(updateEntry))
+            && JsonColdStoreValueRoundTrip.HasInexactValue(descriptor, values)
+            && await ReadStoredJsonAsync(descriptor, recordId, source, cancellationToken) is { } stored)
+        {
+            kept = JsonColdStoreValueRoundTrip.KeepStored(descriptor, values, stored);
+        }
+
+        // A record from the old layout holds what was read from it, and nobody could change a refused value.
+        if (source is null)
+        {
+            var hidden = JsonColdStoreValueRoundTrip.ThrowIfLost(descriptor, values, kept, entity, updateEntry);
+            if (hidden.Count > 0 && _session.Logger is { } logger)
+                JsonColdStoreHiddenMemberLog.Report(logger, _session.Options.DatabaseDirectory, hidden);
+        }
+
+        var payload = JsonSerializer.SerializeToUtf8Bytes(values, EntityWriteJsonOptions);
 
         if (JsonColdStoreNameEncoder.IsExactId(recordId))
             StageExactNamesFormat(_batch);
@@ -291,6 +308,35 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry, cancellationToken);
         StageLegacyRecordDelete(descriptor, recordId);
         await CommitIfStandaloneAsync(cancellationToken);
+    }
+
+    // The JSON of the record as it is before this save, or null when there is none or it can't be read.
+    private async Task<JsonElement?> ReadStoredJsonAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        byte[]? source,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var payload = source;
+            if (payload is null && _session.Records.RecordExists(descriptor.EntityName, recordId))
+                payload = await _session.Records.ReadRecordAsync(descriptor.EntityName, recordId, cancellationToken);
+            else if (payload is null && !descriptor.IsSharedType && _session.LegacyRecords.RecordExists(descriptor, recordId))
+                payload = await _session.LegacyRecords.ReadRecordAsync(descriptor, recordId, cancellationToken);
+            if (payload is null)
+                return null;
+
+            using var document = JsonDocument.Parse(
+                JsonColdStorePlainRecord.ToUtf8Text(payload),
+                JsonColdStorePlainRecord.ReadOptions);
+            return document.RootElement.Clone();
+        }
+        catch (Exception exception) when (JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
+        {
+            // Nothing can be kept from a damaged record: the save replaces it, as it always did.
+            return null;
+        }
     }
 
     internal async Task ValidateUniqueIndexesAsync(
@@ -1342,7 +1388,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 entity,
                 descriptor,
                 ignoredRecordIds: null,
-                cancellationToken);
+                updateEntry: null,
+                cancellationToken,
+                legacyRecord.Payload);
             currentRecordIds.Add(await ResolveRecordIdAsync(descriptor, keyValues, cancellationToken));
             _session.LegacyRecords.DeleteRecordIfExists(descriptor, legacyRecord.RecordId);
             imported++;
@@ -1387,7 +1435,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 legacyRow.Entity,
                 descriptor,
                 ignoredRecordIds: null,
-                cancellationToken);
+                updateEntry: null,
+                cancellationToken,
+                legacyRow.Source);
             currentRecordIds.Add(legacyRow.RecordId);
             imported++;
         }
