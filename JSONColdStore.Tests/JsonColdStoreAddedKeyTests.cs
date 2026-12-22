@@ -146,36 +146,161 @@ public sealed class JsonColdStoreAddedKeyTests
     }
 
     [Fact]
-    public async Task WhileAStoreIsBeingEncryptedThereIsNoSecondWriter()
+    public async Task ASaveDuringTheEncryptionWaitsAndThenSucceedsAndOneWithoutTheKeyIsRefused()
     {
         var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
         await BuildPlainStoreAsync(store);
+        using var switched = new ManualResetEventSlim();
+        using var goOn = new ManualResetEventSlim();
+        var settings = new JsonColdStoreEncryptionConversionSettings
+        {
+            AfterStep = step =>
+            {
+                if (step != "switched")
+                    return;
 
-        using var first = await JsonColdStoreDatabaseLock.AcquireAsync(store.Options(withKey: true));
+                switched.Set();
+                goOn.Wait(TimeSpan.FromSeconds(20));
+            },
+        };
+        var converting = Task.Run(async () =>
+        {
+            await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+                store.Options(withKey: true),
+                legacyFolders: [nameof(Person)],
+                conversionSettings: settings);
+        });
+        Assert.True(switched.Wait(TimeSpan.FromSeconds(20)));
 
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => JsonColdStoreDatabaseLock.AcquireAsync(store.Options(withKey: false)));
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => JsonColdStoreDatabaseLock.AcquireAsync(store.Options(withKey: true)));
-    }
+        var withKey = Task.Run(() => AddAsync(store, withKey: true, 4));
+        var withoutKey = Task.Run(() => AddAsync(store, withKey: false, 5));
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        // On Windows a second writer is refused at once, as before; on Unix it waits.
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.False(withKey.IsCompleted);
+            Assert.False(withoutKey.IsCompleted);
+        }
 
-    [Fact]
-    public async Task AWriterThatStillHoldsTheLockKeepsItsFileWhenAnotherOneCloses()
-    {
-        // Without a key two writers may hold the lock together on Unix; Windows lets only one in.
+        goOn.Set();
+        await converting;
+
         if (OperatingSystem.IsWindows())
             return;
 
-        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
-        await BuildPlainStoreAsync(store);
-        var first = await JsonColdStoreDatabaseLock.AcquireAsync(store.Options(withKey: false));
-        using var second = await JsonColdStoreDatabaseLock.AcquireAsync(store.Options(withKey: false));
-
-        first.Dispose();
-
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => JsonColdStoreDatabaseLock.AcquireAsync(store.Options(withKey: true)));
+        await withKey;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => withoutKey);
+        Assert.Equal(["MARKER-1", "MARKER-2", "MARKER-3", "MARKER-4"], await ReadNamesAsync(store, withKey: true));
+        Assert.Empty(FilesHoldingTheMarker(store));
     }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ParallelWritersGetNoError(bool withKey, bool keyIsNew)
+    {
+        // On Windows a second writer is refused at once, as before.
+        if (OperatingSystem.IsWindows())
+            return;
+
+        const int writers = 8;
+        const int saves = 200;
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
+        await AddAsync(store, withKey && !keyIsNew, 1);
+
+        await Task.WhenAll(Enumerable.Range(1, writers).Select(writer => Task.Run(async () =>
+        {
+            for (var save = 0; save < saves; save++)
+                await AddAsync(store, withKey, (writer * 1000) + save);
+        })));
+
+        await using var context = store.Context(withKey);
+        var people = await context.Database.ScanJsonColdStoreAsync<Person>();
+        Assert.Equal(1 + (writers * saves), people.Count);
+        if (withKey)
+            Assert.Empty(FilesHoldingTheMarker(store));
+    }
+
+    [Fact]
+    public async Task ASaveBesideAnOpenTransactionWaitsAndThenNamesTheProcessThatHoldsTheLock()
+    {
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
+        await AddAsync(store, withKey: false, 1);
+        await using var holder = store.Context(withKey: false);
+        await using var transaction = await holder.Database.BeginTransactionAsync();
+
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => AddAsync(store, withKey: false, 2));
+
+        Assert.Contains(Environment.ProcessId.ToString(), exception.Message);
+        if (!OperatingSystem.IsWindows())
+            Assert.True(started.Elapsed > TimeSpan.FromSeconds(29), $"gave up after {started.Elapsed}");
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task APlainPendingSaveInAnEncryptedStoreChangesAndDeletesNothing(bool delete, bool conversionPending)
+    {
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
+        if (conversionPending)
+        {
+            // Stopped right after the switch: the store says encrypted and pending, and no file is rewritten yet.
+            await AddAsync(store, withKey: false, 1, 2);
+            var settings = new JsonColdStoreEncryptionConversionSettings
+            {
+                AfterStep = _ => throw new OperationCanceledException("stop"),
+            };
+            await Assert.ThrowsAsync<OperationCanceledException>(
+                () => JsonColdStoreDatabaseSession.OpenAsync(store.Options(withKey: true), conversionSettings: settings));
+        }
+        else
+        {
+            await AddAsync(store, withKey: true, 1, 2);
+        }
+
+        var records = Directory.GetFiles(Path.Combine(store.Directory, "entities"), "*.jcs", SearchOption.AllDirectories)
+            .Order()
+            .ToArray();
+        var before = records.Select(path => Convert.ToBase64String(File.ReadAllBytes(path))).ToArray();
+        var target = Path.GetRelativePath(store.Directory, records[0]).Split(Path.DirectorySeparatorChar);
+        if (delete)
+        {
+            await WritePendingAsync(store, JsonColdStoreWriteManifest.CreateDelete(target));
+        }
+        else
+        {
+            // A staged write whose target is missing is the case that is applied.
+            target[^1] = "added.jcs";
+            var added = Encoding.UTF8.GetBytes("{\"Id\":8,\"Name\":\"added\"}");
+            var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(target, added.Length);
+            await JsonColdStoreAtomicFileWriter.WriteAsync(store.Directory, manifest.StagedPathSegments!, added, fsync: false);
+            await WritePendingAsync(store, manifest);
+        }
+
+        await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(store.Options(withKey: true)))
+        {
+        }
+
+        Assert.Equal(records, Directory.GetFiles(Path.Combine(store.Directory, "entities"), "*.jcs", SearchOption.AllDirectories).Order());
+        // A pending conversion rewrites the records, so then their content is compared, not their bytes.
+        if (conversionPending)
+            Assert.Equal(["MARKER-1", "MARKER-2"], await ReadNamesAsync(store, withKey: true));
+        else
+            Assert.Equal(before, records.Select(path => Convert.ToBase64String(File.ReadAllBytes(path))));
+    }
+
+    private static Task WritePendingAsync(Store store, JsonColdStoreWriteManifest manifest) =>
+        JsonColdStoreAtomicFileWriter.WriteAsync(
+            store.Directory,
+            JsonColdStoreRecordStore.GetPendingManifestPathSegments(manifest.ManifestId),
+            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                manifest,
+                new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)),
+            fsync: false);
 
     [Fact]
     public async Task AReaderThatOpenedBeforeTheSwitchStillReadsTheIndex()

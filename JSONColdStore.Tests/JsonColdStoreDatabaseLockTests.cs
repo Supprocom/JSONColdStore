@@ -19,7 +19,11 @@ public sealed class JsonColdStoreDatabaseLockTests
         var lockPath = LockPath(root);
         Assert.True(File.Exists(lockPath));
 
-        var lockInfo = await ReadLockInfoAsync(lockPath);
+        // Unix holds the lock file exclusively, so the owner is read from the side file.
+        var ownerPath = OperatingSystem.IsWindows()
+            ? lockPath
+            : Path.Combine(Path.GetDirectoryName(lockPath)!, JsonColdStoreDatabaseLock.OwnerFileName);
+        var lockInfo = await ReadLockInfoAsync(ownerPath);
 
         Assert.NotNull(lockInfo);
         Assert.Equal(Environment.ProcessId, lockInfo.ProcessId);
@@ -38,10 +42,67 @@ public sealed class JsonColdStoreDatabaseLockTests
         using var firstLock = await JsonColdStoreDatabaseLock.AcquireAsync(options);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => JsonColdStoreDatabaseLock.AcquireAsync(options));
+            () => JsonColdStoreDatabaseLock.AcquireAsync(options with { WriterLockTimeout = TimeSpan.Zero }));
 
         Assert.Contains("writer lock", exception.Message);
         Assert.Contains(Environment.ProcessId.ToString(), exception.Message);
+    }
+
+    [Fact]
+    public async Task AcquireAsyncWaitsForReleasedWriterLock()
+    {
+        var root = NewTempDirectory();
+        var options = new JsonColdStoreOptionsBuilder(root)
+            .UseFsyncOnWrite(false)
+            .Build() with
+        {
+            WriterLockTimeout = TimeSpan.FromSeconds(10),
+        };
+
+        var firstLock = await JsonColdStoreDatabaseLock.AcquireAsync(options);
+        var second = JsonColdStoreDatabaseLock.AcquireAsync(options);
+        await Task.Delay(200);
+        Assert.False(second.IsCompleted);
+        firstLock.Dispose();
+
+        using var secondLock = await second;
+    }
+
+    [Fact]
+    public async Task AcquireAsyncFailsAfterWriterLockTimeout()
+    {
+        var root = NewTempDirectory();
+        var options = new JsonColdStoreOptionsBuilder(root)
+            .UseFsyncOnWrite(false)
+            .Build() with
+        {
+            WriterLockTimeout = TimeSpan.FromMilliseconds(300),
+        };
+
+        using var firstLock = await JsonColdStoreDatabaseLock.AcquireAsync(options);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => JsonColdStoreDatabaseLock.AcquireAsync(options));
+
+        Assert.Contains("writer lock", exception.Message);
+    }
+
+    [Fact]
+    public async Task AcquireAsyncStopsWaitingWhenCancelled()
+    {
+        var root = NewTempDirectory();
+        var options = new JsonColdStoreOptionsBuilder(root)
+            .UseFsyncOnWrite(false)
+            .Build() with
+        {
+            WriterLockTimeout = TimeSpan.FromSeconds(30),
+        };
+
+        using var firstLock = await JsonColdStoreDatabaseLock.AcquireAsync(options);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => JsonColdStoreDatabaseLock.AcquireAsync(options, cts.Token));
     }
 
     [Fact]

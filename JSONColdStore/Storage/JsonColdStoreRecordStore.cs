@@ -631,7 +631,7 @@ internal sealed class JsonColdStoreRecordStore
 
     private JsonColdStoreWriteManifest? DecodeManifest(ReadOnlySpan<byte> bytes)
     {
-        var json = JsonColdStorePayloadCodec.IsEnvelope(bytes)
+        var json = _protectManifests
             ? JsonColdStorePayloadCodec.Decode(bytes, _options)
             : bytes.ToArray();
 
