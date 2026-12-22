@@ -233,7 +233,7 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         // In a store that was already encrypted, a plain file is one reads refuse when encryption is required.
         var plain = !encrypt && !metadata.EncryptionPending && (rewrite || metadata.FileFormatPending)
-            ? ListPlainFiles(options.DatabaseDirectory, legacyFolders)
+            ? ListPlainFiles(options, legacyFolders)
             : [];
         if (plain.Count > 0 && options.Encryption?.RequireEncryptedStore == true)
         {
@@ -862,7 +862,7 @@ internal sealed class JsonColdStoreEncryptionConversion
     private async Task<int> ConvertSnapshotsAsync(CancellationToken cancellationToken)
     {
         var snapshotsDirectory = Path.Combine(_root, "_snapshots");
-        if (!JsonColdStoreFileSystem.PathExists(snapshotsDirectory))
+        if (!JsonColdStoreFileSystem.PathExists(snapshotsDirectory) || IsLink(snapshotsDirectory))
             return 0;
 
         var files = 0;
@@ -1014,10 +1014,10 @@ internal sealed class JsonColdStoreEncryptionConversion
     }
 
     // The files a conversion would take in that are not encrypted, in the store and in its snapshots.
-    private static List<string> ListPlainFiles(string directory, IReadOnlyCollection<string>? legacyFolders)
+    private static List<string> ListPlainFiles(JsonColdStoreOptions options, IReadOnlyCollection<string>? legacyFolders)
     {
         var plain = new List<string>();
-        var root = JsonColdStorePathValidator.GetSafeChildPath(directory);
+        var root = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory);
         List<string> stores = [root];
         var snapshots = Path.Combine(root, "_snapshots");
         // The conversion doesn't go through a link either.
@@ -1041,7 +1041,7 @@ internal sealed class JsonColdStoreEncryptionConversion
 
             plain.AddRange(files
                 .Where(file => JsonColdStoreFileSystem.FileExists(file)
-                    && !IsEncrypted(JsonColdStoreSafeFiles.ReadAllBytes(root, file))));
+                    && !IsEncrypted(JsonColdStoreSafeFiles.ReadAllBytes(options.RootDirectory, file))));
             foreach (var folder in legacyFolders ?? [])
             {
                 var legacy = Path.Combine(store, folder);
@@ -1050,7 +1050,7 @@ internal sealed class JsonColdStoreEncryptionConversion
 
                 plain.AddRange(Directory.EnumerateFiles(legacy, "*.json")
                     .Where(file => !Path.GetFileName(file).StartsWith('_')
-                        && !JsonColdStoreLegacyRecordStore.IsEncrypted(JsonColdStoreSafeFiles.ReadAllBytes(root, file))));
+                        && !JsonColdStoreLegacyRecordStore.IsEncrypted(JsonColdStoreSafeFiles.ReadAllBytes(options.RootDirectory, file))));
             }
         }
 

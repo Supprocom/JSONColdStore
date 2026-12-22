@@ -17,6 +17,7 @@ Security: in an encrypted store, record file names no longer show the keys.
 Security: messages and warnings name keys and values only with EnableSensitiveDataLogging.
 Security: on Linux and macOS, the new folder of an encrypted store is for its owner only (0700).
 Security: concurrency tokens and row versions had no effect. Now a save over a record that changed since it was read is refused.
+Security: files in the store's folder are opened without following links.
 New: EF Core value converters (HasConversion) are applied, also to values stored before.
 New: int, long and short keys are generated on add, and items of OwnsMany no longer need a key of their own.
 New: queries that read related records, ExecuteUpdate over derived types, and OfType, is and casts that stopped before are answered.
@@ -34,6 +35,7 @@ Repair: one damaged record is set aside, however it is damaged; takeFilesAsTheyA
 Changed: with a key, and DbContexts with different models on one store, old-layout files of a type unknown to the converting context are refused; repair with takeFilesAsTheyAre: true from a context that knows it.
 Known limit: a record file added by hand under another name than the library's is not found by its key.
 Known limit: changing part of a value whose type can't read it all back rewrites the whole value.
+Known limit: a whole store folder replaced with an older copy of itself isn't noticed.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/Supprocom/JSONColdStore</RepositoryUrl>
