@@ -173,7 +173,7 @@ public sealed class JsonColdStoreReadThroughModelTests
     {
         RdDb<RdCtorNeeds>.Configure = _ => { };
         var directory = Path.Combine(Path.GetTempPath(), "jcs-read-" + Guid.NewGuid().ToString("N"));
-        var options = new DbContextOptionsBuilder<RdDb<RdCtorNeeds>>().UseJsonColdStoreDatabase(directory).Options;
+        var options = new DbContextOptionsBuilder<RdDb<RdCtorNeeds>>().UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans)).Options;
         await using (var context = new RdDb<RdCtorNeeds>(options))
         {
             await context.Database.EnsureCreatedAsync();
@@ -213,7 +213,7 @@ public sealed class JsonColdStoreReadThroughModelTests
     {
         RdDb<RdCtorDefault>.Configure = _ => { };
         var directory = Path.Combine(Path.GetTempPath(), "jcs-read-" + Guid.NewGuid().ToString("N"));
-        var options = new DbContextOptionsBuilder<RdDb<RdCtorDefault>>().UseJsonColdStoreDatabase(directory).Options;
+        var options = new DbContextOptionsBuilder<RdDb<RdCtorDefault>>().UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans)).Options;
         await using (var context = new RdDb<RdCtorDefault>(options))
         {
             await context.Database.EnsureCreatedAsync();
