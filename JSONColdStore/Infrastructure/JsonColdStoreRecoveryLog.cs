@@ -28,9 +28,18 @@ internal static class JsonColdStoreRecoveryLog
 
         var folder = session.Options.DatabaseDirectory;
         var failed = Path.Combine(folder, "_transactions", "failed");
-        if (!Directory.Exists(failed)
-            || !Directory.EnumerateFileSystemEntries(failed).Any()
-            || !Reported.TryAdd(FailedSavesKept.Id + "|" + folder, 0))
+        // Lenient on purpose: this only warns. A failed/ folder that can't be looked at gives no warning here;
+        // the diagnostics count it, and nothing is read, written or hidden because of it.
+        try
+        {
+            if (!JsonColdStoreFileSystem.DirectoryExists(failed)
+                || !Directory.EnumerateFileSystemEntries(failed).Any()
+                || !Reported.TryAdd(FailedSavesKept.Id + "|" + folder, 0))
+            {
+                return;
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return;
         }

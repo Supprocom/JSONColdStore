@@ -84,7 +84,7 @@ internal sealed class JsonColdStoreRecordStore
         var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
             [.. recordPath]);
-        if (File.Exists(targetPath) || batch.TryGet(recordPath, out _))
+        if (JsonColdStoreFileSystem.FileExists(targetPath) || batch.TryGet(recordPath, out _))
             batch.Delete(recordPath);
 
         StageSiblingDeletes(batch, recordPath);
@@ -93,7 +93,7 @@ internal sealed class JsonColdStoreRecordStore
     /// <summary>Adds the removal of a file given by its full path to a batch when the file exists.</summary>
     internal void StageDeleteIfExists(JsonColdStoreJournalBatch batch, string? absolutePath)
     {
-        if (absolutePath is null || !File.Exists(absolutePath))
+        if (absolutePath is null || !JsonColdStoreFileSystem.FileExists(absolutePath))
             return;
 
         var root = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory);
@@ -243,7 +243,7 @@ internal sealed class JsonColdStoreRecordStore
                 path,
                 "The JSONColdStore current record cannot be a reparse point.");
 
-            if (File.Exists(path))
+            if (JsonColdStoreFileSystem.FileExists(path))
                 return true;
         }
 
@@ -339,10 +339,10 @@ internal sealed class JsonColdStoreRecordStore
 
     private static bool CurrentRecordsDirectoryExistsAndIsSafe(string recordsDirectory)
     {
-        if (!Directory.Exists(recordsDirectory))
+        if (!JsonColdStoreFileSystem.DirectoryExists(recordsDirectory))
             return false;
 
-        if (JsonColdStoreDirectoryWalker.IsReparsePoint(recordsDirectory))
+        if (JsonColdStoreFileSystem.IsReparsePoint(recordsDirectory))
         {
             throw new JsonColdStoreUnsafePathException(
                 "The JSONColdStore current records directory cannot be a reparse point.");
@@ -358,7 +358,7 @@ internal sealed class JsonColdStoreRecordStore
             _options.DatabaseDirectory,
             "entities");
 
-        if (!Directory.Exists(entitiesDirectory))
+        if (!JsonColdStoreFileSystem.DirectoryExists(entitiesDirectory))
             return new JsonColdStoreStartupValidationResult(0);
 
         var verificationOptions = _options.Integrity.VerifyOnStartup && _options.Integrity.EnableChecksums
@@ -394,7 +394,7 @@ internal sealed class JsonColdStoreRecordStore
             _options.DatabaseDirectory,
             "entities");
 
-        if (!Directory.Exists(entitiesDirectory))
+        if (!JsonColdStoreFileSystem.DirectoryExists(entitiesDirectory))
             return new JsonColdStoreRecordRepairResult(0, 0);
 
         var repairOptions = _options with
@@ -426,7 +426,7 @@ internal sealed class JsonColdStoreRecordStore
         foreach (var recordPath in recordPaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!File.Exists(recordPath))
+            if (!JsonColdStoreFileSystem.FileExists(recordPath))
                 continue;
 
             if (!TryDecodeCurrentRecordIdForRepair(recordPath))
@@ -527,7 +527,7 @@ internal sealed class JsonColdStoreRecordStore
         foreach (var name in new[] { JsonColdStoreCatalog.StoreFileName, "_model.json" })
         {
             var file = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, name);
-            if (!File.Exists(file))
+            if (!JsonColdStoreFileSystem.FileExists(file))
                 continue;
 
             var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken);
@@ -568,7 +568,7 @@ internal sealed class JsonColdStoreRecordStore
 
     private static IEnumerable<string> EnumerateCurrentRecordPathsForMaintenance(string entitiesDirectory)
     {
-        if (!Directory.Exists(entitiesDirectory))
+        if (!JsonColdStoreFileSystem.DirectoryExists(entitiesDirectory))
             yield break;
 
         foreach (var recordPath in EnumerateCurrentRecordPathsForMaintenanceDirectory(entitiesDirectory))
@@ -577,7 +577,7 @@ internal sealed class JsonColdStoreRecordStore
 
     private static IEnumerable<string> EnumerateCurrentRecordPathsForMaintenanceDirectory(string directory)
     {
-        if (JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
+        if (JsonColdStoreFileSystem.IsReparsePoint(directory))
         {
             throw new JsonColdStoreUnsafePathException(
                 "The JSONColdStore current record directory cannot be a reparse point.");
@@ -593,7 +593,7 @@ internal sealed class JsonColdStoreRecordStore
                 : JsonColdStoreRecordFiles.IsRecordFileName(file))
             .Order(StringComparer.Ordinal))
         {
-            if (JsonColdStoreDirectoryWalker.IsReparsePoint(file))
+            if (JsonColdStoreFileSystem.IsReparsePoint(file))
             {
                 throw new JsonColdStoreUnsafePathException(
                     "The JSONColdStore current record file cannot be a reparse point.");
@@ -853,7 +853,7 @@ internal sealed class JsonColdStoreRecordStore
                     completed++;
                     break;
 
-                case JsonColdStoreManifestOperation.Write when File.Exists(targetPath):
+                case JsonColdStoreManifestOperation.Write when JsonColdStoreFileSystem.FileExists(targetPath):
                     await ExecuteReplayAsync(
                         _ =>
                         {
@@ -982,7 +982,7 @@ internal sealed class JsonColdStoreRecordStore
                 continue;
             }
 
-            if (JsonColdStoreDirectoryWalker.IsReparsePoint(stagedPath))
+            if (JsonColdStoreFileSystem.IsReparsePoint(stagedPath))
                 continue;
 
             File.Delete(stagedPath);
@@ -998,7 +998,7 @@ internal sealed class JsonColdStoreRecordStore
                 continue;
             }
 
-            if (JsonColdStoreDirectoryWalker.IsReparsePoint(stagedDirectoryPath))
+            if (JsonColdStoreFileSystem.IsReparsePoint(stagedDirectoryPath))
                 continue;
 
             Directory.Delete(stagedDirectoryPath, recursive: true);
@@ -1016,7 +1016,7 @@ internal sealed class JsonColdStoreRecordStore
         var stagedPath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
             [.. manifest.StagedPathSegments!]);
-        return File.Exists(stagedPath);
+        return JsonColdStoreFileSystem.FileExists(stagedPath);
     }
 
     private void PublishStagedWrite(JsonColdStoreWriteManifest manifest)
@@ -1103,15 +1103,11 @@ internal sealed class JsonColdStoreRecordStore
             {
                 return false;
             }
-            catch (IOException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 throw new JsonColdStoreUnsafePathException(
-                    "The JSONColdStore transaction recovery directory cannot be safely inspected.");
-            }
-            catch (UnauthorizedAccessException)
-            {
-                throw new JsonColdStoreUnsafePathException(
-                    "The JSONColdStore transaction recovery directory cannot be safely inspected.");
+                    $"The JSONColdStore transaction recovery directory cannot be safely inspected: '{directory}': {exception.Message}",
+                    exception);
             }
 
             if ((attributes & FileAttributes.Directory) == 0)
@@ -1193,7 +1189,7 @@ internal sealed class JsonColdStoreRecordStore
             var path = JsonColdStorePathValidator.GetSafeChildPath(
                 _options.DatabaseDirectory,
                 [.. segments]);
-            if (File.Exists(path))
+            if (JsonColdStoreFileSystem.FileExists(path))
                 return segments;
         }
 
@@ -1273,7 +1269,7 @@ internal sealed class JsonColdStoreRecordStore
                 "_transactions",
                 "staged");
             var stagedForSave = Path.Combine(stagedDirectory, id);
-            if (Directory.Exists(stagedForSave) && !JsonColdStoreDirectoryWalker.IsReparsePoint(stagedForSave))
+            if (JsonColdStoreFileSystem.DirectoryExists(stagedForSave) && !JsonColdStoreFileSystem.IsReparsePoint(stagedForSave))
             {
                 Directory.Move(stagedForSave, keptDirectory);
             }
@@ -1281,7 +1277,7 @@ internal sealed class JsonColdStoreRecordStore
             // An old per-record manifest has one staged file named after it.
             foreach (var stagedFile in Directory.EnumerateFiles(stagedDirectory)
                          .Where(file => string.Equals(Path.GetFileNameWithoutExtension(file), id, StringComparison.Ordinal))
-                         .Where(file => !JsonColdStoreDirectoryWalker.IsReparsePoint(file)))
+                         .Where(file => !JsonColdStoreFileSystem.IsReparsePoint(file)))
             {
                 _ = Directory.CreateDirectory(keptDirectory);
                 File.Move(stagedFile, Path.Combine(keptDirectory, Path.GetFileName(stagedFile)), overwrite: true);
@@ -1303,7 +1299,7 @@ internal sealed class JsonColdStoreRecordStore
         if (!_allowStorageMutations)
             return null;
 
-        if (!File.Exists(recordPath))
+        if (!JsonColdStoreFileSystem.FileExists(recordPath))
             return null;
 
         // The entity's folder is the first part of the path below entities/: the file's name alone does not say whose it is.
@@ -1334,25 +1330,41 @@ internal sealed class JsonColdStoreRecordStore
         return keptPath;
     }
 
+    // Lenient on purpose: pruning only ever deletes expired files after the move that matters has been done.
+    // A folder or file that can't be looked at is left alone and the next prune tries again.
     private void PruneExpiredQuarantineFiles(string quarantineDirectory)
     {
+        try
+        {
+            PruneExpiredQuarantineFilesCore(quarantineDirectory);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private void PruneExpiredQuarantineFilesCore(string quarantineDirectory)
+    {
         if (_options.Quarantine.Retention < TimeSpan.Zero
-            || !Directory.Exists(quarantineDirectory)
-            || JsonColdStoreDirectoryWalker.IsReparsePoint(quarantineDirectory)
-            || JsonColdStoreDirectoryWalker.IsReparsePoint(Path.GetDirectoryName(quarantineDirectory)!))
+            || !JsonColdStoreFileSystem.DirectoryExists(quarantineDirectory)
+            || JsonColdStoreFileSystem.IsReparsePoint(quarantineDirectory)
+            || JsonColdStoreFileSystem.IsReparsePoint(Path.GetDirectoryName(quarantineDirectory)!))
             return;
 
         var cutoff = DateTimeOffset.UtcNow.Subtract(_options.Quarantine.Retention).UtcDateTime;
         // 0.2.0 wrote the files flat; from 0.2.1 they are in one folder per entity.
         var files = Directory.EnumerateFiles(quarantineDirectory)
             .Concat(Directory.EnumerateDirectories(quarantineDirectory)
-                .Where(directory => !JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
+                .Where(directory => !JsonColdStoreFileSystem.IsReparsePoint(directory))
                 .SelectMany(directory => Directory.EnumerateFiles(directory)));
         foreach (var file in files.Where(JsonColdStoreRecordFiles.IsRecordFileName).ToArray())
         {
             try
             {
-                if (JsonColdStoreDirectoryWalker.IsReparsePoint(file))
+                if (JsonColdStoreFileSystem.IsReparsePoint(file))
                     continue;
 
                 if (File.GetLastWriteTimeUtc(file) < cutoff)
@@ -1373,7 +1385,7 @@ internal sealed class JsonColdStoreRecordStore
             path,
             "The JSONColdStore delete target cannot be a reparse point.");
 
-        if (File.Exists(path))
+        if (JsonColdStoreFileSystem.FileExists(path))
             File.Delete(path);
     }
 }

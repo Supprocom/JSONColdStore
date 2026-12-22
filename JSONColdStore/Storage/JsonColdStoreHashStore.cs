@@ -93,7 +93,7 @@ internal sealed class JsonColdStoreHashStore
             JsonColdStoreFileGuard.ThrowIfReparsePoint(
                 path,
                 "The JSONColdStore hash document cannot be a reparse point.");
-            if (!File.Exists(path))
+            if (!JsonColdStoreFileSystem.FileExists(path))
                 return new Dictionary<string, string>(StringComparer.Ordinal);
 
             bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)

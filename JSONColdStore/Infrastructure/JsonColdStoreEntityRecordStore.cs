@@ -1404,7 +1404,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             "entities",
             JsonColdStoreNameEncoder.EncodePathSegment(descriptor.EntityName),
             "indexes");
-        if (!Directory.Exists(directory))
+        if (!JsonColdStoreFileSystem.DirectoryExists(directory))
             return;
 
         var live = descriptor.Indexes

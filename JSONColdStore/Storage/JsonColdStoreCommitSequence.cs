@@ -28,11 +28,16 @@ internal static class JsonColdStoreCommitSequence
             options.DatabaseDirectory,
             "_transactions",
             "commits.json");
+        var stopwatch = Stopwatch.StartNew();
         while (true)
         {
+            // The counter is replaced by rename at every commit, and on Windows a look during the swap can fail with
+            // "access denied" or a sharing violation. The look, the link check and the read are repeated together, for as
+            // long as a writer may be waited for; then the error is thrown with its path. It is never read as "no commits yet".
+            // A real link is thrown at once.
             try
             {
-                if (!File.Exists(path))
+                if (!JsonColdStoreFileSystem.FileExists(path))
                     return 0;
 
                 JsonColdStoreFileGuard.ThrowIfReparsePoint(
@@ -47,10 +52,14 @@ internal static class JsonColdStoreCommitSequence
             {
                 return 0;
             }
-            catch (IOException)
+            catch (JsonColdStoreUnsafePathException exception) when (exception.InnerException is null)
             {
-                // The counter is replaced by rename; a read that lands in the swap is repeated.
-                Thread.Sleep(1);
+                throw;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                && stopwatch.Elapsed < options.WriterLockTimeout)
+            {
+                Thread.Sleep(5);
             }
         }
     }
@@ -61,7 +70,7 @@ internal static class JsonColdStoreCommitSequence
             options.DatabaseDirectory,
             "_transactions",
             "pending");
-        return Directory.Exists(directory)
+        return JsonColdStoreFileSystem.DirectoryExists(directory)
             && Directory.EnumerateFiles(directory, "*.json").Any();
     }
 

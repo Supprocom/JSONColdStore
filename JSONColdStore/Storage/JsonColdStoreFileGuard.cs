@@ -17,13 +17,16 @@ internal static class JsonColdStoreFileGuard
         {
             return;
         }
-        catch (IOException)
+        catch (Exception exception) when (exception is PathTooLongException or ArgumentException or NotSupportedException)
         {
-            throw new JsonColdStoreUnsafePathException(message);
+            // A name that is too long is not there, and no link either.
+            return;
         }
-        catch (UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            throw new JsonColdStoreUnsafePathException(message);
+            throw new JsonColdStoreUnsafePathException(
+                $"{message} JSONColdStore cannot look at '{path}': {exception.Message}",
+                exception);
         }
 
         if ((attributes & FileAttributes.ReparsePoint) != 0)

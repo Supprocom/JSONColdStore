@@ -47,7 +47,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         if (descriptor.IsSharedType)
-            return File.Exists(GetSharedRowsPath(descriptor));
+            return JsonColdStoreFileSystem.FileExists(GetSharedRowsPath(descriptor));
 
         var directory = GetEntityDirectory(descriptor);
         return LegacyDirectoryExistsAndIsSafe(directory)
@@ -247,7 +247,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             recordPath,
             "The legacy record delete target cannot be a reparse point.");
-        if (File.Exists(recordPath))
+        if (JsonColdStoreFileSystem.FileExists(recordPath))
             File.Delete(recordPath);
     }
 
@@ -266,7 +266,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             recordPath,
             "The legacy record delete target cannot be a reparse point.");
-        return File.Exists(recordPath) ? recordPath : null;
+        return JsonColdStoreFileSystem.FileExists(recordPath) ? recordPath : null;
     }
 
     internal void DeleteSharedRowsIfExists(JsonColdStoreEntityDescriptor descriptor)
@@ -283,7 +283,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             rowsPath,
             "The legacy shared rows delete target cannot be a reparse point.");
-        if (File.Exists(rowsPath))
+        if (JsonColdStoreFileSystem.FileExists(rowsPath))
             File.Delete(rowsPath);
     }
 
@@ -559,7 +559,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             recordPath,
             "The legacy record existence target cannot be a reparse point.");
-        return File.Exists(recordPath);
+        return JsonColdStoreFileSystem.FileExists(recordPath);
     }
 
     private bool SharedRowsFileExists(JsonColdStoreEntityDescriptor descriptor)
@@ -568,7 +568,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             rowsPath,
             "The legacy shared rows existence target cannot be a reparse point.");
-        return File.Exists(rowsPath);
+        return JsonColdStoreFileSystem.FileExists(rowsPath);
     }
 
     private static bool LegacyIndexShardFileExists(string shardPath)
@@ -576,7 +576,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             shardPath,
             "The legacy index shard existence target cannot be a reparse point.");
-        return File.Exists(shardPath);
+        return JsonColdStoreFileSystem.FileExists(shardPath);
     }
 
     private string GetEntityDirectory(JsonColdStoreEntityDescriptor descriptor) =>
@@ -597,28 +597,12 @@ internal sealed class JsonColdStoreLegacyRecordStore
 
     private static bool LegacyDirectoryExistsAndIsSafe(string directory)
     {
-        try
-        {
-            var attributes = File.GetAttributes(directory);
-            return (attributes & FileAttributes.Directory) != 0
-                && (attributes & FileAttributes.ReparsePoint) == 0;
-        }
-        catch (FileNotFoundException)
-        {
-            return false;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return false;
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return false;
-        }
+        // Not there, a file, or a link: false. A folder that can't be looked at is an error naming it,
+        // never "no old records here".
+        var attributes = JsonColdStoreFileSystem.TryGetAttributes(directory);
+        return attributes is not null
+            && (attributes.Value & FileAttributes.Directory) != 0
+            && (attributes.Value & FileAttributes.ReparsePoint) == 0;
     }
 
     private static void ThrowIfExistingLegacyDirectoryIsReparsePoint(
@@ -638,13 +622,15 @@ internal sealed class JsonColdStoreLegacyRecordStore
         {
             return;
         }
-        catch (IOException)
+        catch (Exception exception) when (exception is PathTooLongException or ArgumentException or NotSupportedException)
         {
-            throw new JsonColdStoreUnsafePathException(message);
+            return;
         }
-        catch (UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            throw new JsonColdStoreUnsafePathException(message);
+            throw new JsonColdStoreUnsafePathException(
+                $"{message} JSONColdStore cannot look at '{directory}': {exception.Message}",
+                exception);
         }
 
         if ((attributes & FileAttributes.ReparsePoint) != 0)

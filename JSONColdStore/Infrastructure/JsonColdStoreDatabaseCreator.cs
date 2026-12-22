@@ -56,9 +56,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
     {
         cancellationToken.ThrowIfCancellationRequested();
         var databaseDirectory = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory);
-        if (!Directory.Exists(databaseDirectory))
+        if (!JsonColdStoreFileSystem.DirectoryExists(databaseDirectory))
             return false;
-        if (JsonColdStoreDirectoryWalker.IsReparsePoint(databaseDirectory))
+        if (JsonColdStoreFileSystem.IsReparsePoint(databaseDirectory))
         {
             throw new UnauthorizedAccessException(
                 "Refusing to delete the configured JSONColdStore directory because it is a reparse point.");
@@ -73,7 +73,7 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             var markerFilePath = JsonColdStorePathValidator.GetSafeChildPath(
                 _options.DatabaseDirectory,
                 [.. SeedMarkerPath]);
-            if (File.Exists(markerFilePath)
+            if (JsonColdStoreFileSystem.FileExists(markerFilePath)
                 && Directory.EnumerateFileSystemEntries(databaseDirectory).Count() == 1)
             {
                 File.Delete(markerFilePath);
@@ -176,7 +176,7 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         using var writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(_options, cancellationToken).ConfigureAwait(false);
 
         // New means the folder held no store at all: no store or model file, no record in either layout.
-        var brandNew = !File.Exists(markerFilePath) && HoldsNoStore();
+        var brandNew = !JsonColdStoreFileSystem.FileExists(markerFilePath) && HoldsNoStore();
         AfterTheLookForTests.Value?.Invoke();
         if (brandNew && hasSeedData)
         {
@@ -191,7 +191,7 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         // looked at afterwards.
         await EnsureStoreFilesAsync(writerLock, cancellationToken).ConfigureAwait(false);
 
-        var markerPending = File.Exists(markerFilePath);
+        var markerPending = JsonColdStoreFileSystem.FileExists(markerFilePath);
         if (markerPending && hasSeedData)
             await SaveSeedDataAsync(designModel, writerLock, cancellationToken).ConfigureAwait(false);
         else if (markerPending)
@@ -203,19 +203,19 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
     private bool HoldsNoStore()
     {
         var root = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory);
-        if (!Directory.Exists(root))
+        if (!JsonColdStoreFileSystem.DirectoryExists(root))
             return true;
 
         foreach (var name in new[] { JsonColdStoreCatalog.StoreFileName, JsonColdStoreModelCatalog.ModelFileName })
         {
-            if (File.Exists(JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, name)))
+            if (JsonColdStoreFileSystem.FileExists(JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, name)))
                 return false;
         }
 
         foreach (var name in new[] { "entities", "_transactions", "_snapshots", "_quarantine" })
         {
             var directory = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, name);
-            if (Directory.Exists(directory) && Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).Any())
+            if (JsonColdStoreFileSystem.DirectoryExists(directory) && Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).Any())
                 return false;
         }
 
@@ -278,8 +278,15 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
     {
         cancellationToken.ThrowIfCancellationRequested();
         var databaseDirectory = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory);
-        if (!JsonColdStoreDirectoryGuard.ExistingDatabaseRootIsSafe(databaseDirectory))
+        try
+        {
+            if (!JsonColdStoreDirectoryGuard.ExistingDatabaseRootIsSafe(databaseDirectory))
+                return false;
+        }
+        catch (Exception ex) when (IsConnectionProbeFailure(ex))
+        {
             return false;
+        }
 
         var storeFilePath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
@@ -354,6 +361,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         return false;
     }
 
+    // CanConnect is a health check: whatever goes wrong in looking at the store (no permission, disk error, damaged content)
+    // is "false", never an exception. What keeps "false" from becoming "there is no store here" is EnsureCreated: it can't look
+    // either, so it throws and writes nothing.
     private static bool IsConnectionProbeFailure(Exception exception) =>
         exception is IOException
             or UnauthorizedAccessException
