@@ -418,7 +418,13 @@ internal sealed class JsonColdStoreRecordStore
 
         // A save with the wrong key succeeds and leaves records that pass, so "none passes" is not enough:
         // when no more records pass than fail, the key is the likelier cause than the damage.
-        if (keyedChecksumFailures.Count >= 2 && keyedChecksumPasses <= keyedChecksumFailures.Count)
+        // No record passes: one failing record is as likely a wrong key as damage, unless a file of the store itself
+        // (_store.json, _model.json) carries a keyed checksum that matches this key.
+        var refuse = keyedChecksumFailures.Count >= 2 && keyedChecksumPasses <= keyedChecksumFailures.Count;
+        if (!refuse && keyedChecksumFailures.Count >= 1 && keyedChecksumPasses == 0)
+            refuse = !await StoreFileProvesIntegrityKeyAsync(cancellationToken);
+
+        if (refuse)
         {
             throw new InvalidOperationException(
                 $"{keyedChecksumFailures.Count} of {keyedChecksumFailures.Count + keyedChecksumPasses} records don't match the integrity key. "
@@ -456,6 +462,25 @@ internal sealed class JsonColdStoreRecordStore
             MovedFiles = movedFiles,
             WithoutChecksum = withoutChecksum,
         };
+    }
+
+    private async Task<bool> StoreFileProvesIntegrityKeyAsync(CancellationToken cancellationToken)
+    {
+        if (_options.Integrity.Key is not { } key)
+            return false;
+
+        foreach (var name in new[] { JsonColdStoreCatalog.StoreFileName, "_model.json" })
+        {
+            var file = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, name);
+            if (!File.Exists(file))
+                continue;
+
+            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken);
+            if (JsonColdStorePayloadCodec.MatchesKeyedIntegrity(bytes, key) == true)
+                return true;
+        }
+
+        return false;
     }
 
     private async Task<bool> StoreFileProvesEncryptionKeyAsync(CancellationToken cancellationToken)

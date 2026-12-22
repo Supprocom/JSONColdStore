@@ -269,6 +269,58 @@ public sealed class JsonColdStoreKeepDataTests
     }
 
     [Fact]
+    public async Task OneRecordWithTheWrongIntegrityKeyIsRefusedNotMoved()
+    {
+        var directory = await SeedAsync("ck+key1", count: 1);
+        var before = HashRecords(directory);
+
+        await using var db = new Db(directory, "ck+key2");
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => db.Database.RepairJsonColdStoreAsync());
+
+        Assert.Contains("1 of 1 records don't match the integrity key", exception.Message);
+        Assert.Equal(before, HashRecords(directory));
+        Assert.Empty(Quarantined(directory));
+    }
+
+    [Fact]
+    public async Task OneDamagedRecordIsMovedWhenAKeyedStoreFileProvesTheKey()
+    {
+        var directory = await SeedAsync("ck+key1+enc", count: 1);
+        FlipLastByte(RecordFile(directory, "i0"));
+
+        await using var db = new Db(directory, "ck+key1+enc");
+        var result = await db.Database.RepairJsonColdStoreAsync();
+
+        Assert.Equal(1, result.QuarantinedRecords);
+        Assert.Single(Kept(directory));
+    }
+
+    [Fact]
+    public async Task OneDamagedRecordWithoutAKeyedStoreFileIsRefusedWithTheWayOut()
+    {
+        var directory = await SeedAsync("ck+key1", count: 1);
+        FlipLastByte(RecordFile(directory, "i0"));
+
+        await using var db = new Db(directory, "ck+key1");
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => db.Database.RepairJsonColdStoreAsync());
+
+        Assert.Contains("restore them from a backup, or delete their files", exception.Message);
+        Assert.Empty(Quarantined(directory));
+    }
+
+    [Fact]
+    public async Task ThreeRecordsWithTheWrongIntegrityKeyAreRefused()
+    {
+        var directory = await SeedAsync("ck+key1", count: 3);
+        var before = HashRecords(directory);
+
+        await using var db = new Db(directory, "ck+key2");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => db.Database.RepairJsonColdStoreAsync());
+
+        Assert.Equal(before, HashRecords(directory));
+    }
+
+    [Fact]
     public async Task OneRecordThatFailsAmongOthersThatPassIsDamageWhateverTheKey()
     {
         var directory = await SeedAsync("ck+key1");
