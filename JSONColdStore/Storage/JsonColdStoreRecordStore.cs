@@ -168,6 +168,7 @@ internal sealed class JsonColdStoreRecordStore
             entityName,
             recordId,
             JsonColdStoreRecordFiles.UsesEnvelope(_writeOptions));
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, recordPath);
         var manifest = JsonColdStoreWriteManifest.CreateDelete(recordPath);
         var manifestPath = GetPendingManifestPathSegments(manifest.ManifestId);
         var manifestBytes = EncodeManifest(manifest);
@@ -895,6 +896,11 @@ internal sealed class JsonColdStoreRecordStore
                 continue;
             }
 
+            // Nothing a manifest names is moved, written or deleted through a link.
+            JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.TargetPathSegments);
+            if (manifest.StagedPathSegments is not null)
+                JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.StagedPathSegments);
+
             var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
                 _options.DatabaseDirectory,
                 [.. manifest.TargetPathSegments]);
@@ -1092,6 +1098,9 @@ internal sealed class JsonColdStoreRecordStore
     {
         if (manifest.StagedPathSegments is null)
             throw new InvalidDataException("The write manifest does not contain a staged payload path.");
+
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.StagedPathSegments);
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.TargetPathSegments);
 
         var stagedPath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,

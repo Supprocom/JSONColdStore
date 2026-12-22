@@ -32,6 +32,23 @@ internal static class JsonColdStoreDirectoryGuard
         return JsonColdStorePathValidator.GetSafeChildPath(root, pathSegments);
     }
 
+    /// <summary>
+    /// Throws when a folder between the store's root and the last segment is a link. A check of the file alone
+    /// follows such a link and finds an ordinary file outside the store.
+    /// </summary>
+    internal static void ThrowIfLinkInFolders(string databaseDirectory, IReadOnlyList<string> pathSegments)
+    {
+        for (var length = 1; length < pathSegments.Count; length++)
+        {
+            var folder = JsonColdStorePathValidator.GetSafeChildPath(
+                databaseDirectory,
+                [.. pathSegments.Take(length)]);
+            JsonColdStoreFileGuard.ThrowIfReparsePoint(
+                folder,
+                "The JSONColdStore path cannot contain reparse-point child directories.");
+        }
+    }
+
     internal static string CreateDatabaseRoot(string databaseDirectory)
     {
         var root = JsonColdStorePathValidator.NormalizeDatabaseDirectory(databaseDirectory);

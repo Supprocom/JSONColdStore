@@ -213,6 +213,7 @@ internal sealed class JsonColdStoreJournal
             foreach (var file in batch.Files)
             {
                 _ = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. file.Target]);
+                JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, file.Target);
                 if (file.Content is null)
                 {
                     operations.Add(new JsonColdStoreJournalOperation(DeleteAction, file.Target));
@@ -271,6 +272,7 @@ internal sealed class JsonColdStoreJournal
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(manifest);
+        ThrowIfLinkInFolders(manifest);
 
         foreach (var operation in manifest.Operations)
         {
@@ -338,6 +340,7 @@ internal sealed class JsonColdStoreJournal
     internal void CheckBeforeReplay(JsonColdStoreJournalManifest manifest)
     {
         ArgumentNullException.ThrowIfNull(manifest);
+        ThrowIfLinkInFolders(manifest);
 
         var publishes = manifest.Operations
             .Select((operation, index) => (operation, index))
@@ -383,6 +386,17 @@ internal sealed class JsonColdStoreJournal
             Missing = [.. missing.Select(look => look.Name)],
             NotApplied = notApplied,
         };
+    }
+
+    // Every path of every step, before the first step is applied: nothing is read, moved, written or deleted through a link.
+    private void ThrowIfLinkInFolders(JsonColdStoreJournalManifest manifest)
+    {
+        foreach (var operation in manifest.Operations)
+        {
+            JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, operation.Target);
+            if (operation.Staged is not null)
+                JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, operation.Staged);
+        }
     }
 
     private void CheckWithSha(List<PublishLook> publishes)
@@ -584,6 +598,9 @@ internal sealed class JsonColdStoreJournal
                 "_transactions",
                 "staged",
                 journalId.ToString("N"));
+            JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(
+                _options.DatabaseDirectory,
+                ["_transactions", "staged", journalId.ToString("N")]);
             if (JsonColdStoreFileSystem.DirectoryExists(directory) && !JsonColdStoreFileSystem.IsReparsePoint(directory))
                 Directory.Delete(directory, recursive: true);
         }
