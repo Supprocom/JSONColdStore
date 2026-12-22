@@ -27,6 +27,8 @@ Fixed: changes inside own classes were not saved, and their members without a pu
 Fixed: queries with missing related values, and paging followed by further steps, now answer as EF Core does.
 Fixed: a unique value freed by a change can be taken by another record in the same save.
 Fixed: records changed by hand are found by queries and not overwritten by saves.
+Fixed: no other process saves into a store that EnsureDeleted is deleting, and a stopped deletion can be done again.
+Fixed: a store isn't converted while another key id than the one of its files is configured.
 Changed: if one decimal, double, float or own-comparer key is stored under two spellings, an error names both files; move one out and rebuild the indexes.
 Repair: one damaged record is set aside, however it is damaged; takeFilesAsTheyAre: true keeps the files as they are after a save that is only partly in place, after hashes.json or _heads.json is lost or damaged, or after a single file was restored.
 Changed: with a key, and DbContexts with different models on one store, old-layout files of a type unknown to the converting context are refused; repair with takeFilesAsTheyAre: true from a context that knows it.
