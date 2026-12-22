@@ -141,6 +141,10 @@ public sealed class JsonColdStoreOldLayoutListTests
             modelBuilder.Entity<Item>().HasKey(item => item.Id);
 
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
-            options.UseJsonColdStoreDatabase(directory, configure);
+            options.UseJsonColdStoreDatabase(directory, builder =>
+            {
+                builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
+                configure(builder);
+            });
     }
 }

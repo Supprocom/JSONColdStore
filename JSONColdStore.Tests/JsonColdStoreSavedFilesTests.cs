@@ -210,6 +210,7 @@ public sealed class JsonColdStoreSavedFilesTests
             optionsBuilder.UseJsonColdStoreDatabase(directory, builder =>
             {
                 builder.UseFsyncOnWrite(false);
+                builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
                 var key = new byte[32];
                 if (keys == Keys.Encryption)
                     builder.UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(key));

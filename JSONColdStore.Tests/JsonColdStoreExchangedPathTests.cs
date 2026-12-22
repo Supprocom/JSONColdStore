@@ -378,6 +378,7 @@ public sealed class JsonColdStoreExchangedPathTests : IDisposable
     // What stays refused is not waited for long.
     private static JsonColdStoreOptionsBuilder Configure(JsonColdStoreOptionsBuilder builder) => builder
         .UseFsyncOnWrite(false)
+        .UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans)
         .UseReadRetry(1, TimeSpan.FromMilliseconds(1))
         .UseFlushRetry(1, TimeSpan.FromMilliseconds(1))
         .UseEventLog(true, TimeSpan.FromDays(1));

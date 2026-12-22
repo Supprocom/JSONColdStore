@@ -209,7 +209,13 @@ public sealed class JsonColdStoreBoundFilesTests
         }
 
         var save = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
-        Assert.Contains("minimum file format", save.ToString(), StringComparison.Ordinal);
+        Assert.Contains("takeFilesAsTheyAre", save.ToString(), StringComparison.Ordinal);
+        Assert.Equal(before, Snapshot(directory));
+
+        // The repair that takes the files is held to the minimum format too.
+        var repair = await Assert.ThrowsAnyAsync<Exception>(
+            () => context.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true));
+        Assert.Contains("minimum file format", repair.ToString(), StringComparison.Ordinal);
         Assert.Equal(before, Snapshot(directory));
     }
 
@@ -402,6 +408,7 @@ public sealed class JsonColdStoreBoundFilesTests
             optionsBuilder.UseJsonColdStoreDatabase(directory, builder =>
             {
                 builder.UseFsyncOnWrite(false);
+                builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
                 builder.UseMinimumFileFormat(minimumFormat);
                 if (!checksums)
                     builder.DisableChecksums();

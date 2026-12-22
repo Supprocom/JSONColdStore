@@ -99,6 +99,7 @@ public sealed class JsonColdStoreSealedStoreTests
             optionsBuilder.UseJsonColdStoreDatabase(directory, builder =>
             {
                 builder.UseFsyncOnWrite(false);
+                builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
                 if (encrypted)
                     builder.UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(new byte[32]));
             });
