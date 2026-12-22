@@ -6,8 +6,9 @@ namespace JSONColdStore.Infrastructure;
 
 /// <summary>
 /// A string with half of a two-part character (a lone surrogate) is stored as another character, so what is read back
-/// is not what was saved. Such a value is refused at save, wherever it is: a string, a char, an element of a list or an
-/// array, a key or a value of a dictionary, a value inside a complex property.
+/// is not what was saved. Such a value is refused at save: a string, a char, an element of a list or an array, a key or a
+/// value of a dictionary, a value inside a complex property. A string inside a class of the app's own that is a property
+/// value, or inside a JsonObject, is not looked into.
 /// </summary>
 internal static class JsonColdStoreHalfCharacters
 {
@@ -51,6 +52,17 @@ internal static class JsonColdStoreHalfCharacters
         return false;
     }
 
+    // False for a type that cannot hold a string or a char: numbers, dates, ids, enums.
+    private static bool CanHoldText(Type type)
+    {
+        type = Nullable.GetUnderlyingType(type) ?? type;
+        return !(type.IsEnum
+            || (type.IsPrimitive && type != typeof(char))
+            || type == typeof(decimal) || type == typeof(Guid) || type == typeof(DateTime)
+            || type == typeof(DateTimeOffset) || type == typeof(TimeSpan) || type == typeof(DateOnly)
+            || type == typeof(TimeOnly));
+    }
+
     private static bool Holds(object value, int depth)
     {
         switch (value)
@@ -60,6 +72,11 @@ internal static class JsonColdStoreHalfCharacters
             case char character:
                 return char.IsSurrogate(character);
             case byte[]:
+                return false;
+            case Array array when !CanHoldText(array.GetType().GetElementType()!):
+                return false;
+            case IEnumerable when value.GetType().IsGenericType
+                && value.GetType().GetGenericArguments().All(argument => !CanHoldText(argument)):
                 return false;
             case IDictionary dictionary:
                 if (depth >= MaxDepth)

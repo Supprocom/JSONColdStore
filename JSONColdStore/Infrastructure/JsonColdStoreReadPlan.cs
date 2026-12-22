@@ -37,9 +37,9 @@ internal sealed class JsonColdStoreReadPlan
                     if (parameters is not null
                         && index < parameters.Length
                         && parameters[index].HasDefaultValue
-                        && parameters[index].DefaultValue is not DBNull)
+                        && ParameterDefault(parameters[index].DefaultValue, bound.ClrType) is { } parameterDefault)
                     {
-                        defaults[bound.GetIndex()] = parameters[index].DefaultValue;
+                        defaults[bound.GetIndex()] = parameterDefault.Value;
                     }
                 }
             }
@@ -48,6 +48,32 @@ internal sealed class JsonColdStoreReadPlan
         ConstructorDefaults = defaults;
         ConstructorKeys = keys;
         UsesConstructor = entityType.ConstructorBinding?.ParameterBindings.Count > 0;
+    }
+
+    // The default of a constructor parameter as a value of the property's type; null when there is none to take
+    // (a "default" struct or Guid has no DefaultValue, and then the type's default is what the buffer gets).
+    private static (object? Value, bool Taken)? ParameterDefault(object? raw, Type propertyType)
+    {
+        var type = Nullable.GetUnderlyingType(propertyType) ?? propertyType;
+        if (raw is null)
+            return type.IsValueType && Nullable.GetUnderlyingType(propertyType) is null ? null : (null, true);
+
+        if (raw is DBNull or Type)
+            return null;
+
+        if (type.IsInstanceOfType(raw))
+            return (raw, true);
+
+        try
+        {
+            return type.IsEnum
+                ? (Enum.ToObject(type, raw), true)
+                : (Convert.ChangeType(raw, type, System.Globalization.CultureInfo.InvariantCulture), true);
+        }
+        catch (Exception exception) when (exception is InvalidCastException or FormatException or OverflowException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     internal IProperty[] Properties { get; }
