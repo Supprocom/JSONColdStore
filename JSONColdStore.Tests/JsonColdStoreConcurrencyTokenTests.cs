@@ -34,6 +34,34 @@ public sealed class JsonColdStoreConcurrencyTokenTests
             Assert.Equal("two", check.Notes.Find(2)!.Text);
     }
 
+    // Services of its own, so that nothing but the folder is shared, as between two processes.
+    [Fact]
+    public void ASaveOfAContextWithItsOwnServicesIsNoticed()
+    {
+        var directory = NewDirectory();
+        TokenTestContext Store() => new(directory, inMemory: false, ownServices: true);
+        using (var seed = Store())
+        {
+            seed.Add(new Note { Id = 1, Text = "one", Stamp = 1 });
+            seed.SaveChanges();
+        }
+
+        using var holder = Store();
+        var held = holder.Notes.Find(1)!;
+        using (var other = Store())
+        {
+            var changed = other.Notes.Find(1)!;
+            changed.Text = "other";
+            changed.Stamp = 2;
+            other.SaveChanges();
+        }
+
+        held.Text = "stale";
+        Assert.Throws<DbUpdateConcurrencyException>(() => holder.SaveChanges());
+        using var check = Store();
+        Assert.Equal("other", check.Notes.Find(1)!.Text);
+    }
+
     [Theory, MemberData(nameof(Providers))]
     public void DeleteAgainstUpdateIsRefusedBothWays(bool inMemory)
     {
