@@ -178,7 +178,13 @@ internal static class JsonColdStoreKeyGeneration
                     var part = type.Key.PropertyNames.ToList().IndexOf(property.Name);
                     foreach (var recordId in session.Records.ListRecordIds(type.EntityName))
                     {
-                        var parts = count == 1 ? [recordId] : recordId.Split('\u001F');
+                        // An exact name holds the key's exact text, after the converter if there is one.
+                        string[] parts = !JsonColdStoreNameEncoder.IsExactId(recordId)
+                            ? count == 1 ? [recordId] : recordId.Split('\u001F')
+                            : property.GetValueConverter() is null
+                                && JsonColdStoreNameEncoder.TryDecodeExactText(recordId, out var text)
+                                    ? text.Split('\u001F')
+                                    : [];
                         if (parts.Length == count
                             && long.TryParse(parts[part], NumberStyles.Integer, CultureInfo.InvariantCulture, out var number))
                         {

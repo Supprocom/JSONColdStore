@@ -95,6 +95,17 @@ public sealed class JsonColdStoreExactKeyTests
         }
     }
 
+    [Fact]
+    public void AnExactNameGivesItsTextBack()
+    {
+        foreach (var text in new[] { "7", "12\u001Fäö", new string('1', 100) })
+        {
+            var id = JSONColdStore.Storage.JsonColdStoreNameEncoder.CreateExactId(text);
+            Assert.True(JSONColdStore.Storage.JsonColdStoreNameEncoder.TryDecodeExactText(id, out var read));
+            Assert.Equal(text, read);
+        }
+    }
+
     private sealed class Db(DbContextOptions<Db> options) : DbContext(options)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)

@@ -39,6 +39,31 @@ internal static class JsonColdStoreNameEncoder
         && (stem.StartsWith("x_") || stem.StartsWith("h_"))
         && stem[2..].IndexOfAnyExcept(Base32.AsSpan()) < 0;
 
+    /// <summary>The exact text of a key from its record id; a name made of a hash doesn't hold it.</summary>
+    internal static bool TryDecodeExactText(string recordId, out string text)
+    {
+        text = "";
+        if (!IsExactId(recordId) || recordId[1] != 'x')
+            return false;
+
+        var bytes = new List<byte>();
+        var buffer = 0;
+        var bits = 0;
+        foreach (var character in recordId.AsSpan(3))
+        {
+            buffer = ((buffer << 5) | Base32.IndexOf(character, StringComparison.Ordinal)) & 0xFFF;
+            bits += 5;
+            if (bits >= 8)
+            {
+                bits -= 8;
+                bytes.Add((byte)(buffer >> bits));
+            }
+        }
+
+        text = System.Text.Encoding.UTF8.GetString([.. bytes]);
+        return true;
+    }
+
     // Lowercase letters and digits only, so that two such names never differ in case alone.
     private static string ToBase32(ReadOnlySpan<byte> bytes)
     {
