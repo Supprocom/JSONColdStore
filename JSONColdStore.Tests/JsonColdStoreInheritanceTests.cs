@@ -196,7 +196,7 @@ public sealed class JsonColdStoreInheritanceTests
 
         using var after = Open(directory, encrypted);
         var state = after.Animals.OrderBy(a => a.Id).ToList().Select(a => Describe(a) + "=" + a.Name).ToArray();
-        Assert.Equal(state.Length, after.Animals.Select(a => a.Name).Distinct().Count());
+        Assert.Equal(state.Length, after.Animals.ToList().Select(a => a.Name).Distinct().Count());
         Assert.Equal(refused ? untouchedState : savedState, state);
     }
 
