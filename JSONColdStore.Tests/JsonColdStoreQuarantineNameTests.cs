@@ -19,8 +19,8 @@ public sealed class JsonColdStoreQuarantineNameTests
         await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(options))
         {
             await session.Records.WriteRecordAsync("Entity", key, "{}"u8.ToArray());
-            record = Assert.Single(Directory.GetFiles(Path.Combine(root, "entities"), "*", SearchOption.AllDirectories)
-                .Where(path => Path.GetFileName(Path.GetDirectoryName(path)) == "records"));
+            record = Assert.Single(Directory.GetFiles(Path.Combine(root, "entities"), "*", SearchOption.AllDirectories),
+                path => Path.GetFileName(Path.GetDirectoryName(path)) == "records");
             await File.WriteAllBytesAsync(record, damaged);
 
             result = await session.Records.RepairAllRecordsAsync();
