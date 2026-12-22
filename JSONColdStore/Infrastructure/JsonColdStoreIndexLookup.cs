@@ -45,7 +45,11 @@ internal static class JsonColdStoreIndexLookup
 
         return Classify(converted) switch
         {
-            TextKind.Exact => new JsonColdStoreLookup(JsonColdStoreLookupKind.Key, converted, ExactText: !IsNullText(converted)),
+            // null is written as the empty text in an index, so the entry of "" also holds the records with null.
+            TextKind.Exact => new JsonColdStoreLookup(
+                JsonColdStoreLookupKind.Key,
+                converted,
+                ExactText: !IsNullText(converted) && converted is not ""),
             TextKind.Shortened => new JsonColdStoreLookup(JsonColdStoreLookupKind.Key, converted, ExactText: false),
             TextKind.SeveralTexts => new JsonColdStoreLookup(JsonColdStoreLookupKind.Range, converted, ExactText: false),
             _ => new JsonColdStoreLookup(JsonColdStoreLookupKind.All, converted, ExactText: false),
