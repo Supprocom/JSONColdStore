@@ -282,6 +282,46 @@ public sealed class JsonColdStoreOldIndexTests
         Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
     }
 
+    [Theory]
+    [InlineData("{\"Tag\":\"t\"}")]
+    [InlineData("{\"Id\":\"i4\",\"Tag\":{\"a\":1}}")]
+    [InlineData("{\"Id\":\"other\",\"Tag\":\"t\"}")]
+    [InlineData("[1,2,3]")]
+    public async Task ARecordThatCannotBecomeAnEntityIsLeftOutAndNamedWhateverIsWrongWithIt(string content)
+    {
+        var directory = await OldStoreAsync(dropIndexEntry: false);
+        var record = Path.Combine(
+            directory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(EntityName(typeof(Item))),
+            "records",
+            "i4.json");
+        await File.WriteAllTextAsync(record, content);
+        var log = new List<string>();
+
+        await SaveOneAsync(directory, log: log);
+
+        Assert.Equal("i0,i1,i2,i3,i5,i9", string.Join(",", await TagIndexAsync(directory)));
+        Assert.Contains(log, line => line.Contains("i4.json", StringComparison.Ordinal));
+        Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
+    }
+
+    [Fact]
+    public async Task WhenNoRecordCanBeReadNothingIsMarkedAndTheErrorSaysSo()
+    {
+        var directory = await OldStoreAsync(dropIndexEntry: false);
+        foreach (var record in Directory.GetFiles(Path.Combine(directory, "entities"), "*.json", SearchOption.AllDirectories)
+                     .Where(file => Path.GetFileName(Path.GetDirectoryName(file)) == "records"))
+        {
+            await File.WriteAllTextAsync(record, "{ broken");
+        }
+
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveOneAsync(directory));
+
+        Assert.Contains("None of the records", exception.ToString(), StringComparison.Ordinal);
+        Assert.Null((await MetadataAsync(directory)).IndexesRebuiltAt);
+    }
+
     [Fact]
     public async Task AnEncryptedStoreIsRebuiltToo()
     {

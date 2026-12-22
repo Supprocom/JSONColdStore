@@ -97,6 +97,15 @@ internal sealed class JsonColdStoreEntityRecordStore
             indexes += descriptor.Indexes.Count;
         }
 
+        // Not one record could be read, though some exist: that is a wrong key or setting, not damage. Nothing is
+        // written, so the indexes are not marked as rebuilt from nothing.
+        if (records == 0 && report.Unreadable.Count > 0)
+        {
+            throw new InvalidDataException(
+                "None of the records of this JSONColdStore store could be read, so its indexes were not rebuilt. "
+                + "Check the key and the settings it was written with. First: " + report.Unreadable.Items[0]);
+        }
+
         var marked = metadata with { IndexesRebuiltAt = DateTimeOffset.UtcNow };
         batch.Stage(
             [JsonColdStoreCatalog.StoreFileName],
@@ -552,11 +561,13 @@ internal sealed class JsonColdStoreEntityRecordStore
         await foreach (var record in currentRecords)
         {
             object? entity;
+            string recordId;
             try
             {
                 entity = DeserializeEntity(record, descriptor);
+                recordId = entity is null ? string.Empty : descriptor.CreateRecordIdFromEntity(entity);
             }
-            catch (Exception exception) when (report is not null && exception is JsonException or InvalidDataException)
+            catch (Exception exception) when (report is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
             {
                 report.Unreadable.Add(record.RecordId, exception);
                 continue;
@@ -565,7 +576,6 @@ internal sealed class JsonColdStoreEntityRecordStore
             if (entity is null)
                 continue;
 
-            var recordId = descriptor.CreateRecordIdFromEntity(entity);
             seenRecordIds.Add(recordId);
             records++;
             AddEntityToIndexBuckets(bucketsByIndex, entity, recordId);
@@ -583,7 +593,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             {
                 entity = DeserializeEntity(legacyRecord.Payload, descriptor);
             }
-            catch (Exception exception) when (report is not null && exception is JsonException or InvalidDataException)
+            catch (Exception exception) when (report is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
             {
                 report.Unreadable.Add(legacyRecord.RecordId, exception);
                 continue;

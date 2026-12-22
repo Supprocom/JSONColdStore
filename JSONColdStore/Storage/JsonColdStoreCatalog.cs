@@ -43,7 +43,7 @@ internal sealed class JsonColdStoreCatalog
         var metadata = JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
 
         // Files without a _store.json: who wrote them is not known, so their indexes are rebuilt once.
-        if (FolderHoldsFilesBesidesLocks())
+        if (HoldsEntityFiles())
             metadata = metadata with { ProviderVersion = "unknown (no _store.json)" };
 
         // A key with files already in the folder (a lost _store.json, or the old layout): they were not
@@ -91,6 +91,10 @@ internal sealed class JsonColdStoreCatalog
         var read = stream.Read(header, 0, header.Length);
         return JsonColdStorePayloadCodec.IsEncryptedEnvelope(header.AsSpan(0, read));
     }
+
+    private bool HoldsEntityFiles() =>
+        JsonColdStoreDirectoryWalker.EnumerateFiles(
+            JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "entities")).Any();
 
     private bool FolderHoldsFilesBesidesLocks() =>
         JsonColdStoreDirectoryWalker.EnumerateFiles(

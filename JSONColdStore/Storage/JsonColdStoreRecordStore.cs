@@ -310,7 +310,7 @@ internal sealed class JsonColdStoreRecordStore
                 var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
                 record = DecodeRecordFile(recordId, recordPath, payload, _options);
             }
-            catch (Exception exception) when (exception is InvalidDataException or System.Text.Json.JsonException)
+            catch (Exception exception) when (IsProblemOfTheRecord(exception))
             {
                 onUnreadable(recordPath, exception);
                 continue;
@@ -319,6 +319,13 @@ internal sealed class JsonColdStoreRecordStore
             yield return record;
         }
     }
+
+    /// <summary>
+    /// Whether an exception from reading or turning a record into an entity comes from that record's content. Not a
+    /// cancellation and not the disk or the permissions, which say nothing about the record.
+    /// </summary>
+    internal static bool IsProblemOfTheRecord(Exception exception) =>
+        exception is not (OperationCanceledException or IOException or UnauthorizedAccessException or OutOfMemoryException);
 
     private static bool CurrentRecordsDirectoryExistsAndIsSafe(string recordsDirectory)
     {
