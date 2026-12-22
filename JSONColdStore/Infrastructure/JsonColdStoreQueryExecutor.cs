@@ -9,6 +9,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace JSONColdStore.Infrastructure;
 
@@ -233,6 +234,10 @@ internal static class JsonColdStoreQueryExecutor
             plan,
             queryContext.CancellationToken);
 
+    private static JsonColdStoreTransaction? CurrentTransaction(QueryContext queryContext) =>
+        (queryContext.Context.GetService<IDbContextTransactionManager>() as JsonColdStoreTransactionManager)
+            ?.CurrentJsonColdStoreTransaction;
+
     private static async Task<List<TEntity>> ExecuteSequenceAsync<TEntity>(
         JsonColdStoreOptions options,
         QueryContext queryContext,
@@ -240,10 +245,15 @@ internal static class JsonColdStoreQueryExecutor
         CancellationToken cancellationToken)
         where TEntity : class
     {
-        // The read is repeated when a save was applied while it ran; tracking happens once, after.
-        var read = await JsonColdStoreCommitSequence.ReadConsistentAsync(
+        // The read is repeated when a save was applied while it ran; tracking happens once, after. A context
+        // with a transaction that has saved reads through the transaction: nobody else can save meanwhile.
+        var transaction = CurrentTransaction(queryContext);
+        var read = transaction?.Session is not null
+            ? await ReadSequenceAsync<TEntity>(options, queryContext, plan, transaction, cancellationToken)
+                .ConfigureAwait(false)
+            : await JsonColdStoreCommitSequence.ReadConsistentAsync(
                 options,
-                token => ReadSequenceAsync<TEntity>(options, queryContext, plan, token),
+                token => ReadSequenceAsync<TEntity>(options, queryContext, plan, null, token),
                 cancellationToken)
             .ConfigureAwait(false);
         if (read.TrackEntityResults)
@@ -267,16 +277,23 @@ internal static class JsonColdStoreQueryExecutor
         JsonColdStoreOptions options,
         QueryContext queryContext,
         JsonColdStoreQueryPlan plan,
+        JsonColdStoreTransaction? transaction,
         CancellationToken cancellationToken)
         where TEntity : class
     {
-        await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
-                options,
-                acquireWriterLock: false,
-                cancellationToken)
-            .ConfigureAwait(false);
+        await using var ownedSession = transaction?.Session is not null
+            ? null
+            : await JsonColdStoreDatabaseSession.OpenAsync(
+                    options,
+                    acquireWriterLock: false,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        var session = ownedSession ?? transaction!.Session!;
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context);
-        var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
+        // The transaction's own saves are in its batch; what this read stages (a missing index) is dropped with the copy.
+        var entityStore = transaction is null
+            ? new JsonColdStoreEntityRecordStore(session, modelDescriptor)
+            : new JsonColdStoreEntityRecordStore(session, modelDescriptor, transaction.Batch.Clone());
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
         var candidates = await ReadCandidatesAsync<TEntity>(
                 options,
@@ -365,18 +382,25 @@ internal static class JsonColdStoreQueryExecutor
             throw Unsupported("ExecuteUpdate requires at least one SetProperty assignment.");
 
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context);
-        await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
-                options,
-                acquireWriterLock: true,
-                cancellationToken,
-                legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor),
-                onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(queryContext.Context))
-            .ConfigureAwait(false);
-        JsonColdStoreWriterOpenLog.Report(session, queryContext.Context);
-        var entityStore = new JsonColdStoreEntityRecordStore(
-            session,
-            modelDescriptor,
-            new JsonColdStoreJournalBatch());
+        // Inside a transaction the update is staged into a copy of its batch, like a save.
+        var transaction = CurrentTransaction(queryContext);
+        await using var ownedSession = transaction is not null
+            ? null
+            : await JsonColdStoreDatabaseSession.OpenAsync(
+                    options,
+                    acquireWriterLock: true,
+                    cancellationToken,
+                    legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor),
+                    onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(queryContext.Context))
+                .ConfigureAwait(false);
+        var session = ownedSession
+            ?? await transaction!.GetSessionAsync(queryContext.Context.Model, modelDescriptor, cancellationToken)
+                .ConfigureAwait(false);
+        if (ownedSession is not null)
+            JsonColdStoreWriterOpenLog.Report(session, queryContext.Context);
+
+        var updateBatch = transaction is not null ? transaction.Batch.Clone() : new JsonColdStoreJournalBatch();
+        var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, updateBatch);
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         var candidates = await ReadCandidatesAsync<TEntity>(
@@ -430,6 +454,12 @@ internal static class JsonColdStoreQueryExecutor
                     updatedRecordIds,
                     cancellationToken)
                 .ConfigureAwait(false);
+        }
+
+        if (transaction is not null)
+        {
+            transaction.Publish(updateBatch, []);
+            return matched.Count;
         }
 
         await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);

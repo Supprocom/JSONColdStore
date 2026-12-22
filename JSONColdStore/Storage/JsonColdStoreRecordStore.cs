@@ -39,6 +39,13 @@ internal sealed class JsonColdStoreRecordStore
     internal JsonColdStoreJournal Journal { get; }
 
     /// <summary>
+    /// The changes a transaction has staged and not yet committed. Reads through this store see them:
+    /// a staged file instead of the stored one, a staged delete as gone, a staged new record as there.
+    /// Only the session of the transaction has one.
+    /// </summary>
+    internal JsonColdStoreJournalBatch? Overlay { get; set; }
+
+    /// <summary>
     /// Adds a record write to a journal batch: the new record file, plus the removal of the same
     /// record under any other name or extension. Returns the SHA-256 of the file's bytes.
     /// </summary>
@@ -202,10 +209,12 @@ internal sealed class JsonColdStoreRecordStore
         var activeRecordPath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
             [.. recordPath]);
-        var payload = await JsonColdStoreAtomicFileWriter.ReadAsync(
-            _options,
-            recordPath,
-            cancellationToken);
+        var payload = Overlay is not null && Overlay.TryGet(recordPath, out var staged) && staged is not null
+            ? staged
+            : await JsonColdStoreAtomicFileWriter.ReadAsync(
+                _options,
+                recordPath,
+                cancellationToken);
 
         return DecodeRecordFile(recordId, activeRecordPath, payload, _options);
     }
@@ -215,6 +224,7 @@ internal sealed class JsonColdStoreRecordStore
         string recordId,
         JsonColdStoreJournalBatch? batch = null)
     {
+        batch ??= Overlay;
         foreach (var segments in GetRecordPathCandidates(entityName, recordId))
         {
             if (batch is not null && batch.TryGet(segments, out var pending))
@@ -248,6 +258,9 @@ internal sealed class JsonColdStoreRecordStore
             JsonColdStoreNameEncoder.EncodePathSegment(entityName),
             "records");
 
+        if (Overlay is not null)
+            return ListRecordFiles(entityName, recordsDirectory).Any();
+
         return CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory)
             && JsonColdStoreRecordFiles.Any(recordsDirectory);
     }
@@ -270,16 +283,58 @@ internal sealed class JsonColdStoreRecordStore
             JsonColdStoreNameEncoder.EncodePathSegment(entityName),
             "records");
 
-        if (!CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory))
-            yield break;
+        var recordPaths = Overlay is null
+            ? CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory)
+                ? JsonColdStoreRecordFiles.Enumerate(recordsDirectory)
+                : []
+            : ListRecordFiles(entityName, recordsDirectory);
 
-        foreach (var recordPath in JsonColdStoreRecordFiles.Enumerate(recordsDirectory))
+        foreach (var recordPath in recordPaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var recordId = DecodeCurrentRecordId(recordPath);
-            var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
+            var payload = Overlay is not null && TryGetStaged(recordPath, out var staged) && staged is not null
+                ? staged
+                : await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
             yield return DecodeRecordFile(recordId, recordPath, payload, _options);
         }
+    }
+
+    // The record files of an entity as they will be after the commit of the transaction: the stored files without
+    // the ones the transaction deleted, plus the ones it wrote, in the order of the stored store.
+    private IEnumerable<string> ListRecordFiles(string entityName, string recordsDirectory)
+    {
+        var files = new HashSet<string>(StringComparer.Ordinal);
+        if (CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory))
+        {
+            foreach (var file in Directory.EnumerateFiles(recordsDirectory))
+            {
+                if (!(TryGetStaged(file, out var content) && content is null))
+                    files.Add(file);
+            }
+        }
+
+        var entityDirectory = JsonColdStoreNameEncoder.EncodePathSegment(entityName);
+        foreach (var file in Overlay!.Files)
+        {
+            if (file.Content is not null
+                && file.Target.Length == 4
+                && file.Target[0] == "entities"
+                && file.Target[1] == entityDirectory
+                && file.Target[2] == "records")
+            {
+                files.Add(JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, file.Target));
+            }
+        }
+
+        return JsonColdStoreRecordFiles.Enumerate(files);
+    }
+
+    private bool TryGetStaged(string fullPath, out byte[]? content)
+    {
+        var relative = Path.GetRelativePath(_options.DatabaseDirectory, fullPath)
+            .Split(Path.DirectorySeparatorChar);
+        return Overlay!.TryGet(relative, out content);
     }
 
     private static bool CurrentRecordsDirectoryExistsAndIsSafe(string recordsDirectory)
@@ -1127,6 +1182,14 @@ internal sealed class JsonColdStoreRecordStore
         foreach (var segments in GetRecordPathCandidates(entityName, recordId))
         {
             fallback = segments;
+            if (Overlay is not null && Overlay.TryGet(segments, out var staged))
+            {
+                if (staged is not null)
+                    return segments;
+
+                continue;
+            }
+
             var path = JsonColdStorePathValidator.GetSafeChildPath(
                 _options.DatabaseDirectory,
                 [.. segments]);
