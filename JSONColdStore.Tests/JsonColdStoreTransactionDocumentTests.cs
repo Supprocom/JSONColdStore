@@ -198,6 +198,29 @@ public sealed class JsonColdStoreTransactionDocumentTests
         return files;
     }
 
+    // As Files, for two stores written apart in time: a stamp holds the write time of its record file. Each stamp is
+    // checked against that file of its own store, and then stands for the record's id and size.
+    private static SortedDictionary<string, string> Committed(string directory)
+    {
+        var root = Path.Combine(directory, "entities");
+        var files = Files(directory);
+        foreach (var file in Directory.GetFiles(root, "stamps.json", SearchOption.AllDirectories))
+        {
+            var stamps = JsonSerializer.Deserialize<SortedDictionary<string, long[]>>(File.ReadAllBytes(file))!;
+            foreach (var (recordId, stamp) in stamps)
+            {
+                var record = new FileInfo(Assert.Single(Directory.GetFiles(
+                    Path.Combine(Path.GetDirectoryName(file)!, "records"), recordId + ".*")));
+                Assert.Equal([record.Length, record.LastWriteTimeUtc.Ticks], stamp);
+            }
+
+            files[Path.GetRelativePath(root, file)] =
+                string.Join(';', stamps.Select(stamp => $"{stamp.Key}:{stamp.Value[0]}"));
+        }
+
+        return files;
+    }
+
     private static async Task<string> WithoutTransactionAsync()
     {
         var directory = NewDirectory();
@@ -225,7 +248,7 @@ public sealed class JsonColdStoreTransactionDocumentTests
 
         var actual = await WithTransactionAsync();
 
-        Assert.Equal(Files(expected), Files(actual));
+        Assert.Equal(Committed(expected), Committed(actual));
     }
 
     [Theory]
@@ -247,7 +270,7 @@ public sealed class JsonColdStoreTransactionDocumentTests
             db.ChangeTracker.Clear();
         });
 
-        Assert.Equal(Files(expected), Files(actual));
+        Assert.Equal(Committed(expected), Committed(actual));
     }
 
     [Fact]
