@@ -397,6 +397,14 @@ internal static class JsonColdStoreQueryExecutor
             modelDescriptor,
             new JsonColdStoreJournalBatch());
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
+        if (entityDescriptor.DerivedEntityNames.Count > 0)
+        {
+            throw Unsupported(
+                $"ExecuteUpdate on '{typeof(TEntity).Name}', a type that has derived types, is not supported yet: "
+                + "it would not reach the records of the derived types. Run it on each derived type, "
+                + "or update the entities and call SaveChanges.");
+        }
+
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         var candidates = await ReadCandidatesAsync<TEntity>(
                 options,

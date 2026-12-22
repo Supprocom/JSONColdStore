@@ -1479,6 +1479,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                     ThrowUniqueIndexConflict(descriptor, index);
             }
 
+            await EnsureUniqueInOtherTypesAsync(descriptor, index, indexKey, cancellationToken);
             await EnsureLegacyUniqueIndexAsync(
                 descriptor,
                 index,
@@ -1488,6 +1489,44 @@ internal sealed class JsonColdStoreEntityRecordStore
                 ignoredRecordIds,
                 updateEntry,
                 cancellationToken);
+        }
+    }
+
+    // A unique index declared on a base type holds over the whole hierarchy: another type of it that has the
+    // same index must not hold the value either (one table would refuse it).
+    private async Task EnsureUniqueInOtherTypesAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        JsonColdStoreIndexDescriptor index,
+        string indexKey,
+        CancellationToken cancellationToken)
+    {
+        foreach (var other in _modelDescriptor.TypesOfHierarchy(descriptor))
+        {
+            if (string.Equals(other.EntityName, descriptor.EntityName, StringComparison.Ordinal)
+                || !other.Indexes.Any(candidate => candidate.IsUnique
+                    && candidate.StorageName == index.StorageName
+                    && candidate.DeclaringEntityName == index.DeclaringEntityName))
+            {
+                continue;
+            }
+
+            var recordIds = await _indexStore.ReadRecordIdsAsync(
+                other.EntityName,
+                index.StorageName,
+                indexKey,
+                cancellationToken);
+            IReadOnlySet<string>? ignored = null;
+            if (PendingDeletedRecordIds?.TryGetValue(other.EntityName, out var deleted) == true)
+                ignored = deleted;
+
+            foreach (var recordId in recordIds)
+            {
+                if (IsIgnoredRecord(recordId, ignored))
+                    continue;
+
+                if (_session.Records.RecordExists(other.EntityName, recordId, _batch))
+                    ThrowUniqueIndexConflict(other, index);
+            }
         }
     }
 
@@ -1520,6 +1559,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                     ThrowUniqueIndexConflict(descriptor, index);
             }
 
+            await EnsureUniqueInOtherTypesAsync(descriptor, index, indexValue.IndexKey, cancellationToken);
             await EnsureLegacyUniqueIndexAsync(
                 descriptor,
                 index,
@@ -1648,6 +1688,13 @@ internal sealed class JsonColdStoreEntityRecordStore
 
     private static bool IsIgnoredRecord(string recordId, IReadOnlySet<string>? ignoredRecordIds) =>
         ignoredRecordIds?.Contains(recordId) == true;
+
+    // The records this save deletes, per entity type: a unique value one of them held is free for another type.
+    internal IReadOnlyDictionary<string, HashSet<string>>? PendingDeletedRecordIds { get; set; }
+
+    // The types whose keys share one key space with this type: every type of its hierarchy.
+    internal IReadOnlyList<JsonColdStoreEntityDescriptor> TypesOfHierarchy(JsonColdStoreEntityDescriptor descriptor) =>
+        _modelDescriptor.TypesOfHierarchy(descriptor);
 
     internal bool RecordExists(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
         _session.Records.RecordExists(descriptor.EntityName, recordId, _batch);

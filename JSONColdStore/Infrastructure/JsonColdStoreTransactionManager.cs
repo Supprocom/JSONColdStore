@@ -362,6 +362,8 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                 group => group.Select(operation => operation.RecordId).ToHashSet(StringComparer.Ordinal),
                 StringComparer.Ordinal);
 
+        entityStore.PendingDeletedRecordIds = deletedRecordIdsByEntity;
+
         // Under the writer lock: a file that holds another key is never written over or deleted.
         await JsonColdStoreKeyCheck.EnsureStoredKeysAsync(
             entityStore,
@@ -374,8 +376,21 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
 
         foreach (var write in writes)
         {
-            if (write.IsInsert && entityStore.RecordExists(write.Descriptor, write.RecordId))
-                throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, entry: null);
+            if (!write.IsInsert)
+                continue;
+
+            // The keys of all types of a hierarchy are one key space.
+            foreach (var type in entityStore.TypesOfHierarchy(write.Descriptor))
+            {
+                if (deletedRecordIdsByEntity.TryGetValue(type.EntityName, out var deleted)
+                    && deleted.Contains(write.RecordId))
+                {
+                    continue;
+                }
+
+                if (entityStore.RecordExists(type, write.RecordId))
+                    throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, entry: null);
+            }
         }
 
         foreach (var write in writes)
@@ -420,7 +435,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
             {
                 var pendingKey = string.Join(
                     '\u001F',
-                    write.Descriptor.EntityName,
+                    indexValue.Index.DeclaringEntityName,
                     indexValue.Index.StorageName,
                     indexValue.IndexKey);
 

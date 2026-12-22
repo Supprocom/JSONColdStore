@@ -31,18 +31,15 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
                 $"The entity type '{clrType.FullName ?? clrType.Name}' is not part of the JSONColdStore model.");
     }
 
-    // The one place that lists the types a read of this type looks into.
+    // The one place that lists the types a read of this type looks into: the type itself and every type
+    // derived from it, each read from its own folder as its own type.
     internal IReadOnlyList<JsonColdStoreEntityDescriptor> TypesToRead(JsonColdStoreEntityDescriptor descriptor)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         if (descriptor.DerivedEntityNames.Count == 0)
             return [descriptor];
 
-        // A stop until the reading is proven: it names the derived types instead of answering with a part of the records.
-        throw new NotSupportedException(
-            "JSONColdStore EF provider support is incomplete: reading '" + descriptor.ClrType.Name
-            + "', a type that has derived types (" + string.Join(", ", descriptor.DerivedEntityNames)
-            + "), is not supported yet. Query each type on its own. Planned for 0.2.2.");
+        return [descriptor, .. descriptor.DerivedEntityNames.Select(FindEntity)];
     }
 
     // Every type of the hierarchy the type belongs to: the keys of all of them share one key space.
@@ -104,7 +101,10 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
                 return new JsonColdStoreIndexDescriptor(
                     index.Properties.Select(property => property.Name).ToArray(),
                     properties,
-                    index.IsUnique);
+                    index.IsUnique)
+                {
+                    DeclaringEntityName = GetStorageEntityName(index.DeclaringEntityType),
+                };
             })
             .OrderBy(index => string.Join("|", index.PropertyNames), StringComparer.Ordinal)
             .ToArray();
@@ -643,6 +643,9 @@ internal sealed record JsonColdStoreIndexDescriptor(
     bool IsUnique)
 {
     internal string StorageName => string.Join("__", PropertyNames);
+
+    // The entity type that declares the index: a unique index holds over that type and every type derived from it.
+    internal string DeclaringEntityName { get; init; } = string.Empty;
 
     internal string CreateIndexKeyFromEntity(object entity, IUpdateEntry? updateEntry = null)
     {
