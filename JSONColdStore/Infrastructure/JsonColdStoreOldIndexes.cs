@@ -135,7 +135,7 @@ internal static class JsonColdStoreOldIndexes
                 "{Detail}",
                 options.DatabaseDirectory,
                 $"The indexes of {options.DatabaseDirectory} were written by {metadata.ProviderVersion}, before 0.2.0, and have not been rebuilt yet, "
-                + "so queries read the records instead. The first save, or a process that may write to the folder, rebuilds them once.");
+                + "so a query that filters on them would read every record, which needs an allowed scan. The first save, or a process that may write to the folder, rebuilds them once.");
         }
 
         return session;

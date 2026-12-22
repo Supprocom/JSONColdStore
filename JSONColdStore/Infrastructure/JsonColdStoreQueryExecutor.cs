@@ -62,6 +62,7 @@ internal static class JsonColdStoreQueryExecutor
         var currentOptions = queryContext.Context.GetService<IDbContextOptions>()
             .FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? options;
+        plan = plan with { Gate = JsonColdStoreScanGate.ForQuery(currentOptions.FullScanPolicy, plan.ExplicitScan) };
 
         if (plan.UpdateAssignments.Count > 0)
         {
@@ -306,7 +307,6 @@ internal static class JsonColdStoreQueryExecutor
             : new JsonColdStoreEntityRecordStore(session, modelDescriptor, transaction.Batch.Clone());
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
         var candidates = await ReadCandidatesAsync<TEntity>(
-                options,
                 queryContext,
                 entityStore,
                 entityDescriptor,
@@ -353,7 +353,7 @@ internal static class JsonColdStoreQueryExecutor
         // by a filter (or missing) leaves the results. The drops are found by a trial include load
         // and applied before ordering and paging so Skip and Take count only the surviving rows.
         if (loadIncludes
-            && new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters)
+            && new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters, plan.Gate)
                 .EnableDrops(typeof(TEntity), plan.Includes))
         {
             var droppedRoots = new HashSet<object>(ReferenceEqualityComparer.Instance);
@@ -393,7 +393,6 @@ internal static class JsonColdStoreQueryExecutor
             && (paths.Length > 0 || plan.LaterSteps.Any(step => step.RelatedPaths.Count > 0)))
         {
             filtered = await ReadAgainAsync(
-                    options,
                     queryContext,
                     entityStore,
                     modelDescriptor,
@@ -514,6 +513,7 @@ internal static class JsonColdStoreQueryExecutor
             modelDescriptor,
             entityDescriptor,
             candidates.Cast<object>().ToList(),
+            plan.Gate,
             cancellationToken);
     }
 
@@ -556,7 +556,6 @@ internal static class JsonColdStoreQueryExecutor
                 cancellationToken)
             .ConfigureAwait(false);
         var candidates = await ReadCandidatesAsync<TEntity>(
-                options,
                 queryContext,
                 entityStore,
                 entityDescriptor,
@@ -583,7 +582,6 @@ internal static class JsonColdStoreQueryExecutor
                     cancellationToken)
                 .ConfigureAwait(false);
             matched = await ReadAgainAsync(
-                    options,
                     queryContext,
                     entityStore,
                     modelDescriptor,
@@ -697,7 +695,7 @@ internal static class JsonColdStoreQueryExecutor
         where TEntity : class
     {
         var split = paths.Select(path => path.Split('.')).ToArray();
-        var filterResolver = new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters);
+        var filterResolver = new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters, plan.Gate);
         _ = filterResolver.EnableDrops(rootType, split.Select(path => new JsonColdStoreQueryInclude(path)));
         var dropped = new HashSet<object>(ReferenceEqualityComparer.Instance);
         await LoadRelatedAsync(
@@ -812,7 +810,6 @@ internal static class JsonColdStoreQueryExecutor
 
     // The same records as `chosen`, in its order, read once more: without the navigations.
     private static async Task<List<TEntity>> ReadAgainAsync<TEntity>(
-        JsonColdStoreOptions options,
         QueryContext queryContext,
         JsonColdStoreEntityRecordStore entityStore,
         JsonColdStoreModelDescriptor modelDescriptor,
@@ -827,7 +824,6 @@ internal static class JsonColdStoreQueryExecutor
 
         BeforeSecondRead.Value?.Invoke();
         var candidates = await ReadCandidatesAsync<TEntity>(
-                options,
                 queryContext,
                 entityStore,
                 entityDescriptor,
@@ -1023,7 +1019,7 @@ internal static class JsonColdStoreQueryExecutor
         if (results.Count == 0)
             return includedEntities;
 
-        var filterResolver = new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters);
+        var filterResolver = new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters, plan.Gate);
         _ = filterResolver.EnableDrops(typeof(TEntity), plan.Includes);
         droppedRoots ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
         // Paths that start the same way are loaded together: loading a step twice would leave the second
@@ -1104,12 +1100,6 @@ internal static class JsonColdStoreQueryExecutor
             return;
         }
 
-        if (targetClrType is not null)
-        {
-            await filterResolver.PrepareAsync(entityStore, modelDescriptor, targetClrType, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
         var referenceNavigation = sourceDescriptor.FindReferenceNavigation(navigationName);
         if (referenceNavigation is not null)
         {
@@ -1117,6 +1107,7 @@ internal static class JsonColdStoreQueryExecutor
             var required = filterResolver.IsRequiredReference(sourceDescriptor.ClrType, navigationName);
             var related = await LoadReferenceIncludeAsync(
                     entityStore,
+                    modelDescriptor,
                     targetDescriptor,
                     referenceNavigation,
                     queryContext,
@@ -1168,6 +1159,7 @@ internal static class JsonColdStoreQueryExecutor
             var targetDescriptor = modelDescriptor.FindEntity(collectionNavigation.TargetClrType);
             var related = await LoadCollectionIncludeAsync(
                     entityStore,
+                    modelDescriptor,
                     sourceDescriptor,
                     targetDescriptor,
                     collectionNavigation,
@@ -1273,7 +1265,13 @@ internal static class JsonColdStoreQueryExecutor
         var owners = related
             .Where(entity => !KeepsNavigations(queryContext, entity, resolveTrackedEntities))
             .ToList();
-        await JsonColdStoreOwnedLoader.LoadAsync(entityStore, modelDescriptor, targetDescriptor, owners, cancellationToken)
+        await JsonColdStoreOwnedLoader.LoadAsync(
+                entityStore,
+                modelDescriptor,
+                targetDescriptor,
+                owners,
+                filterResolver.Gate,
+                cancellationToken)
             .ConfigureAwait(false);
         var deeperDropped = new HashSet<object>(ReferenceEqualityComparer.Instance);
         foreach (var branch in navigationPaths
@@ -1352,6 +1350,7 @@ internal static class JsonColdStoreQueryExecutor
 
     private static async Task<IReadOnlyList<object>> LoadReferenceIncludeAsync(
         JsonColdStoreEntityRecordStore entityStore,
+        JsonColdStoreModelDescriptor modelDescriptor,
         JsonColdStoreEntityDescriptor targetDescriptor,
         JsonColdStoreReferenceNavigationDescriptor navigation,
         QueryContext queryContext,
@@ -1370,9 +1369,11 @@ internal static class JsonColdStoreQueryExecutor
                 $"Include navigation '{navigation.Name}' must target the related entity primary key.");
         }
 
-        var targetFilter = filterResolver.Find(navigation.TargetClrType);
         var relatedEntities = new List<object>();
         var relatedByRecordId = new Dictionary<string, object>(StringComparer.Ordinal);
+        // The targets are read first, so that the filter is prepared for those that were read.
+        var stored = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var wanted = new List<(object Entity, bool Keeps, string? RecordId)>();
         foreach (var entity in sourceEntities)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1384,19 +1385,42 @@ internal static class JsonColdStoreQueryExecutor
                 : navigation.CreateTargetKeyValue(entity);
             if (targetKeyValue is null)
             {
+                wanted.Add((entity, keeps, null));
+                continue;
+            }
+
+            var recordId = targetDescriptor.Key.CreateLookupKey(targetKeyValue);
+            wanted.Add((entity, keeps, recordId));
+            if (!stored.ContainsKey(recordId))
+            {
+                stored[recordId] = await entityStore.ReadEntityAsync(
+                        targetDescriptor,
+                        targetKeyValue,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        var targetFilter = await filterResolver.PrepareAsync(
+                entityStore,
+                modelDescriptor,
+                navigation.TargetClrType,
+                stored.Values.OfType<object>().ToArray(),
+                cancellationToken)
+            .ConfigureAwait(false);
+        foreach (var (entity, keeps, targetRecordId) in wanted)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (targetRecordId is null)
+            {
                 if (!keeps)
                     navigation.SetValue(entity, null);
                 continue;
             }
 
-            var targetRecordId = targetDescriptor.Key.CreateLookupKey(targetKeyValue);
             if (!relatedByRecordId.TryGetValue(targetRecordId, out var related))
             {
-                related = await entityStore.ReadEntityAsync(
-                        targetDescriptor,
-                        targetKeyValue,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                related = stored[targetRecordId];
                 if (related is not null && targetFilter is not null && !targetFilter(related))
                     related = null;
                 if (related is not null && resolveTrackedEntities)
@@ -1418,6 +1442,7 @@ internal static class JsonColdStoreQueryExecutor
 
     private static async Task<IReadOnlyList<object>> LoadCollectionIncludeAsync(
         JsonColdStoreEntityRecordStore entityStore,
+        JsonColdStoreModelDescriptor modelDescriptor,
         JsonColdStoreEntityDescriptor sourceDescriptor,
         JsonColdStoreEntityDescriptor targetDescriptor,
         JsonColdStoreCollectionNavigationDescriptor navigation,
@@ -1435,15 +1460,34 @@ internal static class JsonColdStoreQueryExecutor
                 $"Include navigation '{navigation.Name}' must originate from the source entity primary key.");
         }
 
-        var targetFilter = filterResolver.Find(navigation.TargetClrType);
+        var sourceKeys = new List<object?[]>();
+        foreach (var sourceEntity in sourceEntities)
+        {
+            if (navigation.CreatePrincipalKeyValue(sourceDescriptor, sourceEntity) is { } keyValue)
+                sourceKeys.Add(sourceDescriptor.Key.ToKeyValues(keyValue).ToArray());
+        }
+
+        var children = await entityStore.ReadByForeignKeyAsync(
+                targetDescriptor,
+                navigation.ForeignKeyPropertyNames,
+                sourceDescriptor.Key.Properties,
+                sourceKeys,
+                filterResolver.Gate,
+                cancellationToken)
+            .ConfigureAwait(false);
+        var targetFilter = await filterResolver.PrepareAsync(
+                entityStore,
+                modelDescriptor,
+                navigation.TargetClrType,
+                children,
+                cancellationToken)
+            .ConfigureAwait(false);
         var relatedBySourceKey = new Dictionary<IReadOnlyList<object?>, List<object>>(
             JsonColdStoreKeyNames.Grouping(sourceDescriptor.Key));
         var namedKeys = new Dictionary<object, IReadOnlyList<object?>>(ReferenceEqualityComparer.Instance);
         // Tracked children that the context has given another principal than the stored one.
         var moved = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        await foreach (var targetEntity in entityStore.ScanEntitiesAsync(
-                           targetDescriptor,
-                           cancellationToken))
+        foreach (var targetEntity in children)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (targetFilter is not null && !targetFilter(targetEntity))
@@ -1551,20 +1595,29 @@ internal static class JsonColdStoreQueryExecutor
                 $"Include navigation '{navigation.Name}' must target the related entity primary key.");
         }
 
-        var targetFilter = filterResolver.Find(navigation.TargetClrType);
-        if (!joinDescriptor.IsSharedType)
-        {
-            await filterResolver.PrepareAsync(entityStore, modelDescriptor, joinDescriptor.ClrType, cancellationToken)
+        var joinRecordsOfSources = await entityStore.ReadByForeignKeyAsync(
+                joinDescriptor,
+                navigation.JoinSourceForeignKeyPropertyNames,
+                sourceDescriptor.Key.Properties,
+                sourceEntities
+                    .Select(source => navigation.CreateSourceKeyValues(sourceDescriptor, source).ToArray())
+                    .Where(key => key.All(value => value is not null))
+                    .ToArray(),
+                filterResolver.Gate,
+                cancellationToken)
+            .ConfigureAwait(false);
+        var joinFilter = joinDescriptor.IsSharedType
+            ? filterResolver.FindJoin(joinDescriptor)
+            : await filterResolver.PrepareAsync(
+                    entityStore,
+                    modelDescriptor,
+                    joinDescriptor.ClrType,
+                    joinRecordsOfSources,
+                    cancellationToken)
                 .ConfigureAwait(false);
-        }
-
-        var joinFilter = filterResolver.FindJoin(joinDescriptor);
-        var joinEntities = new List<object>();
-        await foreach (var joinEntity in entityStore.ScanEntitiesAsync(joinDescriptor, cancellationToken))
-        {
-            if (joinFilter is null || joinFilter(joinEntity))
-                joinEntities.Add(joinEntity);
-        }
+        var joinEntities = joinRecordsOfSources
+            .Where(joinEntity => joinFilter is null || joinFilter(joinEntity))
+            .ToList();
 
         var allRelatedEntities = new List<object>();
         // Keys are matched as the lookups find them, an own comparer's other spellings included.
@@ -1581,6 +1634,34 @@ internal static class JsonColdStoreQueryExecutor
                 joinsBySource[joinSourceKey] = joins = [];
             joins.Add(joinEntity);
         }
+
+        // The targets are read first, so that the filter is prepared for those that were read.
+        var stored = new Dictionary<IReadOnlyList<object?>, object?>(sameTargetKey);
+        foreach (var sourceEntity in sourceEntities)
+        {
+            var sourceKeyValues = navigation.CreateSourceKeyValues(sourceDescriptor, sourceEntity);
+            foreach (var joinEntity in joinsBySource.GetValueOrDefault(sourceKeyValues) ?? [])
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (navigation.CreateTargetKeyValue(joinDescriptor, joinEntity) is not { } keyValue)
+                    continue;
+
+                var key = targetDescriptor.Key.ToKeyValues(keyValue);
+                if (!stored.ContainsKey(key))
+                {
+                    stored[key] = await entityStore.ReadEntityAsync(targetDescriptor, keyValue, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
+        }
+
+        var targetFilter = await filterResolver.PrepareAsync(
+                entityStore,
+                modelDescriptor,
+                navigation.TargetClrType,
+                stored.Values.OfType<object>().ToArray(),
+                cancellationToken)
+            .ConfigureAwait(false);
 
         foreach (var sourceEntity in sourceEntities)
         {
@@ -1603,11 +1684,7 @@ internal static class JsonColdStoreQueryExecutor
 
                 if (!targetEntitiesByKey.TryGetValue(targetKey, out var related))
                 {
-                    related = await entityStore.ReadEntityAsync(
-                            targetDescriptor,
-                            targetKeyValue,
-                            cancellationToken)
-                        .ConfigureAwait(false);
+                    related = stored.GetValueOrDefault(targetKey);
                     if (related is null)
                         continue;
                     if (targetFilter is not null && !targetFilter(related))
@@ -2090,7 +2167,6 @@ internal static class JsonColdStoreQueryExecutor
     }
 
     private static async Task<List<TEntity>> ReadCandidatesAsync<TEntity>(
-        JsonColdStoreOptions options,
         QueryContext queryContext,
         JsonColdStoreEntityRecordStore entityStore,
         JsonColdStoreEntityDescriptor entityDescriptor,
@@ -2127,7 +2203,7 @@ internal static class JsonColdStoreQueryExecutor
             .FirstOrDefault(candidate => candidate is not null
                 && CanUseSeek(entityDescriptor, candidate)
                 && (IsSinglePropertyKeySeek(entityDescriptor, candidate)
-                    || !entityStore.IsIndexStale(entityDescriptor, candidate.PropertyName)));
+                    || !entityStore.IsAnyIndexStale(entityDescriptor, candidate.PropertyName)));
 
         if (seek is not null)
         {
@@ -2160,7 +2236,7 @@ internal static class JsonColdStoreQueryExecutor
         foreach (var index in entityDescriptor.Indexes.Where(index => index.PropertyNames.Length > 1))
         {
             if (CompositeIndexValues(queryContext, entityDescriptor, plan, index) is { } values
-                && !entityStore.IsIndexStale(entityDescriptor, index))
+                && !entityStore.IsAnyIndexStale(entityDescriptor, index.PropertyNames))
             {
                 return (await entityStore.ReadEntitiesByCompositeIndexAsync<TEntity>(
                         index.PropertyNames,
@@ -2175,7 +2251,7 @@ internal static class JsonColdStoreQueryExecutor
             .FirstOrDefault(candidate => candidate is not null
                 && CanUseContains(entityDescriptor, candidate)
                 && (IsSinglePropertyKeyContains(entityDescriptor, candidate)
-                    || !entityStore.IsIndexStale(entityDescriptor, candidate.PropertyName)));
+                    || !entityStore.IsAnyIndexStale(entityDescriptor, candidate.PropertyName)));
         if (contains is not null)
         {
             var containsResults = await ReadContainsCandidatesAsync<TEntity>(
@@ -2211,7 +2287,8 @@ internal static class JsonColdStoreQueryExecutor
             }
 
             var all = new List<TEntity>();
-            await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(cancellationToken))
+            await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(
+                               JsonColdStoreScanGate.NamedKey, null, cancellationToken))
                 all.Add(entity);
 
             return all;
@@ -2224,7 +2301,8 @@ internal static class JsonColdStoreQueryExecutor
             if (boundedScanLimit.Value <= 0)
                 return boundedResults;
 
-            await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(cancellationToken))
+            await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(
+                               JsonColdStoreScanGate.FirstRows, null, cancellationToken))
             {
                 boundedResults.Add(entity);
                 if (boundedResults.Count >= boundedScanLimit.Value)
@@ -2234,58 +2312,17 @@ internal static class JsonColdStoreQueryExecutor
             return boundedResults;
         }
 
-        if (!CanExecuteFullScan(options, plan)
-            && !FiltersWouldUseAStaleIndex(queryContext, entityDescriptor, plan, entityStore))
-        {
-            throw Unsupported(
-                "LINQ query execution would require a full scan. Declare a single-property index, "
-                + "query by primary key, call AsJsonColdStoreExplicitScan with AllowExplicitScans, "
-                + "or allow silent scans for small stores.");
-        }
-
         var results = new List<TEntity>();
-        await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(cancellationToken))
+        await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(
+                           plan.Gate,
+                           ScanReason(queryContext, entityDescriptor, plan, entityStore),
+                           cancellationToken))
+        {
             results.Add(entity);
+        }
 
         return results;
     }
-
-    // A filter on a property whose index is not built yet is answered by a scan, because a reader does not
-    // build it. Any other query keeps needing an explicit scan, as it will after the first save. An order by
-    // is applied in memory and never uses an index, so it does not count.
-    private static bool FiltersWouldUseAStaleIndex(
-        QueryContext queryContext,
-        JsonColdStoreEntityDescriptor entityDescriptor,
-        JsonColdStoreQueryPlan plan,
-        JsonColdStoreEntityRecordStore entityStore) =>
-        entityDescriptor.Indexes.Any(index => index.PropertyNames.Length > 1
-            && CompositeIndexValues(queryContext, entityDescriptor, plan, index) is not null
-            && entityStore.IsIndexStale(entityDescriptor, index))
-        || plan.Filters.Any(filter =>
-        {
-            var seek = TryCreateSeek(queryContext, filter);
-            if (seek is not null
-                && CanUseSeek(entityDescriptor, seek)
-                && !IsSinglePropertyKeySeek(entityDescriptor, seek)
-                && entityStore.IsIndexStale(entityDescriptor, seek.PropertyName))
-            {
-                return true;
-            }
-
-            var contains = TryCreateContains(queryContext, filter);
-            if (contains is not null
-                && CanUseContains(entityDescriptor, contains)
-                && !IsSinglePropertyKeyContains(entityDescriptor, contains)
-                && entityStore.IsIndexStale(entityDescriptor, contains.PropertyName))
-            {
-                return true;
-            }
-
-            var range = TryCreateRange(queryContext, filter);
-            return range is not null
-                && CanUseIndexedRange(entityDescriptor, range)
-                && entityStore.IsIndexStale(entityDescriptor, range.PropertyName);
-        });
 
     // The values that equality filters give to all the named properties, in their order, or null.
     private static object[]? EqualityValues(
@@ -2330,11 +2367,36 @@ internal static class JsonColdStoreQueryExecutor
             : null;
     }
 
-    private static bool CanExecuteFullScan(
-        JsonColdStoreOptions options,
-        JsonColdStoreQueryPlan plan) =>
-        options.FullScanPolicy == JsonColdStoreScanPolicy.AllowSilentScans
-        || (options.FullScanPolicy == JsonColdStoreScanPolicy.AllowExplicitScans && plan.ExplicitScan);
+    // What the gate says if the filters lead to reading every record: the property whose index is missing or
+    // not built yet.
+    private static JsonColdStoreScanReason ScanReason(
+        QueryContext queryContext,
+        JsonColdStoreEntityDescriptor entityDescriptor,
+        JsonColdStoreQueryPlan plan,
+        JsonColdStoreEntityRecordStore entityStore)
+    {
+        var name = entityDescriptor.EntityName;
+        var composite = entityDescriptor.Indexes.FirstOrDefault(index => index.PropertyNames.Length > 1
+            && CompositeIndexValues(queryContext, entityDescriptor, plan, index) is not null
+            && entityStore.IsAnyIndexStale(entityDescriptor, index.PropertyNames));
+        if (composite is not null)
+            return JsonColdStoreScanReason.IndexNotBuilt(name, string.Join(", ", composite.PropertyNames));
+
+        var properties = plan.Filters
+            .Select(filter => TryCreateSeek(queryContext, filter)?.PropertyName
+                ?? TryCreateContains(queryContext, filter)?.PropertyName
+                ?? TryCreateRange(queryContext, filter)?.PropertyName)
+            .OfType<string>()
+            .ToArray();
+        bool Indexed(string property) => entityDescriptor.Indexes.Any(index =>
+            index.PropertyNames.Length == 1
+            && string.Equals(index.PropertyNames[0], property, StringComparison.Ordinal));
+
+        var stale = properties.FirstOrDefault(property => entityStore.IsAnyIndexStale(entityDescriptor, property));
+        return stale is not null
+            ? JsonColdStoreScanReason.IndexNotBuilt(name, stale)
+            : JsonColdStoreScanReason.NoIndex(name, properties.FirstOrDefault(property => !Indexed(property)));
+    }
 
     private static int? TryCreateUnorderedPureSeekLimit(
         QueryContext queryContext,
@@ -2448,7 +2510,7 @@ internal static class JsonColdStoreQueryExecutor
             .Select(filter => TryCreateRange(queryContext, filter))
             .Where(range => range is not null
                 && CanUseIndexedRange(entityDescriptor, range)
-                && !entityStore.IsIndexStale(entityDescriptor, range.PropertyName))
+                && !entityStore.IsAnyIndexStale(entityDescriptor, range.PropertyName))
             .Cast<JsonColdStoreQueryRange>()
             .GroupBy(range => range.PropertyName, StringComparer.Ordinal)
             .OrderByDescending(group => group.Count())
@@ -3088,6 +3150,10 @@ internal sealed record JsonColdStoreQueryPlan(
     bool ExplicitScan,
     JsonColdStoreIgnoredFilters IgnoredFilters)
 {
+    // The one gate of the query. Set where it is run, which knows the policy.
+    internal JsonColdStoreScanGate Gate { get; init; } =
+        JsonColdStoreScanGate.ForQuery(JsonColdStoreScanPolicy.FailUnlessExplicit, explicitScan: false);
+
     // Navigation paths ("Orders", "Orders.Lines") that the filters and orderings read.
     internal IReadOnlyCollection<string> FilterPaths { get; init; } = [];
 
@@ -3953,17 +4019,21 @@ internal static class JsonColdStoreQueryFilterBinder
 
 internal sealed class JsonColdStoreIncludeFilterResolver(
     QueryContext queryContext,
-    JsonColdStoreIgnoredFilters ignoredFilters)
+    JsonColdStoreIgnoredFilters ignoredFilters,
+    JsonColdStoreScanGate gate)
 {
     private readonly Dictionary<Type, Func<object, bool>?> cache = [];
 
     // Of the targets whose query filter reads related records: the paths; which are being or were answered.
     private readonly Dictionary<Type, IReadOnlyList<string[]>> relatedPaths = [];
-    private readonly HashSet<Type> prepared = [];
+    private readonly Dictionary<Type, (HashSet<object?[]> Asked, HashSet<object?[]> Passed)> answers = [];
     private readonly HashSet<Type> preparing = [];
     private readonly HashSet<Type> readsOwned = [];
 
     private bool dropsEnabled;
+
+    // The gate of the query, for what loading related records reads.
+    internal JsonColdStoreScanGate Gate => gate;
 
     // Turns on inner-join drops when an include path crosses a required reference whose target has a
     // query filter; without such a path nothing is ever dropped and includes behave as before.
@@ -4080,25 +4150,36 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
         return predicate;
     }
 
-    // A query filter that reads related records can't be asked about a record that was just read. For such
-    // a target every record is read, its related records are loaded, and the keys that pass are kept.
-    internal async Task PrepareAsync(
+    // The filter to ask about these records of a target type, or null when it has none. A query filter that reads
+    // related records can't be asked about a record that was just read: the records are read once more, their
+    // related records are loaded, and the keys that pass are kept.
+    internal async Task<Func<object, bool>?> PrepareAsync(
         JsonColdStoreEntityRecordStore entityStore,
         JsonColdStoreModelDescriptor modelDescriptor,
         Type entityClrType,
+        IReadOnlyList<object> read,
         CancellationToken cancellationToken)
     {
         var filter = Find(entityClrType);
-        if (filter is null || prepared.Contains(entityClrType))
-            return;
+        if (filter is null)
+            return null;
 
         // Owned objects are loaded after a record is read, so a filter on one can't be asked before that either.
         if (!relatedPaths.TryGetValue(entityClrType, out var paths))
         {
             if (!readsOwned.Contains(entityClrType))
-                return;
+                return filter;
 
             paths = [];
+        }
+
+        var descriptor = modelDescriptor.FindEntity(entityClrType);
+        object?[] KeyOf(object record) =>
+            descriptor.Key.Properties.Select(property => property.GetValue(record)).ToArray();
+        if (!answers.TryGetValue(entityClrType, out var answer))
+        {
+            var comparer = new JsonColdStoreKeyValuesComparer(descriptor.Key);
+            answers[entityClrType] = answer = (new(comparer), new(comparer));
         }
 
         if (!preparing.Add(entityClrType))
@@ -4108,11 +4189,24 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
                 + $"'{entityClrType.Name}' reads related records whose query filter reads it again.");
         }
 
-        var descriptor = modelDescriptor.FindEntity(entityClrType);
+        // Copies of their own: the related records are loaded into what the filter is asked about, not into what
+        // the query returns.
         var records = new List<object>();
-        await foreach (var record in entityStore.ScanEntitiesAsync(descriptor, cancellationToken).ConfigureAwait(false))
-            records.Add(record);
-        await JsonColdStoreOwnedLoader.LoadAsync(entityStore, modelDescriptor, descriptor, records, cancellationToken)
+        foreach (var key in read.Select(KeyOf))
+        {
+            if (!answer.Asked.Add(key))
+                continue;
+
+            var record = await entityStore.ReadEntityAsync(
+                    descriptor,
+                    key.Length == 1 ? key[0]! : key,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (record is not null)
+                records.Add(record);
+        }
+
+        await JsonColdStoreOwnedLoader.LoadAsync(entityStore, modelDescriptor, descriptor, records, gate, cancellationToken)
             .ConfigureAwait(false);
         _ = EnableDrops(entityClrType, paths.Select(path => new JsonColdStoreQueryInclude(path)));
         var dropped = new HashSet<object>(ReferenceEqualityComparer.Instance);
@@ -4126,14 +4220,10 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
                 dropped,
                 cancellationToken)
             .ConfigureAwait(false);
-
-        object?[] KeyOf(object record) =>
-            descriptor.Key.Properties.Select(property => property.GetValue(record)).ToArray();
-        var keys = new HashSet<object?[]>(new JsonColdStoreKeyValuesComparer(descriptor.Key));
         foreach (var record in records.Where(record => !dropped.Contains(record) && filter(record)))
-            keys.Add(KeyOf(record));
-        cache[entityClrType] = related => keys.Contains(KeyOf(related));
-        prepared.Add(entityClrType);
+            answer.Passed.Add(KeyOf(record));
+        preparing.Remove(entityClrType);
+        return related => answer.Passed.Contains(KeyOf(related));
     }
 
     // Whether a filter reads a member with the name of an owned navigation of its type.

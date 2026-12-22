@@ -44,7 +44,8 @@ internal static class JsonColdStoreOwnedCleanup
                     .ToArray())
                 .ToList();
             var groups = await JsonColdStoreOwnedLoader.ReadByOwnerAsync(
-                    store, target, navigation, foreignKeys, cancellationToken)
+                    store, target, navigation, ownerDescriptor, foreignKeys,
+                    JsonColdStoreScanGate.LibraryWork, cancellationToken)
                 .ConfigureAwait(false);
             var owned = groups.Values.SelectMany(group => group).ToList();
             foreach (var instance in owned)

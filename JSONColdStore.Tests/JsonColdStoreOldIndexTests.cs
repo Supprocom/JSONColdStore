@@ -220,15 +220,16 @@ public sealed class JsonColdStoreOldIndexTests
     }
 
     [Fact]
-    public async Task AQueryWithoutWriteAccessReadsTheRecordsWhateverTheScanPolicySays()
+    public async Task AQueryWithoutWriteAccessNeedsAnAllowedScanUntilTheIndexesAreBuilt()
     {
         var directory = await OldStoreAsync();
         await using var writerLock = await JsonColdStoreDatabaseLockHolder.HoldAsync(Options(directory));
 
         await using var db = new Db(directory);
-        var found = await db.Items.Where(item => item.Tag == "t").AsNoTracking().ToListAsync();
+        var exception = await Assert.ThrowsAsync<NotSupportedException>(
+            () => db.Items.Where(item => item.Tag == "t").AsNoTracking().ToListAsync());
 
-        Assert.Equal(Six, string.Join(",", found.Select(item => item.Id).Order(StringComparer.Ordinal)));
+        Assert.Contains("isn't built yet", exception.Message);
         Assert.Null((await MetadataAsync(directory)).IndexesRebuiltAt);
         Assert.Equal("i0,i1,i3,i4,i5", string.Join(",", await TagIndexAsync(directory)));
     }

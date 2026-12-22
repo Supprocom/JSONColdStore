@@ -48,6 +48,7 @@ internal static class JsonColdStoreOwnedLoader
         JsonColdStoreModelDescriptor model,
         JsonColdStoreEntityDescriptor descriptor,
         IReadOnlyList<object> owners,
+        JsonColdStoreScanGate gate,
         CancellationToken cancellationToken)
     {
         if (owners.Count == 0)
@@ -61,7 +62,7 @@ internal static class JsonColdStoreOwnedLoader
                 : model.Entities.FirstOrDefault(entity => !entity.IsSharedType && entity.ClrType == group.Key);
             if (own is not null && !ReferenceEquals(own, descriptor))
             {
-                await LoadAsync(store, model, own, group.ToList(), cancellationToken).ConfigureAwait(false);
+                await LoadAsync(store, model, own, group.ToList(), gate, cancellationToken).ConfigureAwait(false);
                 owners = owners.Where(owner => owner.GetType() != group.Key).ToList();
             }
         }
@@ -77,7 +78,9 @@ internal static class JsonColdStoreOwnedLoader
                     store,
                     target,
                     navigation,
+                    descriptor,
                     owners.Select(owner => OwnerKey(descriptor, navigation, owner)).ToList(),
+                    gate,
                     cancellationToken)
                 .ConfigureAwait(false);
             var loaded = new List<object>();
@@ -102,19 +105,21 @@ internal static class JsonColdStoreOwnedLoader
             foreach (var instance in loaded)
                 Loaded.TryAdd(instance, instance);
 
-            await LoadAsync(store, model, target, loaded, cancellationToken).ConfigureAwait(false);
+            await LoadAsync(store, model, target, loaded, gate, cancellationToken).ConfigureAwait(false);
         }
     }
 
     // The owned records of many owners in one pass, in the order of their key, grouped by owner key. Ways, in order:
     // an OwnsOne whose key is the foreign key is read by that key; an item whose key starts with the foreign key is
-    // found by the record names, and only those files are opened; any other is read from all records of the type.
-    // A declared index on the foreign key is not used (EF's key of an owned item starts with it).
+    // found by the record names; any other by the index on the foreign key. Only where neither tells is the gate
+    // asked to read all records of the type.
     internal static async Task<Dictionary<object?[], List<object>>> ReadByOwnerAsync(
         JsonColdStoreEntityRecordStore store,
         JsonColdStoreEntityDescriptor target,
         JsonColdStoreOwnedNavigationDescriptor navigation,
+        JsonColdStoreEntityDescriptor owner,
         IReadOnlyList<object?[]> ownerKeys,
+        JsonColdStoreScanGate gate,
         CancellationToken cancellationToken)
     {
         var comparer = new KeyValuesComparer();
@@ -140,15 +145,15 @@ internal static class JsonColdStoreOwnedLoader
         }
 
         var wanted = new HashSet<object?[]>(keys, comparer);
-        var startsWithForeignKey = target.Key.PropertyNames.Take(navigation.ForeignKeyPropertyNames.Count)
-            .SequenceEqual(navigation.ForeignKeyPropertyNames);
-        var texts = startsWithForeignKey
-            ? keys.Select(key => target.Key.CreateRecordIdPrefix(key)).ToHashSet(StringComparer.Ordinal)
-            : null;
-        var source = texts is not null && texts.All(text => !text.Contains('\u001F'))
-            ? store.ScanEntitiesByKeyPrefixAsync(target, texts, navigation.ForeignKeyPropertyNames.Count, cancellationToken)
-            : store.ScanEntitiesAsync(target, cancellationToken);
-        await foreach (var owned in source.ConfigureAwait(false))
+        var candidates = await store.ReadByForeignKeyAsync(
+                target,
+                navigation.ForeignKeyPropertyNames,
+                navigation.PrincipalKeyPropertyNames.Select(owner.FindProperty).ToArray(),
+                keys,
+                gate,
+                cancellationToken)
+            .ConfigureAwait(false);
+        foreach (var owned in candidates)
         {
             var values = navigation.ForeignKeyPropertyNames
                 .Select(name => target.FindProperty(name).GetValue(owned))

@@ -54,6 +54,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             entityStore.ModelDescriptor,
             entityStore.ModelDescriptor.FindEntity(entityType),
             owners,
+            JsonColdStoreScanGate.LibraryWork,
             cancellationToken);
 
     // Read between saves: a save being applied is waited for, one applied during the read repeats it. A context with
@@ -115,7 +116,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             {
                 var results = new List<TEntity>();
 
-                await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(token))
+                await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(
+                                   JsonColdStoreScanGate.LibraryWork, null, token))
                     results.Add(entity);
 
                 await LoadOwnedAsync(entityStore, results.Cast<object>().ToList(), typeof(TEntity), token);

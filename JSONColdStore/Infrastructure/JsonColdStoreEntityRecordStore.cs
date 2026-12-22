@@ -975,7 +975,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         if (maxResults <= 0)
             return [];
 
-        // The model changed and nothing has been saved since: the records answer, as in a LINQ query.
+        // The model changed and nothing has been saved since: the records answer. A query asks its gate before it
+        // gets here, so only ReadJsonColdStoreIndexAsync does.
         if (IsIndexStale(descriptor, index))
         {
             var matching = new List<TEntity>();
@@ -1107,53 +1108,14 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     }
 
     internal async IAsyncEnumerable<TEntity> ScanEntitiesAsync<TEntity>(
+        JsonColdStoreScanGate gate,
+        JsonColdStoreScanReason? reason,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
         where TEntity : class
     {
         var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
-        await foreach (var entity in ScanEntitiesAsync(descriptor, cancellationToken))
+        await foreach (var entity in ScanEntitiesAsync(descriptor, gate, reason, cancellationToken))
             yield return (TEntity)entity;
-    }
-
-    // Only the records whose name starts with one of the given key texts (the first `parts` parts of the key) are
-    // opened; the names are read from the folder. Legacy records have no such names and are all read.
-    internal async IAsyncEnumerable<object> ScanEntitiesByKeyPrefixAsync(
-        JsonColdStoreEntityDescriptor descriptor,
-        IReadOnlySet<string> keyTexts,
-        int parts,
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
-        var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var recordId in _session.Records.ListRecordIds(descriptor.EntityName).ToArray())
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var end = -1;
-            for (var part = 0; part < parts && end < recordId.Length; part++)
-                end = recordId.IndexOf('\u001F', end + 1) is var next and >= 0 ? next : recordId.Length;
-
-            if (!JsonColdStoreNameEncoder.IsExactId(recordId)
-                && !keyTexts.Contains(recordId[..Math.Min(end, recordId.Length)]))
-                continue;
-
-            var record = await _session.Records.ReadNamedRecordAsync(descriptor.EntityName, recordId, cancellationToken);
-            var entity = DeserializeEntity(record, descriptor);
-            if (entity is not null)
-            {
-                seenRecordIds.Add(record.RecordId);
-                yield return entity;
-            }
-        }
-
-        await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(descriptor, cancellationToken))
-        {
-            if (seenRecordIds.Contains(legacyRecord.RecordId))
-                continue;
-
-            var entity = DeserializeEntity(legacyRecord.Payload, descriptor);
-            if (entity is not null)
-                yield return entity;
-        }
     }
 
     // The text of each key part of every stored record of this one type, from the record names. A record is
@@ -1231,12 +1193,16 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         return counters;
     }
 
+    // Every record of the type and of those derived from it: only through a gate.
     internal async IAsyncEnumerable<object> ScanEntitiesAsync(
         JsonColdStoreEntityDescriptor descriptor,
+        JsonColdStoreScanGate gate,
+        JsonColdStoreScanReason? reason,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
 
+        gate.Enter(reason ?? JsonColdStoreScanReason.NoIndex(descriptor.EntityName, null));
         foreach (var type in _modelDescriptor.TypesToRead(descriptor))
         {
             await foreach (var entity in ScanOwnEntitiesAsync(type, cancellationToken))

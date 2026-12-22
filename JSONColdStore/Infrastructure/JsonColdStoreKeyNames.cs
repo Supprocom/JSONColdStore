@@ -65,16 +65,18 @@ internal static class JsonColdStoreKeyNames
     // Keys of these types are equal under more than one text (1.0 and 1.00, 0.0 and -0.0, a comparer that
     // ignores case), so an old record can have a name that the searched value does not give.
     internal static bool HasSeveralSpellings(JsonColdStoreKeyDescriptor key) =>
-        key.Properties.Any(property =>
-        {
-            var type = Nullable.GetUnderlyingType(property.StoredType) ?? property.StoredType;
-            return type == typeof(decimal) || type == typeof(double) || type == typeof(float)
-                || property.Metadata?.FindAnnotation("ValueComparer") is not null
-                || property.Metadata?.FindAnnotation("ValueComparerType") is not null
-                // A runtime model keeps no annotation: a text comparer is asked directly.
-                || (property.ClrType == typeof(string) && property.Metadata?.GetKeyValueComparer() is { } comparer
-                    && (comparer.Equals("a", "A") || comparer.Equals("a", "a ")));
-        });
+        key.Properties.Any(HasSeveralSpellings);
+
+    internal static bool HasSeveralSpellings(JsonColdStorePropertyDescriptor property)
+    {
+        var type = Nullable.GetUnderlyingType(property.StoredType) ?? property.StoredType;
+        return type == typeof(decimal) || type == typeof(double) || type == typeof(float)
+            || property.Metadata?.FindAnnotation("ValueComparer") is not null
+            || property.Metadata?.FindAnnotation("ValueComparerType") is not null
+            // A runtime model keeps no annotation: a text comparer is asked directly.
+            || (property.ClrType == typeof(string) && property.Metadata?.GetKeyValueComparer() is { } comparer
+                && (comparer.Equals("a", "A") || comparer.Equals("a", "a ")));
+    }
 
     private static bool TextIsExact(object? value, bool composite) => value switch
     {
