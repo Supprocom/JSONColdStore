@@ -501,6 +501,13 @@ internal sealed class JsonColdStoreEncryptionConversion
         foreach (var snapshot in Directory.EnumerateDirectories(snapshotsDirectory).Order(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (Path.GetFileName(snapshot).StartsWith(JsonColdStoreSnapshotStore.IncompletePrefix, StringComparison.Ordinal))
+            {
+                // Under the writer lock a leftover belongs to nobody, and it may hold the plain text.
+                JsonColdStoreSnapshotStore.DeleteSnapshotDirectoryIfSafe(snapshot);
+                continue;
+            }
+
             if (IsLink(snapshot))
                 continue;
 

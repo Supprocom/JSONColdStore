@@ -476,6 +476,9 @@ internal sealed class JsonColdStoreDiagnosticsStore
             var count = 0;
             foreach (var childDirectory in Directory.EnumerateDirectories(directory))
             {
+                if (Path.GetFileName(childDirectory).StartsWith(JsonColdStoreSnapshotStore.IncompletePrefix, StringComparison.Ordinal))
+                    continue;
+
                 if (JsonColdStoreDirectoryWalker.IsReparsePoint(childDirectory))
                 {
                     RecordSkippedUnsafePath(skippedUnsafePaths, childDirectory);
