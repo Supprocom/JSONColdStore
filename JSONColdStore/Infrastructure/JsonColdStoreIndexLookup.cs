@@ -65,6 +65,10 @@ internal static class JsonColdStoreIndexLookup
                 : null;
         }
 
+        // A key's text can't be empty or white space (saving such a key throws), so no record has it.
+        if (string.IsNullOrWhiteSpace(Convert.ToString(converted, CultureInfo.InvariantCulture)))
+            return new JsonColdStoreLookup(JsonColdStoreLookupKind.None, converted, ExactText: false);
+
         return Classify(converted) switch
         {
             TextKind.Exact => new JsonColdStoreLookup(JsonColdStoreLookupKind.Key, converted, ExactText: !IsNullText(converted)),
@@ -79,6 +83,34 @@ internal static class JsonColdStoreIndexLookup
     {
         var target = Nullable.GetUnderlyingType(propertyType) ?? propertyType;
         return value is not Enum && IsNumeric(value.GetType()) && (target.IsEnum || IsNumeric(target));
+    }
+
+    // For a primary key whose record name can't be built from the searched value: which names might be
+    // the searched value, by the value the name reads as. Null: no name tells, every record is read.
+    internal static Func<string, bool>? KeyNameMatcher(Type propertyType, object value)
+    {
+        if (!TryConvert(propertyType, value, out var converted))
+            return null;
+
+        switch (converted)
+        {
+            case decimal wanted:
+                return name => !decimal.TryParse(name, NumberStyles.Float, CultureInfo.InvariantCulture, out var read)
+                    || read == wanted;
+            case DateTimeOffset wanted:
+            {
+                // The name stops at whole seconds.
+                var seconds = wanted.UtcTicks - wanted.UtcTicks % TimeSpan.TicksPerSecond;
+                return name => !DateTimeOffset.TryParse(name, CultureInfo.InvariantCulture, DateTimeStyles.None, out var read)
+                    || read.UtcTicks == seconds;
+            }
+
+            case float or double when Convert.ToDouble(converted, CultureInfo.InvariantCulture) == 0:
+                return name => !double.TryParse(name, NumberStyles.Float, CultureInfo.InvariantCulture, out var read)
+                    || read == 0;
+            default:
+                return null;
+        }
     }
 
     internal static IReadOnlyList<JsonColdStoreRangeConstraint> EqualityRange(object value) =>

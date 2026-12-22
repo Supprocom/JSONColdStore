@@ -373,6 +373,69 @@ internal sealed class JsonColdStoreEntityRecordStore
         return keys;
     }
 
+    // A lookup by primary key where the record's name can't be built from the searched value (1.5m for a
+    // record named "1.50"): the names are read from the folder, each one that might be the searched
+    // value is read, and the filter decides. A name that can't be judged is a candidate.
+    internal async Task<IReadOnlyList<TEntity>> ReadEntitiesByKeyNameAsync<TEntity>(
+        Func<string, bool> mightMatch,
+        CancellationToken cancellationToken = default)
+        where TEntity : class
+    {
+        var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
+        var results = new List<TEntity>();
+        var foundIn = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var type in _modelDescriptor.TypesToRead(descriptor))
+        {
+            foreach (var (recordId, entity) in await ReadOwnEntitiesByKeyNameAsync(type, mightMatch, cancellationToken)
+                .ConfigureAwait(false))
+            {
+                // One key under two types of a hierarchy is never answered with one of them (see ReadEntityAsync).
+                if (foundIn.TryGetValue(recordId, out var first))
+                    throw KeyInTwoTypes(recordId, first, type.EntityName);
+
+                foundIn[recordId] = type.EntityName;
+                results.Add((TEntity)entity);
+            }
+        }
+
+        return results;
+    }
+
+    private async Task<List<(string RecordId, object Entity)>> ReadOwnEntitiesByKeyNameAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        Func<string, bool> mightMatch,
+        CancellationToken cancellationToken)
+    {
+        await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+        var results = new List<(string, object)>();
+        var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var recordId in _session.Records.ListRecordIds(descriptor.EntityName).ToList())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            seenRecordIds.Add(recordId);
+            if (!mightMatch(recordId))
+                continue;
+
+            var record = await _session.Records.ReadNamedRecordAsync(
+                descriptor.EntityName,
+                recordId,
+                cancellationToken);
+            if (DeserializeEntity(record, descriptor) is { } entity)
+                results.Add((recordId, entity));
+        }
+
+        await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(descriptor, cancellationToken))
+        {
+            if (seenRecordIds.Contains(legacyRecord.RecordId) || !mightMatch(legacyRecord.RecordId))
+                continue;
+
+            if (DeserializeEntity(legacyRecord.Payload, descriptor) is { } entity)
+                results.Add((legacyRecord.RecordId, entity));
+        }
+
+        return results;
+    }
+
     internal async Task<IReadOnlyList<TEntity>> ReadEntitiesByIndexAsync<TEntity>(
         string propertyName,
         object indexValue,
