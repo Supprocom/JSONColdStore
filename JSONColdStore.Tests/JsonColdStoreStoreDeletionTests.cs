@@ -190,13 +190,18 @@ public sealed class JsonColdStoreStoreDeletionTests
     private static string NewDirectory() =>
         Path.Combine(Path.GetTempPath(), "jsoncoldstore-tests", Guid.NewGuid().ToString("N"));
 
+    // With a key: a plain store that the key converted.
     private static async Task<NoteContext> SeededAsync(string root, bool withKey = false)
     {
+        await using (var plain = new NoteContext(root))
+        {
+            await plain.Database.EnsureCreatedAsync();
+            plain.Notes.Add(new Note { Id = "one", Text = "old" });
+            await plain.SaveChangesAsync();
+        }
+
         var context = new NoteContext(root, withKey);
-        await context.Database.EnsureCreatedAsync();
-        context.Notes.AddRange(
-            new Note { Id = "one", Text = "old" },
-            new Note { Id = "two", Text = "old" });
+        context.Notes.Add(new Note { Id = "two", Text = "old" });
         await context.SaveChangesAsync();
         context.ChangeTracker.Clear();
         return context;
