@@ -99,4 +99,21 @@ public sealed class JsonColdStoreEarlyStopTests
 
         public StopOwner? Owner { get; set; }
     }
+
+    private sealed class TempDir : IDisposable
+    {
+        public string Path { get; } = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(), "jcs-stop-" + Guid.NewGuid().ToString("N"));
+
+        public void Dispose()
+        {
+            try
+            {
+                Directory.Delete(Path, true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
 }
