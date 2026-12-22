@@ -454,6 +454,14 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
 
     internal bool ReadsBackExactly() => Properties.All(property => ReadsBackExactly(property.ClrType));
 
+    // A key of one integer or Guid always has a readable record name (digits, hyphen, lowercase hex).
+    internal bool NeverEncodedName =>
+        Properties.Count == 1
+        && (Nullable.GetUnderlyingType(Properties[0].ClrType) ?? Properties[0].ClrType) is var type
+        && (type == typeof(Guid) || type == typeof(byte) || type == typeof(sbyte) || type == typeof(short)
+            || type == typeof(ushort) || type == typeof(int) || type == typeof(uint) || type == typeof(long)
+            || type == typeof(ulong));
+
     private bool? _allPartsExact;
     private bool? _hasTextPart;
 

@@ -100,8 +100,9 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
         // Keys that may share a record name: refused before anything is written.
         var keyedOperations = JsonColdStoreKeyCheck.Collect(entries, modelDescriptor);
-        JsonColdStoreKeyCheck.ThrowIfNameIsShared(keyedOperations);
-        await JsonColdStoreKeyCheck.EnsureStoredKeysAsync(entityStore, keyedOperations, cancellationToken);
+        var checkedOperations = JsonColdStoreKeyCheck.Select(keyedOperations, () => entityStore.FolderIgnoresCase).ToList();
+        JsonColdStoreKeyCheck.ThrowIfNameIsShared(checkedOperations);
+        await JsonColdStoreKeyCheck.EnsureStoredKeysAsync(entityStore, checkedOperations, cancellationToken);
         EnsureInsertedKeysAreNew(pendingChanges, entityStore);
         await ValidatePendingUniqueIndexesAsync(
             pendingChanges,

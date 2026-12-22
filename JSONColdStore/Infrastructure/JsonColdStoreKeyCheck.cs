@@ -1,3 +1,4 @@
+using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Update;
 
@@ -59,11 +60,12 @@ internal static class JsonColdStoreKeyCheck
         IUpdateEntry? entry,
         JsonColdStoreKeyedKind kind)
     {
-        if (!descriptor.Key.CanNeedCheck)
+        if (!descriptor.Key.CanNeedCheck && descriptor.Key.NeverEncodedName)
             return null;
 
+        // A key with an encoded name is kept too: on a folder that ignores case it is checked (Select).
         var keyValues = descriptor.Key.GetKeyValues(entity, entry);
-        return descriptor.Key.NeedsCheck(keyValues)
+        return descriptor.Key.NeedsCheck(keyValues) || !JsonColdStoreNameEncoder.IsReadableRecordName(descriptor.Key.CreateRecordIdFromValues(keyValues))
             ? new JsonColdStoreKeyedOperation(
                 descriptor,
                 descriptor.Key.CreateRecordIdFromValues(keyValues),
@@ -71,6 +73,83 @@ internal static class JsonColdStoreKeyCheck
                 kind,
                 entry)
             : null;
+    }
+
+    private static readonly AsyncLocal<bool?> IgnoresCaseOverride = new();
+
+    /// <summary>Tests: this folder ignores case (or not) whatever its file system says.</summary>
+    internal static IDisposable PretendFolderIgnoresCase(bool ignoresCase = true)
+    {
+        IgnoresCaseOverride.Value = ignoresCase;
+        return new Reset();
+    }
+
+    private sealed class Reset : IDisposable
+    {
+        public void Dispose() => IgnoresCaseOverride.Value = null;
+    }
+
+    // Whether the store's folder ignores case: _store.json (which a writer session has made) also exists
+    // as _STORE.JSON. Asked of the folder itself, one File.Exists, no file of its own.
+    internal static bool FolderIgnoresCase(JsonColdStoreOptions options)
+    {
+        if (IgnoresCaseOverride.Value is { } pretended)
+            return pretended;
+
+        var store = Path.Combine(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName);
+        return File.Exists(store)
+            && File.Exists(Path.Combine(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName.ToUpperInvariant()));
+    }
+
+    // The operations whose key goes through the check: a key that may share its record name, and on a
+    // folder that ignores case every key with an encoded name (base64 is case-sensitive).
+    internal static IEnumerable<JsonColdStoreKeyedOperation> Select(
+        IEnumerable<JsonColdStoreKeyedOperation> operations,
+        Func<bool> ignoresCase) =>
+        operations.Where(operation =>
+            operation.Descriptor.Key.NeedsCheck(operation.KeyValues)
+            || (!JsonColdStoreNameEncoder.IsReadableRecordName(operation.RecordId) && ignoresCase()));
+
+    // Two paths of one save that differ only in case are one file on a folder that ignores case.
+    // Every name the store forms is ASCII (A-Z a-z 0-9 - _ .), so OrdinalIgnoreCase is the file system's rule.
+    internal static void ThrowIfPathsDifferOnlyInCase(IReadOnlyList<JsonColdStoreJournalPlannedFile> files)
+    {
+        var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in files)
+        {
+            var path = string.Join('/', file.Target);
+            if (!seen.TryGetValue(path, out var other))
+            {
+                seen[path] = path;
+                continue;
+            }
+
+            if (string.Equals(other, path, StringComparison.Ordinal))
+                continue;
+
+            throw new DbUpdateException(
+                $"The JSONColdStore folder ignores case, so {Describe(other)} and {Describe(path)} "
+                + "would share one file. Nothing was saved.");
+        }
+    }
+
+    private static string Describe(string path)
+    {
+        var segments = path.Split('/');
+        if (segments.Length == 4 && segments[0] == "entities" && segments[2] == "records")
+        {
+            var stem = Path.GetFileNameWithoutExtension(segments[3]);
+            try
+            {
+                return $"the record with key \"{JsonColdStoreNameEncoder.DecodeRecordName(stem).Replace("\u001F", "\\u001F", StringComparison.Ordinal)}\"";
+            }
+            catch (Exception exception) when (exception is InvalidDataException or ArgumentException or FormatException)
+            {
+                return "the file " + path;
+            }
+        }
+
+        return "the file " + path;
     }
 
     internal static JsonColdStoreKeyedOperation? FromOperation(JsonColdStoreTransactionalOperation operation) =>

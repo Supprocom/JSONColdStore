@@ -61,8 +61,19 @@ internal sealed class JsonColdStoreEntityRecordStore
     }
 
     /// <summary>Applies everything staged so far as one journal entry.</summary>
-    internal Task CommitAsync(CancellationToken cancellationToken = default) =>
-        _session.Records.Journal.CommitAsync(_batch, cancellationToken);
+    internal Task CommitAsync(CancellationToken cancellationToken = default)
+    {
+        // Before anything is written: paths that differ only in case are one file on a folder that ignores case.
+        if (!_batch.IsEmpty && FolderIgnoresCase)
+            JsonColdStoreKeyCheck.ThrowIfPathsDifferOnlyInCase(_batch.Files);
+
+        return _session.Records.Journal.CommitAsync(_batch, cancellationToken);
+    }
+
+    private bool? _folderIgnoresCase;
+
+    /// <summary>Asked once per store instance, and only when a key with an encoded name needs it.</summary>
+    internal bool FolderIgnoresCase => _folderIgnoresCase ??= JsonColdStoreKeyCheck.FolderIgnoresCase(_session.Options);
 
     /// <summary>The stored SHA-256 of a record's file bytes, or null when none is stored.</summary>
     internal Task<string?> ReadRecordHashAsync(
@@ -274,7 +285,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         var keyValues = descriptor.Key.ToKeyValues(keyValue);
         var recordId = descriptor.Key.CreateRecordIdFromValues(keyValues);
         // A key that may share its record name with another key is found only when the file holds that key.
-        var mustHoldKey = descriptor.Key.NeedsCheck(keyValues);
+        var mustHoldKey = descriptor.Key.NeedsCheck(keyValues)
+            || (!descriptor.Key.NeverEncodedName && !JsonColdStoreNameEncoder.IsReadableRecordName(recordId) && FolderIgnoresCase);
         if (_session.Records.RecordExists(descriptor.EntityName, recordId))
         {
             var record = await _session.Records.ReadNamedRecordAsync(

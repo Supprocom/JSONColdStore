@@ -348,7 +348,9 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         // Under the writer lock: a file that holds another key is never written over or deleted.
         await JsonColdStoreKeyCheck.EnsureStoredKeysAsync(
             entityStore,
-            operations.Select(JsonColdStoreKeyCheck.FromOperation).OfType<JsonColdStoreKeyedOperation>(),
+            JsonColdStoreKeyCheck.Select(
+                operations.Select(JsonColdStoreKeyCheck.FromOperation).OfType<JsonColdStoreKeyedOperation>(),
+                () => entityStore.FolderIgnoresCase),
             cancellationToken).ConfigureAwait(false);
 
         EnsureNoDuplicateUniqueIndexValues(writes);
