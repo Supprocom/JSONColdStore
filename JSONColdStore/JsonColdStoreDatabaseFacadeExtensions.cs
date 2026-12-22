@@ -32,7 +32,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             cancellationToken);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(context.Model));
+            JsonColdStoreModelDescriptor.Create(context));
 
         return await entityStore.ReadEntityAsync<TEntity>(keyValue, cancellationToken);
     }
@@ -58,7 +58,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             cancellationToken);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(context.Model));
+            JsonColdStoreModelDescriptor.Create(context));
         var results = new List<TEntity>();
 
         await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(cancellationToken))
@@ -92,7 +92,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             cancellationToken);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(context.Model));
+            JsonColdStoreModelDescriptor.Create(context));
 
         return await entityStore.ReadEntitiesByIndexAsync<TEntity>(
             propertyName,
@@ -120,10 +120,10 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context.Model)));
+                JsonColdStoreModelDescriptor.Create(context)));
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(context.Model));
+            JsonColdStoreModelDescriptor.Create(context));
 
         return await entityStore.RebuildIndexesAsync<TEntity>(cancellationToken);
     }
@@ -147,10 +147,10 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context.Model)));
+                JsonColdStoreModelDescriptor.Create(context)));
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(context.Model));
+            JsonColdStoreModelDescriptor.Create(context));
 
         return await entityStore.RebuildIndexesAsync(cancellationToken);
     }
@@ -182,7 +182,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             cancellationToken);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(context.Model));
+            JsonColdStoreModelDescriptor.Create(context));
 
         var result = await entityStore.VerifyEntitiesAsync(cancellationToken);
         return new JsonColdStoreVerificationResult(
@@ -219,11 +219,11 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context.Model)));
+                JsonColdStoreModelDescriptor.Create(context)));
 
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(context.Model));
+            JsonColdStoreModelDescriptor.Create(context));
         var result = await session.Records.RepairAllRecordsAsync(cancellationToken);
         var rebuiltIndexRecordCount = result.QuarantinedRecords > 0
             ? await entityStore.RebuildIndexesAsync(cancellationToken)
@@ -254,7 +254,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context.Model)));
+                JsonColdStoreModelDescriptor.Create(context)));
         var snapshots = new JsonColdStoreSnapshotStore(session.Options);
         return await snapshots.CreateSnapshotAsync(cancellationToken);
     }
@@ -274,7 +274,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
         var diagnostics = new JsonColdStoreDiagnosticsStore(
             storeOptions,
-            JsonColdStoreModelDescriptor.Create(context.Model));
+            JsonColdStoreModelDescriptor.Create(context));
 
         return diagnostics.ReadAsync(cancellationToken);
     }

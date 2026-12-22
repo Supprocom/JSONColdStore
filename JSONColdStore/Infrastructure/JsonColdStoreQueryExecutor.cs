@@ -245,7 +245,7 @@ internal static class JsonColdStoreQueryExecutor
                 acquireWriterLock: false,
                 cancellationToken)
             .ConfigureAwait(false);
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context.Model);
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
         var candidates = await ReadCandidatesAsync<TEntity>(
@@ -366,9 +366,9 @@ internal static class JsonColdStoreQueryExecutor
                 acquireWriterLock: true,
                 cancellationToken,
                 legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                    JsonColdStoreModelDescriptor.Create(queryContext.Context.Model)))
+                    JsonColdStoreModelDescriptor.Create(queryContext.Context)))
             .ConfigureAwait(false);
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context.Model);
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
         var candidates = await ReadCandidatesAsync<TEntity>(

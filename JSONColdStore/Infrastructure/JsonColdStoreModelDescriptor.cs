@@ -10,12 +10,22 @@ namespace JSONColdStore.Infrastructure;
 
 internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreEntityDescriptor> Entities)
 {
+    /// <summary>
+    /// The descriptor of a context's model. Every save, query and library call builds this first, so a model
+    /// that is refused is refused here each time. A model without a context is not checked: it may not have
+    /// the type mappings the check reads.
+    /// </summary>
+    internal static JsonColdStoreModelDescriptor Create(DbContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+
+        JsonColdStoreConverterCheck.CheckOnce(context.Model);
+        return Create(context.Model);
+    }
+
     internal static JsonColdStoreModelDescriptor Create(IModel model)
     {
         ArgumentNullException.ThrowIfNull(model);
-
-        // Every save, query and library call builds this first. A refused model is refused here each time.
-        JsonColdStoreConverterCheck.CheckOnce(model);
 
         var entities = model.GetEntityTypes()
             .OrderBy(entityType => entityType.Name, StringComparer.Ordinal)
