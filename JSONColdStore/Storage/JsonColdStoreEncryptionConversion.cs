@@ -96,8 +96,9 @@ internal sealed class JsonColdStoreEncryptionConversion
         foreach (var path in EnumerateCheckedFiles(root))
         {
             // Only the start of a file that may be a plain record: the header says whether it is worth reading.
-            await using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            try
             {
+                await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 var header = new byte[64];
                 var read = await stream.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false, cancellationToken)
                     .ConfigureAwait(false);
@@ -115,6 +116,12 @@ internal sealed class JsonColdStoreEncryptionConversion
 
                     continue;
                 }
+            }
+            catch (UnauthorizedAccessException) when (options.Integrity.Key is null)
+            {
+                // Without a key to compare there is only the header to see. The conversion reads every file
+                // and reports the one it can't read.
+                continue;
             }
 
             var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(options, path, cancellationToken).ConfigureAwait(false);

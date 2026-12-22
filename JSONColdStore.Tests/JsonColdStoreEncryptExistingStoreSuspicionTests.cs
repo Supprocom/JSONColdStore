@@ -684,6 +684,13 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
 
         WriteFile(directory, $"_transactions/pending/{id}.json", JsonSerializer.Serialize(manifest));
 
+        // The first start sets it aside and says so, as for any save whose description is damaged.
+        await using (var context = new T.StoreContext(directory, configure))
+        {
+            context.Customers.Add(T.NewCustomer(3));
+            await Assert.ThrowsAsync<InvalidDataException>(() => context.SaveChangesAsync());
+        }
+
         await using (var context = new T.StoreContext(directory, configure))
         {
             context.Customers.Add(T.NewCustomer(3));
