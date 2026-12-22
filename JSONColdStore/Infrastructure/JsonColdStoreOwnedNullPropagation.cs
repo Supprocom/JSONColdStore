@@ -177,7 +177,6 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
     protected override Expression VisitMethodCall(MethodCallExpression node)
     {
         var target = node.Object is null ? null : Visit(node.Object);
-        var parameters = node.Method.GetParameters();
         var arguments = node.Arguments.Select(argument => Visit(argument)!).ToArray();
         var isEnumerable = target is null
             && node.Method.DeclaringType == typeof(Enumerable)
