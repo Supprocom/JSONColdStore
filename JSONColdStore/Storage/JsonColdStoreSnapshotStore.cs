@@ -51,7 +51,7 @@ internal sealed class JsonColdStoreSnapshotStore
                     snapshotDirectory,
                     targetSegments);
 
-                CreateSafeSnapshotTargetDirectory(snapshotDirectory, targetSegments);
+                JsonColdStoreSafeFiles.CreateFolder(_options.DatabaseDirectory, Path.GetDirectoryName(targetPath)!);
                 await CopyFileAsync(sourceFile, targetPath, cancellationToken).ConfigureAwait(false);
                 copiedFiles++;
             }
@@ -74,23 +74,8 @@ internal sealed class JsonColdStoreSnapshotStore
         string targetPath,
         CancellationToken cancellationToken)
     {
-        if (JsonColdStoreDirectoryWalker.IsReparsePoint(sourcePath))
-            throw new JsonColdStoreUnsafePathException("The snapshot source file cannot be a reparse point.");
-
-        await using var source = new FileStream(
-            sourcePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            bufferSize: 81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await using var target = new FileStream(
-            targetPath,
-            FileMode.CreateNew,
-            FileAccess.Write,
-            FileShare.None,
-            bufferSize: 81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await using var source = JsonColdStoreSafeFiles.OpenRead(_options.DatabaseDirectory, sourcePath);
+        await using var target = JsonColdStoreSafeFiles.CreateNew(_options.DatabaseDirectory, targetPath);
 
         await source.CopyToAsync(target, cancellationToken).ConfigureAwait(false);
         if (_options.FsyncOnWrite)
@@ -118,12 +103,12 @@ internal sealed class JsonColdStoreSnapshotStore
         return deleted;
     }
 
-    private static void DeleteIncompleteSnapshot(string snapshotDirectory)
+    private void DeleteIncompleteSnapshot(string snapshotDirectory)
     {
         DeleteSnapshotDirectoryIfSafe(snapshotDirectory);
     }
 
-    private static bool DeleteSnapshotDirectoryIfSafe(string snapshotDirectory)
+    private bool DeleteSnapshotDirectoryIfSafe(string snapshotDirectory)
     {
         try
         {
@@ -131,7 +116,7 @@ internal sealed class JsonColdStoreSnapshotStore
                 && !JsonColdStoreDirectoryWalker.IsReparsePoint(snapshotDirectory))
             {
                 JsonColdStoreDirectoryGuard.ThrowIfContainsReparsePoint(snapshotDirectory);
-                Directory.Delete(snapshotDirectory, recursive: true);
+                JsonColdStoreSafeFiles.DeleteFolder(_options.DatabaseDirectory, snapshotDirectory, recursive: true);
                 return true;
             }
         }
@@ -181,20 +166,5 @@ internal sealed class JsonColdStoreSnapshotStore
         var name = Path.GetFileName(directory);
         return string.Equals(name, SnapshotDirectoryName, StringComparison.Ordinal)
             || string.Equals(name, LockDirectoryName, StringComparison.Ordinal);
-    }
-
-    private static void CreateSafeSnapshotTargetDirectory(
-        string snapshotDirectory,
-        IReadOnlyList<string> targetSegments)
-    {
-        if (targetSegments.Count <= 1)
-        {
-            JsonColdStoreDirectoryGuard.CreateDirectory(snapshotDirectory);
-            return;
-        }
-
-        JsonColdStoreDirectoryGuard.CreateDirectory(
-            snapshotDirectory,
-            [.. targetSegments.Take(targetSegments.Count - 1)]);
     }
 }

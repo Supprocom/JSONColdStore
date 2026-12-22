@@ -888,7 +888,7 @@ internal sealed class JsonColdStoreRecordStore
                         _ =>
                         {
                             DeleteStagedIfExists(manifest);
-                            File.Delete(manifestPath);
+                            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, manifestPath);
                             return Task.CompletedTask;
                         },
                         cancellationToken);
@@ -907,7 +907,7 @@ internal sealed class JsonColdStoreRecordStore
                         _ =>
                         {
                             PublishStagedWrite(manifest);
-                            File.Delete(manifestPath);
+                            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, manifestPath);
                             return Task.CompletedTask;
                         },
                         cancellationToken);
@@ -1051,9 +1051,11 @@ internal sealed class JsonColdStoreRecordStore
             JsonColdStoreFileGuard.ThrowIfReparsePoint(kept, "The failed manifest target cannot be a reparse point.");
             if (!Directory.Exists(kept))
             {
-                Directory.Move(
+                JsonColdStoreSafeFiles.Move(
+                    _options.DatabaseDirectory,
                     JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "_transactions", "staged", id),
-                    kept);
+                    kept,
+                    overwrite: false);
             }
         }
 
@@ -1078,16 +1080,18 @@ internal sealed class JsonColdStoreRecordStore
         // The staged payload is moved beside the manifest: left in staged/, the cleanup would delete it.
         if (manifest.StagedPathSegments is { } staged && !HasNameTooLong(staged))
         {
-            JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, staged);
             var stagedPath = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. staged]);
-            JsonColdStoreFileGuard.ThrowIfReparsePoint(stagedPath, "The staged payload cannot be a reparse point.");
             if (File.Exists(stagedPath))
             {
                 var failedDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
                     _options.DatabaseDirectory,
                     "_transactions",
                     "failed");
-                File.Move(stagedPath, Path.Combine(failedDirectory, Path.GetFileName(stagedPath)), overwrite: true);
+                JsonColdStoreSafeFiles.Move(
+                    _options.DatabaseDirectory,
+                    stagedPath,
+                    Path.Combine(failedDirectory, Path.GetFileName(stagedPath)),
+                    overwrite: true);
             }
         }
 
@@ -1148,7 +1152,7 @@ internal sealed class JsonColdStoreRecordStore
             if (JsonColdStoreDirectoryWalker.IsReparsePoint(stagedPath))
                 continue;
 
-            File.Delete(stagedPath);
+            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, stagedPath);
             deleted++;
         }
 
@@ -1162,7 +1166,7 @@ internal sealed class JsonColdStoreRecordStore
                 continue;
             }
 
-            Directory.Delete(directory, recursive: true);
+            JsonColdStoreSafeFiles.DeleteFolder(_options.DatabaseDirectory, directory, recursive: true);
             deleted++;
         }
 
@@ -1192,17 +1196,8 @@ internal sealed class JsonColdStoreRecordStore
             _options.DatabaseDirectory,
             [.. manifest.TargetPathSegments]);
 
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            stagedPath,
-            "The staged payload cannot be a reparse point.");
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            targetPath,
-            "The target record cannot be a reparse point.");
-        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.StagedPathSegments);
-        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.TargetPathSegments);
-
         CreateSafeTargetDirectory(manifest.TargetPathSegments);
-        File.Move(stagedPath, targetPath, overwrite: true);
+        JsonColdStoreSafeFiles.Move(_options.DatabaseDirectory, stagedPath, targetPath, overwrite: true);
     }
 
     private void DeleteStagedIfExists(JsonColdStoreWriteManifest manifest)
@@ -1390,7 +1385,7 @@ internal sealed class JsonColdStoreRecordStore
             failedPath,
             "The failed manifest target cannot be a reparse point.");
         KeepStagedPayload(manifestPath, failedDirectory);
-        File.Move(manifestPath, failedPath, overwrite: true);
+        JsonColdStoreSafeFiles.Move(_options.DatabaseDirectory, manifestPath, failedPath, overwrite: true);
     }
 
     // The staged payload has the manifest's name. Left in staged/ without its manifest, the cleanup would delete it,
@@ -1407,7 +1402,7 @@ internal sealed class JsonColdStoreRecordStore
             "staged",
             name);
         if (File.Exists(stagedPath) && !JsonColdStoreDirectoryWalker.IsReparsePoint(stagedPath))
-            File.Move(stagedPath, Path.Combine(failedDirectory, name), overwrite: true);
+            JsonColdStoreSafeFiles.Move(_options.DatabaseDirectory, stagedPath, Path.Combine(failedDirectory, name), overwrite: true);
     }
 
     private void QuarantineRecordPath(string recordPath, bool keepOriginal = false)
@@ -1418,11 +1413,6 @@ internal sealed class JsonColdStoreRecordStore
         if (!File.Exists(recordPath))
             return;
 
-        // Only a file of the store is moved, never one behind a link.
-        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(
-            _options.DatabaseDirectory,
-            Path.GetRelativePath(_options.DatabaseDirectory, recordPath).Split(Path.DirectorySeparatorChar));
-
         var quarantineDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
             _options.DatabaseDirectory,
             "_quarantine",
@@ -1430,14 +1420,20 @@ internal sealed class JsonColdStoreRecordStore
 
         var quarantinedAt = DateTimeOffset.UtcNow;
         var quarantinePath = GetQuarantinePath(quarantineDirectory, recordPath, quarantinedAt);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            quarantinePath,
-            "The quarantine target cannot be a reparse point.");
+        // Only a file of the store is moved or copied, never one behind a link.
+        var root = _options.DatabaseDirectory;
         if (keepOriginal)
-            File.Copy(recordPath, quarantinePath, overwrite: false);
+        {
+            using var source = JsonColdStoreSafeFiles.OpenRead(root, recordPath);
+            using var copy = JsonColdStoreSafeFiles.CreateNew(root, quarantinePath);
+            source.CopyTo(copy);
+        }
         else
-            File.Move(recordPath, quarantinePath, overwrite: false);
-        File.SetLastWriteTimeUtc(quarantinePath, quarantinedAt.UtcDateTime);
+        {
+            JsonColdStoreSafeFiles.Move(root, recordPath, quarantinePath, overwrite: false);
+        }
+
+        JsonColdStoreSafeFiles.SetLastWriteTimeUtc(root, quarantinePath, quarantinedAt.UtcDateTime);
         PruneExpiredQuarantineFiles(quarantineDirectory);
     }
 
@@ -1457,11 +1453,12 @@ internal sealed class JsonColdStoreRecordStore
 
         // Written before the file is moved, so that there is never a kept file without its name.
         var notePath = Path.Combine(quarantineDirectory, shortName + QuarantineNoteExtension);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(notePath, "The quarantine target cannot be a reparse point.");
-        File.WriteAllText(
+        JsonColdStoreAtomicFileWriter.Replace(
+            _options.DatabaseDirectory,
             notePath,
-            Path.GetRelativePath(Path.GetFullPath(_options.DatabaseDirectory), recordPath)
-                .Replace(Path.DirectorySeparatorChar, '/'));
+            System.Text.Encoding.UTF8.GetBytes(
+                Path.GetRelativePath(Path.GetFullPath(_options.DatabaseDirectory), recordPath)
+                    .Replace(Path.DirectorySeparatorChar, '/')));
         return Path.Combine(quarantineDirectory, shortName + Path.GetExtension(fileName));
     }
 
@@ -1475,13 +1472,10 @@ internal sealed class JsonColdStoreRecordStore
         {
             try
             {
-                if (JsonColdStoreDirectoryWalker.IsReparsePoint(file))
-                    continue;
-
-                if (File.GetLastWriteTimeUtc(file) < cutoff)
+                if (JsonColdStoreSafeFiles.GetLastWriteTimeUtc(_options.DatabaseDirectory, file) < cutoff)
                 {
-                    File.Delete(file);
-                    File.Delete(Path.ChangeExtension(file, QuarantineNoteExtension));
+                    JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, file);
+                    JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, Path.ChangeExtension(file, QuarantineNoteExtension));
                 }
             }
             catch (IOException)
@@ -1493,14 +1487,10 @@ internal sealed class JsonColdStoreRecordStore
         }
     }
 
-    private static void DeleteFileIfExists(string path)
+    private void DeleteFileIfExists(string path)
     {
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            path,
-            "The JSONColdStore delete target cannot be a reparse point.");
-
-        if (File.Exists(path))
-            File.Delete(path);
+        if (!JsonColdStoreFileSystem.DirectoryExists(path))
+            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, path);
     }
 }
 

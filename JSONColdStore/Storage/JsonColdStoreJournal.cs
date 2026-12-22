@@ -593,7 +593,7 @@ internal sealed class JsonColdStoreJournal
             string? expected;
             try
             {
-                var bytes = JsonColdStoreFileReader.ReadAllBytesShared(hashesPath);
+                var bytes = JsonColdStoreSafeFiles.ReadAllBytes(_options.DatabaseDirectory, hashesPath);
                 // A hashes.json step that is gone leaves the old file, which a conversion under way may still have plain.
                 if (hashesLook.State != PublishState.Missing)
                     JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "hash", hashesPath);
@@ -650,8 +650,8 @@ internal sealed class JsonColdStoreJournal
         Missing,
     }
 
-    private static string Sha256Of(string path) =>
-        Convert.ToHexStringLower(SHA256.HashData(JsonColdStoreFileReader.ReadAllBytesShared(path)));
+    private string Sha256Of(string path) =>
+        Convert.ToHexStringLower(SHA256.HashData(JsonColdStoreSafeFiles.ReadAllBytes(_options.DatabaseDirectory, path)));
 
     private void ApplyOperation(JsonColdStoreJournalOperation operation)
     {
@@ -667,13 +667,6 @@ internal sealed class JsonColdStoreJournal
                 var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
                     _options.DatabaseDirectory,
                     [.. operation.Target]);
-                JsonColdStoreFileGuard.ThrowIfReparsePoint(
-                    stagedPath,
-                    "The staged payload cannot be a reparse point.");
-                JsonColdStoreFileGuard.ThrowIfReparsePoint(
-                    targetPath,
-                    "The target record cannot be a reparse point.");
-
                 // A staged file that is really missing was already moved by an earlier replay, which is only so when
                 // the target holds what the save meant to write (the manifest's sha256; a manifest of 0.2.0 has none,
                 // and then a target that is there counts). With the content gone the save is not in place: the manifest
@@ -681,6 +674,10 @@ internal sealed class JsonColdStoreJournal
                 // and the manifest stays for the next access.
                 if (!JsonColdStoreFileSystem.FileExists(stagedPath))
                 {
+                    // The target isn't opened on this path when the manifest has no checksum.
+                    JsonColdStoreFileGuard.ThrowIfReparsePoint(
+                        targetPath,
+                        "The target record cannot be a reparse point.");
                     if (!JsonColdStoreFileSystem.FileExists(targetPath))
                     {
                         throw new InvalidDataException(
@@ -700,7 +697,7 @@ internal sealed class JsonColdStoreJournal
                 _ = JsonColdStoreDirectoryGuard.CreateDirectory(
                     _options.DatabaseDirectory,
                     [.. operation.Target.Take(operation.Target.Length - 1)]);
-                File.Move(stagedPath, targetPath, overwrite: true);
+                JsonColdStoreSafeFiles.Move(_options.DatabaseDirectory, stagedPath, targetPath, overwrite: true);
                 break;
 
             case DeleteAction:
@@ -715,11 +712,8 @@ internal sealed class JsonColdStoreJournal
     private void DeleteFile(IReadOnlyList<string> segments)
     {
         var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. segments]);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            path,
-            "The JSONColdStore delete target cannot be a reparse point.");
-        if (JsonColdStoreFileSystem.FileExists(path))
-            File.Delete(path);
+        if (!JsonColdStoreFileSystem.DirectoryExists(path))
+            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, path);
     }
 
     private void TryDeleteStagedDirectory(Guid journalId)
@@ -731,11 +725,8 @@ internal sealed class JsonColdStoreJournal
                 "_transactions",
                 "staged",
                 journalId.ToString("N"));
-            JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(
-                _options.DatabaseDirectory,
-                ["_transactions", "staged", journalId.ToString("N")]);
-            if (JsonColdStoreFileSystem.DirectoryExists(directory) && !JsonColdStoreFileSystem.IsReparsePoint(directory))
-                Directory.Delete(directory, recursive: true);
+            if (JsonColdStoreFileSystem.DirectoryExists(directory))
+                JsonColdStoreSafeFiles.DeleteFolder(_options.DatabaseDirectory, directory, recursive: true);
         }
         catch (IOException)
         {

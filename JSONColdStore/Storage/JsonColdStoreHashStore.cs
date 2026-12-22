@@ -124,9 +124,6 @@ internal sealed class JsonColdStoreHashStore
         else
         {
             var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. segments]);
-            JsonColdStoreFileGuard.ThrowIfReparsePoint(
-                path,
-                "The JSONColdStore hash document cannot be a reparse point.");
             var checkedBytes = JsonColdStoreHeads.Applies(_options)
                 ? JsonColdStoreHeads.ReadChecked(_options, segments)
                 : null;

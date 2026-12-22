@@ -97,9 +97,13 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             writerLock.Dispose();
         }
 
-        RemoveIfEmpty(Path.Combine(databaseDirectory, JsonColdStoreDatabaseLock.LockDirectoryName));
+        RemoveIfEmpty(() => JsonColdStoreSafeFiles.DeleteFolder(
+            databaseDirectory,
+            Path.Combine(databaseDirectory, JsonColdStoreDatabaseLock.LockDirectoryName),
+            recursive: false));
+        // The store's own folder is not inside itself: it is removed by its path, and only when it is empty.
         if (deleted)
-            RemoveIfEmpty(databaseDirectory);
+            RemoveIfEmpty(() => Directory.Delete(databaseDirectory));
 
         return deleted;
     }
@@ -130,20 +134,20 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             }
 
             if (JsonColdStoreFileSystem.DirectoryExists(entry))
-                Directory.Delete(entry, recursive: true);
+                JsonColdStoreSafeFiles.DeleteFolder(databaseDirectory, entry, recursive: true);
             else
-                File.Delete(entry);
+                JsonColdStoreSafeFiles.DeleteFile(databaseDirectory, entry);
         }
 
-        File.Delete(storeFilePath);
+        JsonColdStoreSafeFiles.DeleteFile(databaseDirectory, storeFilePath);
     }
 
     // Another process may have started a new store here since the lock was released: its files stay.
-    private static void RemoveIfEmpty(string directory)
+    private static void RemoveIfEmpty(Action remove)
     {
         try
         {
-            Directory.Delete(directory);
+            remove();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

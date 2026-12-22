@@ -61,7 +61,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (Compared)
         {
             ThrowIfNotAsListed(
-                GetLegacyEntityDirectoryName(descriptor), recordId, path, JsonColdStoreFileReader.ReadAllBytesShared(path));
+                GetLegacyEntityDirectoryName(descriptor), recordId, path, JsonColdStoreSafeFiles.ReadAllBytes(_options.DatabaseDirectory, path));
         }
 
         return path;
@@ -243,16 +243,9 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (!JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
             return;
 
-        ThrowIfExistingLegacyDirectoryIsReparsePoint(
-            GetEntityDirectory(descriptor),
-            "The legacy entity directory cannot be a reparse point.");
-
         var recordPath = GetRecordPath(descriptor, recordId);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            recordPath,
-            "The legacy record delete target cannot be a reparse point.");
         if (File.Exists(recordPath))
-            File.Delete(recordPath);
+            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, recordPath);
     }
 
     /// <summary>Stages the removal of the record's old-layout file, with its line in the list, when it has one.</summary>
@@ -351,16 +344,9 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (!descriptor.IsSharedType)
             return;
 
-        ThrowIfExistingLegacyDirectoryIsReparsePoint(
-            GetSharedRowsDirectory(descriptor),
-            "The legacy shared rows directory cannot be a reparse point.");
-
         var rowsPath = GetSharedRowsPath(descriptor);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            rowsPath,
-            "The legacy shared rows delete target cannot be a reparse point.");
         if (File.Exists(rowsPath))
-            File.Delete(rowsPath);
+            JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, rowsPath);
     }
 
     private static Dictionary<string, object?> CreateSharedRowEntity(

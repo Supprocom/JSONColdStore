@@ -122,7 +122,7 @@ internal static class JsonColdStoreHeads
     internal static byte[]? ReadChecked(JsonColdStoreOptions options, string[] segments)
     {
         var path = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, segments);
-        var bytes = ReadIfExists(path);
+        var bytes = ReadIfExists(options.DatabaseDirectory, path);
         var expected = Load(options).Files.GetValueOrDefault(string.Join('/', segments));
         if (string.Equals(Hash(bytes), expected, StringComparison.Ordinal))
             return bytes;
@@ -190,11 +190,8 @@ internal static class JsonColdStoreHeads
             : DecodeHashes(options, segments, bytes);
     }
 
-    internal static byte[]? ReadIfExists(string path)
-    {
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(path, "The JSONColdStore file cannot be a reparse point.");
-        return JsonColdStoreFileSystem.FileExists(path) ? JsonColdStoreFileReader.ReadAllBytesShared(path) : null;
-    }
+    internal static byte[]? ReadIfExists(string root, string path) =>
+        JsonColdStoreFileSystem.FileExists(path) ? JsonColdStoreSafeFiles.ReadAllBytes(root, path) : null;
 
     // A read that runs beside a writer is repeated as a whole by ReadConsistentAsync, so nothing waits here.
     internal static InvalidDataException Changed(JsonColdStoreOptions options, string path) => new(
@@ -228,7 +225,7 @@ internal static class JsonColdStoreHeads
             foreach (var (recordId, file) in RecordFiles(options, entity, names, findIds))
             {
                 if (recordId is not null)
-                    hashes[recordId] = Hash(ReadIfExists(file))!;
+                    hashes[recordId] = Hash(ReadIfExists(options.DatabaseDirectory, file))!;
                 // A record whose long name can't be named would drop out of the list.
                 else if (names.Sealed && JsonColdStoreSealedNames.IsLong(Path.GetFileNameWithoutExtension(file)))
                     unnamed.Add(file);
@@ -240,7 +237,7 @@ internal static class JsonColdStoreHeads
             Set(heads, hashesPath, content);
 
             foreach (var index in IndexFiles(entity))
-                Set(heads, ["entities", segment, "indexes", Path.GetFileName(index)], ReadIfExists(index));
+                Set(heads, ["entities", segment, "indexes", Path.GetFileName(index)], ReadIfExists(options.DatabaseDirectory, index));
         }
 
         foreach (var folder in oldFolders ?? [])
@@ -250,7 +247,7 @@ internal static class JsonColdStoreHeads
             foreach (var (recordId, file) in JsonColdStoreOldLayout.Files(options, folder, names, findIds))
             {
                 // Without an id, or a second file of one record.
-                if (recordId is null || !hashes.TryAdd(recordId, Hash(ReadIfExists(file))!))
+                if (recordId is null || !hashes.TryAdd(recordId, Hash(ReadIfExists(options.DatabaseDirectory, file))!))
                     unnamed.Add(file);
             }
 
@@ -276,11 +273,11 @@ internal static class JsonColdStoreHeads
         {
             var listPath = JsonColdStoreOldLayout.Segments(folder);
             if (!batch.TryGet(listPath, out _))
-                Set(heads, listPath, ReadIfExists(JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, listPath)));
+                Set(heads, listPath, ReadIfExists(options.DatabaseDirectory, JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, listPath)));
         }
 
-        Set(heads, ["_model.json"], ReadIfExists(ModelPath(options)));
-        Set(heads, JsonColdStoreCounters.Segments, ReadIfExists(CountersPath(options)));
+        Set(heads, ["_model.json"], ReadIfExists(options.DatabaseDirectory, ModelPath(options)));
+        Set(heads, JsonColdStoreCounters.Segments, ReadIfExists(options.DatabaseDirectory, CountersPath(options)));
         batch.Stage([FileName], Encode(options, heads));
         await CommitAsync(options, protectManifests, batch, cancellationToken).ConfigureAwait(false);
     }
@@ -358,7 +355,7 @@ internal static class JsonColdStoreHeads
         try
         {
             record = JsonColdStorePayloadCodec.Decode(
-                ReadIfExists(file),
+                ReadIfExists(options.DatabaseDirectory, file),
                 options,
                 JsonColdStoreFilePath.In(options.DatabaseDirectory, file));
         }
@@ -378,7 +375,7 @@ internal static class JsonColdStoreHeads
         try
         {
             _ = JsonColdStorePayloadCodec.Decode(
-                ReadIfExists(path),
+                ReadIfExists(options.DatabaseDirectory, path),
                 options,
                 JsonColdStoreFilePath.In(options.DatabaseDirectory, path));
             return true;
@@ -426,7 +423,7 @@ internal static class JsonColdStoreHeads
             Dictionary<string, string> saved;
             try
             {
-                var bytes = ReadIfExists(PathOf(string.Join('/', hashesPath)));
+                var bytes = ReadIfExists(options.DatabaseDirectory, PathOf(string.Join('/', hashesPath)));
                 if (bytes is null)
                     continue;
 
@@ -448,7 +445,7 @@ internal static class JsonColdStoreHeads
 
                 if (!saved.Remove(recordId, out var expected))
                     taken.Added.Add(file);
-                else if (!string.Equals(Hash(ReadIfExists(file)), expected, StringComparison.OrdinalIgnoreCase))
+                else if (!string.Equals(Hash(ReadIfExists(options.DatabaseDirectory, file)), expected, StringComparison.OrdinalIgnoreCase))
                     taken.Changed.Add(file);
             }
 
@@ -465,7 +462,7 @@ internal static class JsonColdStoreHeads
             var saved = new Dictionary<string, string>(StringComparer.Ordinal);
             try
             {
-                var bytes = ReadIfExists(PathOf(key));
+                var bytes = ReadIfExists(options.DatabaseDirectory, PathOf(key));
                 if (bytes is not null)
                 {
                     documents.Add(key);
@@ -492,7 +489,7 @@ internal static class JsonColdStoreHeads
 
                 if (!saved.Remove(recordId, out var expected))
                     taken.Added.Add(file);
-                else if (!string.Equals(Hash(ReadIfExists(file)), expected, StringComparison.OrdinalIgnoreCase))
+                else if (!string.Equals(Hash(ReadIfExists(options.DatabaseDirectory, file)), expected, StringComparison.OrdinalIgnoreCase))
                     taken.Changed.Add(file);
             }
 
@@ -511,7 +508,7 @@ internal static class JsonColdStoreHeads
         foreach (var key in documents.Union(heads.Files.Keys).Order(StringComparer.Ordinal))
         {
             var path = PathOf(key);
-            var actual = Hash(ReadIfExists(path));
+            var actual = Hash(ReadIfExists(options.DatabaseDirectory, path));
             if (!heads.Files.TryGetValue(key, out var expected))
             {
                 if (actual is not null)
@@ -619,7 +616,7 @@ internal static class JsonColdStoreHeads
     private static HeadsDocument Load(JsonColdStoreOptions options)
     {
         var path = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, FileName);
-        var bytes = ReadIfExists(path);
+        var bytes = ReadIfExists(options.DatabaseDirectory, path);
         if (bytes is null)
             return new HeadsDocument();
 

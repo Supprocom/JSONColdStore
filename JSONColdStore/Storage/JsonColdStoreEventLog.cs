@@ -84,14 +84,13 @@ internal sealed class JsonColdStoreEventLog
         var eventFile = JsonColdStorePathValidator.GetSafeChildPath(
             eventsDirectory,
             fileName);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            eventFile,
-            "The JSONColdStore event log file cannot be a reparse point.");
-        await File.AppendAllTextAsync(
-            eventFile,
-            line + Environment.NewLine,
-            Encoding.UTF8,
-            cancellationToken);
+        await using (var stream = JsonColdStoreSafeFiles.OpenOrCreate(_options.DatabaseDirectory, eventFile, exclusive: false))
+        {
+            // The writer adds the byte order mark only to a file that is still empty.
+            stream.Seek(0, SeekOrigin.End);
+            await using var writer = new StreamWriter(stream, Encoding.UTF8);
+            await writer.WriteAsync((line + Environment.NewLine).AsMemory(), cancellationToken);
+        }
 
         PruneExpiredLogs(eventsDirectory);
     }
@@ -164,11 +163,8 @@ internal sealed class JsonColdStoreEventLog
         {
             try
             {
-                if (JsonColdStoreDirectoryWalker.IsReparsePoint(file))
-                    continue;
-
-                if (File.GetLastWriteTimeUtc(file) < cutoff)
-                    File.Delete(file);
+                if (JsonColdStoreSafeFiles.GetLastWriteTimeUtc(_options.DatabaseDirectory, file) < cutoff)
+                    JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, file);
             }
             catch (IOException)
             {

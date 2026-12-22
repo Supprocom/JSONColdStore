@@ -37,7 +37,7 @@ internal static class JsonColdStoreTemporaryFileCleaner
 
             try
             {
-                File.Delete(file);
+                JsonColdStoreSafeFiles.DeleteFile(databaseDirectory, file);
                 deleted++;
             }
             catch (IOException)

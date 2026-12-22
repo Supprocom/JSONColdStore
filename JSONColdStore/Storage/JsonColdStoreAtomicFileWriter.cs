@@ -55,9 +55,6 @@ internal static class JsonColdStoreAtomicFileWriter
         DateTime? lastWriteTimeUtc = null)
     {
         CreateSafeTargetDirectory(databaseDirectory, pathSegments);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            targetPath,
-            "The target file cannot be a reparse point.");
 
         // A record file name can already be close to the 255 characters a name may have, so the suffix
         // does not always fit behind it. Both forms end in it, which the cleanup looks for.
@@ -68,13 +65,7 @@ internal static class JsonColdStoreAtomicFileWriter
                 : Path.Combine(Path.GetDirectoryName(targetPath)!, suffix);
         try
         {
-            await using (var stream = new FileStream(
-                tempPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 81920,
-                FileOptions.Asynchronous))
+            await using (var stream = JsonColdStoreSafeFiles.CreateNew(databaseDirectory, tempPath))
             {
                 await stream.WriteAsync(data, cancellationToken);
                 if (fsync)
@@ -82,13 +73,13 @@ internal static class JsonColdStoreAtomicFileWriter
             }
 
             if (lastWriteTimeUtc is { } time)
-                File.SetLastWriteTimeUtc(tempPath, time);
+                JsonColdStoreSafeFiles.SetLastWriteTimeUtc(databaseDirectory, tempPath, time);
 
-            File.Move(tempPath, targetPath, overwrite: true);
+            JsonColdStoreSafeFiles.Move(databaseDirectory, tempPath, targetPath, overwrite: true);
         }
         catch
         {
-            TryDeleteTempFile(tempPath);
+            TryDeleteTempFile(databaseDirectory, tempPath);
             throw;
         }
     }
@@ -99,10 +90,7 @@ internal static class JsonColdStoreAtomicFileWriter
         CancellationToken cancellationToken = default)
     {
         var targetPath = ResolvePath(databaseDirectory, pathSegments);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            targetPath,
-            "The JSONColdStore file read target cannot be a reparse point.");
-        return await File.ReadAllBytesAsync(targetPath, cancellationToken);
+        return await JsonColdStoreSafeFiles.ReadAllBytesAsync(databaseDirectory, targetPath, cancellationToken);
     }
 
     internal static async Task<byte[]> ReadAsync(
@@ -152,12 +140,21 @@ internal static class JsonColdStoreAtomicFileWriter
         exception is IOException
         || (exception is UnauthorizedAccessException and not JsonColdStoreUnsafePathException);
 
-    private static void TryDeleteTempFile(string tempPath)
+    /// <summary>
+    /// Writes a small file of the store in place of any that is there, without the rename of an atomic write.
+    /// </summary>
+    internal static void Replace(string databaseDirectory, string path, ReadOnlySpan<byte> data)
+    {
+        JsonColdStoreSafeFiles.DeleteFile(databaseDirectory, path);
+        using var stream = JsonColdStoreSafeFiles.CreateNew(databaseDirectory, path);
+        stream.Write(data);
+    }
+
+    private static void TryDeleteTempFile(string databaseDirectory, string tempPath)
     {
         try
         {
-            if (File.Exists(tempPath))
-                File.Delete(tempPath);
+            JsonColdStoreSafeFiles.DeleteFile(databaseDirectory, tempPath);
         }
         catch (IOException)
         {

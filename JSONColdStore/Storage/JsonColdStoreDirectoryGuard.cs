@@ -11,25 +11,9 @@ internal static class JsonColdStoreDirectoryGuard
         if (pathSegments.Length == 0)
             return root;
 
-        var directorySegments = new List<string>(pathSegments.Length);
-        foreach (var segment in pathSegments)
-        {
-            directorySegments.Add(segment);
-            var directory = JsonColdStorePathValidator.GetSafeChildPath(
-                root,
-                [.. directorySegments]);
-
-            if (Directory.Exists(directory))
-            {
-                ThrowIfReparsePoint(directory);
-                continue;
-            }
-
-            Directory.CreateDirectory(directory);
-            ThrowIfReparsePoint(directory);
-        }
-
-        return JsonColdStorePathValidator.GetSafeChildPath(root, pathSegments);
+        var directory = JsonColdStorePathValidator.GetSafeChildPath(root, pathSegments);
+        JsonColdStoreSafeFiles.CreateFolder(root, directory);
+        return directory;
     }
 
     /// <summary>
