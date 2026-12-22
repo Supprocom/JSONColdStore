@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using JSONColdStore.Infrastructure;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 
@@ -173,7 +174,7 @@ public sealed class JsonColdStoreOwnMemberTests
             {
                 context.Things.Add(new Thing { Id = 1 });
                 await context.SaveChangesAsync();
-                entity = JsonColdStoreModelDescriptor.Create(context.Model).FindEntity(typeof(Thing)).EntityName;
+                entity = JsonColdStoreModelDescriptor.Create(context).FindEntity(typeof(Thing)).EntityName;
             }
 
             // 0.2.0 wrote these members and read them as their initial values.

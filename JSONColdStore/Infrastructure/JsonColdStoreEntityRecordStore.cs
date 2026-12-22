@@ -346,7 +346,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 return null;
 
             using var document = JsonDocument.Parse(
-                JsonColdStorePlainRecord.ToUtf8Text(payload),
+                JsonColdStorePlainRecord.ToUtf8Text(payload, recordId),
                 JsonColdStorePlainRecord.ReadOptions);
             return document.RootElement.Clone();
         }

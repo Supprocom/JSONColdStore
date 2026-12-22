@@ -267,6 +267,7 @@ internal sealed class JsonColdStoreIndexStore
         return _protectDocuments || _options.Files is { Format: >= JsonColdStoreFileBinding.BoundFormat }
             ? JsonColdStorePayloadCodec.Encode(json, _options, JsonColdStoreFilePath.Of(segments))
             : json.ToArray();
+    }
 
     private static void RemoveRecordId(JsonColdStoreIndexDocument document, string recordId)
     {
