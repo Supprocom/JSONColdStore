@@ -1492,7 +1492,8 @@ internal sealed class JsonColdStoreRecordStore
 
     private void DeleteFileIfExists(string path)
     {
-        if (!JsonColdStoreFileSystem.DirectoryExists(path))
+        // A folder of that name is left. A link to one is refused by the deletion.
+        if (!JsonColdStoreFileSystem.DirectoryExists(path) || JsonColdStoreFileSystem.IsReparsePoint(path))
             JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, path);
     }
 }

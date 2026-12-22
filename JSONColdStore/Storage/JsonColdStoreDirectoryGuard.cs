@@ -43,17 +43,7 @@ internal static class JsonColdStoreDirectoryGuard
     private static string CreateDatabaseRoot(string databaseDirectory, bool ownerOnly = false)
     {
         var root = JsonColdStorePathValidator.NormalizeDatabaseDirectory(databaseDirectory);
-        if (ownerOnly && !OperatingSystem.IsWindows() && !Directory.Exists(root))
-        {
-            // The folders above it are created as usual.
-            if (Path.GetDirectoryName(root) is { } parent)
-                Directory.CreateDirectory(parent);
-            Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
-        else
-        {
-            Directory.CreateDirectory(root);
-        }
+        JsonColdStoreSafeFiles.CreateRoot(root, ownerOnly);
         ThrowIfDatabaseRootIsReparsePoint(root);
         return root;
     }

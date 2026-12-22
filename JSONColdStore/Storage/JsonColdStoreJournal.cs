@@ -712,7 +712,8 @@ internal sealed class JsonColdStoreJournal
     private void DeleteFile(IReadOnlyList<string> segments)
     {
         var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. segments]);
-        if (!JsonColdStoreFileSystem.DirectoryExists(path))
+        // A folder of that name is left. A link to one is refused by the deletion.
+        if (!JsonColdStoreFileSystem.DirectoryExists(path) || JsonColdStoreFileSystem.IsReparsePoint(path))
             JsonColdStoreSafeFiles.DeleteFile(_options.DatabaseDirectory, path);
     }
 

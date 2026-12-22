@@ -86,8 +86,7 @@ internal sealed class JsonColdStoreEventLog
             fileName);
         await using (var stream = JsonColdStoreSafeFiles.OpenOrCreate(_options.DatabaseDirectory, eventFile, exclusive: false))
         {
-            // The writer adds the byte order mark only to a file that is still empty.
-            stream.Seek(0, SeekOrigin.End);
+            // The stream is at the end; the writer adds the byte order mark only to a file that is still empty.
             await using var writer = new StreamWriter(stream, Encoding.UTF8);
             await writer.WriteAsync((line + Environment.NewLine).AsMemory(), cancellationToken);
         }

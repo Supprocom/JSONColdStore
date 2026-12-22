@@ -101,9 +101,8 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             databaseDirectory,
             Path.Combine(databaseDirectory, JsonColdStoreDatabaseLock.LockDirectoryName),
             recursive: false));
-        // The store's own folder is not inside itself: it is removed by its path, and only when it is empty.
         if (deleted)
-            RemoveIfEmpty(() => Directory.Delete(databaseDirectory));
+            RemoveIfEmpty(() => JsonColdStoreSafeFiles.DeleteFolder(databaseDirectory, databaseDirectory, recursive: false));
 
         return deleted;
     }
