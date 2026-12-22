@@ -341,7 +341,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                 JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(entityStore.ModelDescriptor),
                 cancellationToken)
             : null;
-        await JsonColdStoreKeyGeneration.CreateMissingCountersAsync(
+        var numbersInNames = await JsonColdStoreKeyGeneration.CreateMissingCountersAsync(
             session.Options,
             context.Model,
             // The store's own: it knows which values the files hold converted.
@@ -351,16 +351,15 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         var result = await session.Records.RepairAllRecordsAsync(cancellationToken);
         var rebuiltIndexRecordCount = await entityStore.RebuildIndexesAsync(cancellationToken);
         session.Records.Journal.ThrowIfUnfinished();
-        try
+        // The counter file couldn't be read: it is written anew, each number the higher of what the record names
+        // gave before the repair and what the records hold now.
+        if (numbersInNames is not null)
         {
-            _ = await JsonColdStoreCounters.ReadAsync(session.Options, cancellationToken);
-        }
-        catch (InvalidDataException)
-        {
-            await JsonColdStoreCounters.WriteAsync(
-                session.Options,
-                await entityStore.ReadStoredCountersAsync(cancellationToken),
-                cancellationToken);
+            var counters = await entityStore.ReadStoredCountersAsync(cancellationToken);
+            foreach (var (name, number) in numbersInNames)
+                counters[name] = Math.Max(number, counters.GetValueOrDefault(name));
+
+            await JsonColdStoreCounters.WriteAsync(session.Options, counters, cancellationToken);
         }
 
         _ = JsonColdStorePartialSaves.MarkHandled(repairOptions);
