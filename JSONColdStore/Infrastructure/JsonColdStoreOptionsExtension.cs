@@ -34,6 +34,8 @@ internal sealed class JsonColdStoreOptionsExtension(JsonColdStoreOptions options
             .TryAdd<IDatabaseCreator, JsonColdStoreDatabaseCreator>()
             .TryAdd<IQueryContextFactory, JsonColdStoreQueryContextFactory>()
             .TryAdd<IProviderConventionSetBuilder, JsonColdStoreConventionSetBuilder>()
+            .TryAdd<IModelValidator, JsonColdStoreModelValidator>()
+            .TryAdd<IModelRuntimeInitializer, JsonColdStoreModelRuntimeInitializer>()
             .TryAdd<ITypeMappingSource, JsonColdStoreTypeMappingSource>()
             .TryAdd<IExecutionStrategyFactory, JsonColdStoreExecutionStrategyFactory>()
             .TryAddCoreServices();

@@ -24,6 +24,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
         _currentDbContext = currentDbContext ?? throw new ArgumentNullException(nameof(currentDbContext));
+
+        // CanConnect and EnsureDeleted never read the model, so the model's checks run here, at first use.
+        JsonColdStoreConverterCheck.CheckOnce(_currentDbContext.Context.Model);
     }
 
     public bool EnsureDeleted()

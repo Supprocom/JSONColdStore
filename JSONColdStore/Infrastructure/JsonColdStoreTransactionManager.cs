@@ -19,12 +19,17 @@ internal sealed class JsonColdStoreTransactionManager :
 
     public JsonColdStoreTransactionManager(
         IDbContextOptions contextOptions,
+        ICurrentDbContext currentDbContext,
         IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
     {
         ArgumentNullException.ThrowIfNull(contextOptions);
+        ArgumentNullException.ThrowIfNull(currentDbContext);
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
+
+        // BeginTransaction never reads the model, so the model's checks run here, at first use.
+        JsonColdStoreConverterCheck.CheckOnce(currentDbContext.Context.Model);
     }
 
     public IDbContextTransaction? CurrentTransaction => _currentTransaction;
