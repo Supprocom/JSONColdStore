@@ -195,6 +195,34 @@ public sealed class JsonColdStoreInheritanceTests
         Assert.Contains("'rex'", invalid.Message + "'rex'");
     }
 
+    // Not built for 0.2.1: each of these gives the right answer or stops with a message, never rows missing without an error.
+    [Theory, MemberData(nameof(Modes))]
+    public void OfTypeIsAndCastsGiveTheRightAnswerOrStop(bool encrypted)
+    {
+        using var context = Seeded(encrypted);
+
+        AssertRightOrStopped(["c:Cat"], () => context.Animals.OfType<Cat>().ToList().Select(Describe).ToArray());
+        AssertRightOrStopped(["c:Cat"], () => context.Animals.Where(a => a is Cat).ToList().Select(Describe).ToArray());
+        AssertRightOrStopped(["tom"], () => context.Animals.Where(a => a is Cat).Select(a => ((Cat)a).Name).ToList().ToArray());
+        AssertRightOrStopped(["c:Cat"], () => context.Animals.Where(a => EF.Property<string>(a, "Kind") == "CAT").ToList().Select(Describe).ToArray());
+    }
+
+    private static void AssertRightOrStopped(string[] expected, Func<string[]> query)
+    {
+        string[] answer;
+        try
+        {
+            answer = query();
+        }
+        catch (NotSupportedException exception)
+        {
+            Assert.Contains("JSONColdStore", exception.Message);
+            return;
+        }
+
+        Assert.Equal(expected, answer);
+    }
+
     [Theory, MemberData(nameof(Modes))]
     public void ADerivedTypeWithAPrivateSetterAndOneWithAConstructorAreReadThroughTheBaseType(bool encrypted)
     {
