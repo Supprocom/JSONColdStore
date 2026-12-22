@@ -182,6 +182,10 @@ public sealed class JsonColdStoreQueryFilterScopeTests
         {
             modelBuilder.Entity<Parent>().Property(row => row.Id).ValueGeneratedNever();
             modelBuilder.Entity<Child>().Property(row => row.Id).ValueGeneratedNever();
+            modelBuilder.Entity<Parent>()
+                .HasMany(row => row.Children)
+                .WithOne(row => row.Parent)
+                .HasForeignKey(row => row.ParentId);
             if (filter is not null)
                 modelBuilder.Entity<Child>().HasQueryFilter(filter);
         }
@@ -253,6 +257,11 @@ public sealed class JsonColdStoreQueryFilterScopeTests
             modelBuilder.Entity<SharedRow>().HasQueryFilter(row => Tenants.Contains(row.TenantId));
             modelBuilder.Entity<Pair>().HasQueryFilter(row => row.OwnerId == row.ReaderId);
             modelBuilder.Entity<Child>().HasQueryFilter(row => row.Parent == null || row.Parent.TenantId == Tenant);
+            modelBuilder.Entity<Folder>().HasMany(row => row.Files).WithOne().HasForeignKey(row => row.FolderId);
+            modelBuilder.Entity<Parent>()
+                .HasMany(row => row.Children)
+                .WithOne(row => row.Parent)
+                .HasForeignKey(row => row.ParentId);
             foreach (var type in modelBuilder.Model.GetEntityTypes())
                 type.FindProperty("Id")!.ValueGenerated = Microsoft.EntityFrameworkCore.Metadata.ValueGenerated.Never;
         }

@@ -141,7 +141,10 @@ public sealed class JsonColdStoreOwnTypeFilterTests
         public static bool operator !=(PlainId left, PlainId right) => !left.Equals(right);
     }
 
-    public readonly record struct RecordId(int Value);
+    public readonly record struct RecordId(int Value) : IComparable<RecordId>
+    {
+        public int CompareTo(RecordId other) => Value.CompareTo(other.Value);
+    }
 
     // Equals, but no operator: C# compares two of these by reference.
     public sealed class ClassId(int value)

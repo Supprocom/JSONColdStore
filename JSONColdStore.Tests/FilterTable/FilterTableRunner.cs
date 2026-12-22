@@ -455,7 +455,7 @@ public sealed class TableContext<TE, T>(
 
         options.UseJsonColdStoreDatabase(
             location,
-            builder => builder.UseFullScanPolicy(
+            builder => builder.UseFsyncOnWrite(false).UseFullScanPolicy(
                 mode == "plain" ? JsonColdStoreScanPolicy.AllowSilentScans : JsonColdStoreScanPolicy.AllowExplicitScans));
     }
 
