@@ -149,10 +149,6 @@ internal static class JsonColdStorePayloadCodec
     internal static Guid? BoundStoreId(ReadOnlySpan<byte> encoded) =>
         IsBoundEnvelope(encoded) ? new Guid(encoded.Slice(HeaderLength, StoreIdLength)) : null;
 
-    /// <summary>
-    /// The envelope of a file. In a store whose files are bound it is bound to the store and to
-    /// <paramref name="file"/>, its place.
-    /// </summary>
     /// <summary>A document that may still be plain, while the store's files aren't all bound.</summary>
     internal static byte[] DecodeDocument(ReadOnlySpan<byte> bytes, JsonColdStoreOptions options, JsonColdStoreFilePath file)
     {
@@ -165,6 +161,10 @@ internal static class JsonColdStorePayloadCodec
         return bytes.ToArray();
     }
 
+    /// <summary>
+    /// The envelope of a file. In a store whose files are bound it is bound to the store and to
+    /// <paramref name="file"/>, its place.
+    /// </summary>
     internal static byte[] Encode(
         ReadOnlySpan<byte> plaintext,
         JsonColdStoreOptions options,

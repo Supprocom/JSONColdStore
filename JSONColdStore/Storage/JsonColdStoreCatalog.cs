@@ -291,7 +291,11 @@ internal sealed class JsonColdStoreCatalog
 
         // A later format is named first: what else it holds is not this version's to judge.
         if (metadata.FileFormat > JsonColdStoreFileBinding.CheckedFormat)
-            throw new NotSupportedException($"JSONColdStore file format {metadata.FileFormat} is not supported.");
+        {
+            throw new NotSupportedException(
+                $"A later version of JSONColdStore wrote this store (file format {metadata.FileFormat}), so this "
+                + "version can't open it. Nothing was changed. A copy of the store from before the update opens here.");
+        }
 
         Validate(metadata, JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes));
         ValidateFileFormat(metadata, bytes);
