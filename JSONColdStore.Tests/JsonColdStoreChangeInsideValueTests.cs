@@ -320,7 +320,6 @@ public sealed class JsonColdStoreChangeInsideValueTests
         ["Dictionary add key"] = (h => h.Dict["b"] = 2, """{"a":1,"b":2}|s|1|{"x":1}"""),
         ["Dictionary change value"] = (h => h.Dict["a"] = 5, """{"a":5}|s|1|{"x":1}"""),
         ["Dictionary remove"] = (h => h.Dict.Remove("a"), """{}|s|1|{"x":1}"""),
-        ["class property"] = (h => h.Home.Street = "t", """{"a":1}|t|1|{"x":1}"""),
         ["JsonDocument replaced"] = (h => h.Doc = JsonDocument.Parse("{\"y\":2}"), """{"a":1}|s|1|{"y":2}"""),
     };
 

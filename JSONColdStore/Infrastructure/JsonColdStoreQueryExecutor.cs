@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Query;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -1656,7 +1657,10 @@ internal static class JsonColdStoreQueryExecutor
             && typeof(TEntity).GetProperty(seek.PropertyName) is { } clrProperty
             && queryContext.Context.Model.FindEntityType(typeof(TEntity))?.FindProperty(seek.PropertyName) is { } property)
         {
-            var comparer = property.GetValueComparer();
+            // the provider's change comparer is not how a filter compares: without it, EF Core's default
+            var comparer = property.GetValueComparer() is IJsonColdStoreChangeComparer
+                ? ValueComparer.CreateDefault(property.ClrType, favorStructuralComparisons: false)
+                : property.GetValueComparer();
             if (!comparer.Equals(value, JsonColdStoreEntityRecordStore.ReadBack(value)))
             {
                 throw Unsupported(
