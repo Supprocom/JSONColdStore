@@ -293,4 +293,26 @@ public sealed class JsonColdStoreTransactionChecksTests
         Assert.Equal("stored", await TextAsync(directory, encrypted, 9));
         Assert.Equal(1, await CountAsync(directory, encrypted));
     }
+
+    [Theory]
+    [MemberData(nameof(Both))]
+    public async Task AnotherContextCannotSaveTheSameKeyWhileTheTransactionIsOpen(bool encrypted)
+    {
+        var directory = NewDirectory();
+        await using var first = new Db(directory, encrypted);
+        await using var transaction = await first.Database.BeginTransactionAsync();
+        first.Notes.Add(new Note { Id = 7, Text = "first" });
+        await first.SaveChangesAsync();
+
+        await using var second = new Db(directory, encrypted);
+        second.Notes.Add(new Note { Id = 7, Text = "second" });
+        var secondSave = second.SaveChangesAsync();
+        await Task.Delay(1500);
+        Assert.False(secondSave.IsCompleted);
+
+        await transaction.CommitAsync();
+        await Assert.ThrowsAsync<DbUpdateException>(() => secondSave);
+        Assert.Equal("first", await TextAsync(directory, encrypted, 7));
+    }
+
 }

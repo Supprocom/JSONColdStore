@@ -36,10 +36,14 @@ internal static class JsonColdStoreRecordFiles
     /// Lists record files in name order. When one record id exists under several names (readable or
     /// encoded, .json or .jcs) only the first in read order is listed.
     /// </summary>
-    internal static IEnumerable<string> Enumerate(string directory)
+    internal static IEnumerable<string> Enumerate(string directory) =>
+        Enumerate(Directory.EnumerateFiles(directory));
+
+    /// <summary>The same order and the same choice between spellings for any list of files.</summary>
+    internal static IEnumerable<string> Enumerate(IEnumerable<string> allFiles)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var files = Directory.EnumerateFiles(directory)
+        var files = allFiles
             .Where(IsRecordFileName)
             .OrderBy(ReadPriority)
             .ThenBy(path => path, StringComparer.Ordinal)
