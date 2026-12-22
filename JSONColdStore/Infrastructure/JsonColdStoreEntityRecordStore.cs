@@ -931,9 +931,26 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         if (maxResults <= 0)
             return [];
 
+        var indexKey = index.CreateIndexKeyFromValues(indexValue);
+        // The model changed and nothing has been saved since: the records answer, as in a LINQ query.
+        if (IsIndexStale(descriptor, propertyName))
+        {
+            var matching = new List<TEntity>();
+            await foreach (var entity in ScanOwnEntitiesAsync(descriptor, cancellationToken))
+            {
+                if (!EntityMatchesIndexKey(index, entity, indexKey))
+                    continue;
+
+                matching.Add((TEntity)entity);
+                if (HasReachedLimit(matching, maxResults))
+                    break;
+            }
+
+            return matching;
+        }
+
         await EnsureCurrentIndexAvailableAsync(descriptor, index, cancellationToken);
 
-        var indexKey = index.CreateIndexKeyFromValues(indexValue);
         var recordIds = await _indexStore.ReadRecordIdsAsync(
             descriptor.EntityName,
             index.StorageName,

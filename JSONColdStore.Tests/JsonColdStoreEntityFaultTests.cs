@@ -105,6 +105,40 @@ public sealed class JsonColdStoreEntityFaultTests
             options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
     }
 
+    public enum Shade { Red, Green }
+
+    public sealed class Painted
+    {
+        public string Id { get; set; } = "";
+    }
+
+    // One indexed property that is first an enum and then an int: the file holds a number either way.
+    private sealed class EnumContext(string directory) : DbContext
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            var entity = modelBuilder.Entity<Painted>();
+            entity.Property<Shade>("Shade");
+            entity.HasIndex("Shade");
+        }
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+    }
+
+    private sealed class IntContext(string directory) : DbContext
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            var entity = modelBuilder.Entity<Painted>();
+            entity.Property<int>("Shade");
+            entity.HasIndex("Shade");
+        }
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+    }
+
     private static string NewDirectory() =>
         Path.Combine(Path.GetTempPath(), "jsoncoldstore-entity-fault-tests", Guid.NewGuid().ToString("N"));
 
@@ -238,5 +272,23 @@ public sealed class JsonColdStoreEntityFaultTests
         await using var read = new AfterContext(directory);
         var found = await read.Database.ReadJsonColdStoreIndexAsync<Grouped>("Group", "common");
         Assert.Equal("a,b", string.Join(",", found.Select(value => value.Id).Order(StringComparer.Ordinal)));
+    }
+
+    [Fact]
+    public async Task AReadByIndexAfterTheIndexDefinitionChangedReturnsEveryMatchBeforeAnySave()
+    {
+        var directory = NewDirectory();
+        await using (var db = new EnumContext(directory))
+        {
+            foreach (var (id, shade) in new[] { ("a", Shade.Green), ("b", Shade.Red), ("c", Shade.Green) })
+                db.Add(new Painted { Id = id }).Property("Shade").CurrentValue = shade;
+
+            await db.SaveChangesAsync();
+        }
+
+        await using var read = new IntContext(directory);
+        var found = await read.Database.ReadJsonColdStoreIndexAsync<Painted>("Shade", 1);
+
+        Assert.Equal("a,c", string.Join(",", found.Select(value => value.Id).Order(StringComparer.Ordinal)));
     }
 }
