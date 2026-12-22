@@ -251,6 +251,37 @@ internal sealed class JsonColdStoreEntityRecordStore
     {
         ArgumentNullException.ThrowIfNull(descriptor);
 
+        object? found = null;
+        string? foundIn = null;
+        foreach (var type in _modelDescriptor.TypesToRead(descriptor))
+        {
+            var entity = await ReadOwnEntityAsync(type, keyValue, cancellationToken).ConfigureAwait(false);
+            if (entity is null)
+                continue;
+
+            // Version 0.2.0 allowed one key under two types of a hierarchy. Never answer with one of them.
+            if (found is not null)
+                throw KeyInTwoTypes(descriptor.Key.CreateRecordIdFromValues(descriptor.Key.ToKeyValues(keyValue)), foundIn!, type.EntityName);
+
+            found = entity;
+            foundIn = type.EntityName;
+        }
+
+        return found;
+    }
+
+    internal static InvalidOperationException KeyInTwoTypes(string recordId, string firstType, string secondType) =>
+        new(
+            $"The key '{recordId}' is stored under two types of one hierarchy: '{firstType}' and '{secondType}' "
+            + $"(the files entities/{firstType}/records/{recordId} and entities/{secondType}/records/{recordId} in the store folder, "
+            + "names as the store writes them). Version 0.2.0 allowed this. Delete or move one of the two records "
+            + "(or query each type on its own), then call VerifyJsonColdStoreAsync.");
+
+    private async Task<object?> ReadOwnEntityAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        object keyValue,
+        CancellationToken cancellationToken)
+    {
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         var keyValues = descriptor.Key.ToKeyValues(keyValue);
         var recordId = descriptor.Key.CreateRecordIdFromValues(keyValues);
@@ -391,7 +422,32 @@ internal sealed class JsonColdStoreEntityRecordStore
         int? maxResults = null)
         where TEntity : class
     {
-        var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
+        var results = new List<TEntity>();
+        foreach (var type in _modelDescriptor.TypesToRead(_modelDescriptor.FindEntity(typeof(TEntity))))
+        {
+            var remaining = maxResults is null ? (int?)null : maxResults.Value - results.Count;
+            if (remaining <= 0)
+                break;
+
+            results.AddRange(await ReadOwnEntitiesByIndexAsync<TEntity>(
+                type,
+                propertyName,
+                indexValue,
+                cancellationToken,
+                remaining).ConfigureAwait(false));
+        }
+
+        return results;
+    }
+
+    private async Task<IReadOnlyList<TEntity>> ReadOwnEntitiesByIndexAsync<TEntity>(
+        JsonColdStoreEntityDescriptor descriptor,
+        string propertyName,
+        object indexValue,
+        CancellationToken cancellationToken,
+        int? maxResults)
+        where TEntity : class
+    {
         var index = descriptor.FindSinglePropertyIndex(propertyName);
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         if (maxResults <= 0)
@@ -449,7 +505,19 @@ internal sealed class JsonColdStoreEntityRecordStore
         CancellationToken cancellationToken = default)
         where TEntity : class
     {
-        var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
+        var results = new List<TEntity>();
+        foreach (var type in _modelDescriptor.TypesToRead(_modelDescriptor.FindEntity(typeof(TEntity))))
+            results.AddRange(await ReadOwnEntitiesByIndexedPropertyAsync<TEntity>(type, propertyName, cancellationToken).ConfigureAwait(false));
+
+        return results;
+    }
+
+    private async Task<IReadOnlyList<TEntity>> ReadOwnEntitiesByIndexedPropertyAsync<TEntity>(
+        JsonColdStoreEntityDescriptor descriptor,
+        string propertyName,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
         var index = descriptor.FindSinglePropertyIndex(propertyName);
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         EnsureCurrentIndexAvailable(descriptor, index);
@@ -474,7 +542,20 @@ internal sealed class JsonColdStoreEntityRecordStore
         if (constraints.Count == 0)
             throw new ArgumentException("At least one range constraint is required.", nameof(constraints));
 
-        var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
+        var results = new List<TEntity>();
+        foreach (var type in _modelDescriptor.TypesToRead(_modelDescriptor.FindEntity(typeof(TEntity))))
+            results.AddRange(await ReadOwnEntitiesByIndexedRangeAsync<TEntity>(type, propertyName, constraints, cancellationToken).ConfigureAwait(false));
+
+        return results;
+    }
+
+    private async Task<IReadOnlyList<TEntity>> ReadOwnEntitiesByIndexedRangeAsync<TEntity>(
+        JsonColdStoreEntityDescriptor descriptor,
+        string propertyName,
+        IReadOnlyList<JsonColdStoreRangeConstraint> constraints,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
         var index = descriptor.FindSinglePropertyIndex(propertyName);
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         EnsureCurrentIndexAvailable(descriptor, index);
@@ -505,6 +586,17 @@ internal sealed class JsonColdStoreEntityRecordStore
     {
         ArgumentNullException.ThrowIfNull(descriptor);
 
+        foreach (var type in _modelDescriptor.TypesToRead(descriptor))
+        {
+            await foreach (var entity in ScanOwnEntitiesAsync(type, cancellationToken))
+                yield return entity;
+        }
+    }
+
+    private async IAsyncEnumerable<object> ScanOwnEntitiesAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
         await foreach (var record in _session.Records.ReadAllNamedRecordsAsync(
@@ -773,6 +865,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         var verifiedLegacyRecords = 0;
         var verifiedIndexes = 0;
 
+        var keyOwners = new Dictionary<string, string>(StringComparer.Ordinal);
+        var uniqueOwners = new Dictionary<string, (string Entity, string RecordId)>(StringComparer.Ordinal);
         foreach (var descriptor in _modelDescriptor.Entities)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -785,6 +879,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 cancellationToken))
             {
                 var entity = VerifyRecord(record, descriptor);
+                VerifyHierarchyOwnership(descriptor, record.RecordId, entity, keyOwners, uniqueOwners);
                 var verifiedRecord = new JsonColdStoreVerifiedEntityRecord(record.RecordId, entity);
                 currentRecords.Add(verifiedRecord);
                 indexRecords.Add(verifiedRecord);
@@ -814,6 +909,42 @@ internal sealed class JsonColdStoreEntityRecordStore
             verifiedRecords,
             verifiedLegacyRecords,
             verifiedIndexes);
+    }
+
+    // Over a hierarchy, one key and one value of a unique index belong to one record. A store of version
+    // 0.2.0 may hold the same key, or the same unique value, under two types of a hierarchy.
+    private static void VerifyHierarchyOwnership(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        object? entity,
+        Dictionary<string, string> keyOwners,
+        Dictionary<string, (string Entity, string RecordId)> uniqueOwners)
+    {
+        if (descriptor.HierarchyEntityNames.Count <= 1)
+            return;
+
+        var keyName = string.Join('\u001F', descriptor.HierarchyEntityNames[0], recordId);
+        if (keyOwners.TryGetValue(keyName, out var otherType) && !string.Equals(otherType, descriptor.EntityName, StringComparison.Ordinal))
+            throw new InvalidDataException(KeyInTwoTypes(recordId, otherType, descriptor.EntityName).Message);
+
+        keyOwners[keyName] = descriptor.EntityName;
+        if (entity is null)
+            return;
+
+        foreach (var index in descriptor.Indexes.Where(index => index.IsUnique))
+        {
+            var uniqueName = string.Join('\u001F', index.DeclaringEntityName, index.StorageName, index.CreateIndexKeyFromEntity(entity));
+            if (uniqueOwners.TryGetValue(uniqueName, out var other)
+                && !string.Equals(other.Entity, descriptor.EntityName, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException(
+                    $"The unique index '{index.StorageName}' holds one value for two records of one hierarchy: "
+                    + $"'{other.Entity}' record '{other.RecordId}' and '{descriptor.EntityName}' record '{recordId}'. "
+                    + "Version 0.2.0 allowed this. Change or delete one of the two records, then call VerifyJsonColdStoreAsync.");
+            }
+
+            uniqueOwners[uniqueName] = (descriptor.EntityName, recordId);
+        }
     }
 
     private async Task<int> VerifyIndexesAsync(
@@ -1399,6 +1530,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                     ThrowUniqueIndexConflict(descriptor, index);
             }
 
+            await EnsureUniqueInOtherTypesAsync(descriptor, index, indexKey, cancellationToken);
             await EnsureLegacyUniqueIndexAsync(
                 descriptor,
                 index,
@@ -1408,6 +1540,44 @@ internal sealed class JsonColdStoreEntityRecordStore
                 ignoredRecordIds,
                 updateEntry,
                 cancellationToken);
+        }
+    }
+
+    // A unique index declared on a base type holds over the whole hierarchy: another type of it that has the
+    // same index must not hold the value either (one table would refuse it).
+    private async Task EnsureUniqueInOtherTypesAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        JsonColdStoreIndexDescriptor index,
+        string indexKey,
+        CancellationToken cancellationToken)
+    {
+        foreach (var other in _modelDescriptor.TypesOfHierarchy(descriptor))
+        {
+            if (string.Equals(other.EntityName, descriptor.EntityName, StringComparison.Ordinal)
+                || !other.Indexes.Any(candidate => candidate.IsUnique
+                    && candidate.StorageName == index.StorageName
+                    && candidate.DeclaringEntityName == index.DeclaringEntityName))
+            {
+                continue;
+            }
+
+            var recordIds = await _indexStore.ReadRecordIdsAsync(
+                other.EntityName,
+                index.StorageName,
+                indexKey,
+                cancellationToken);
+            IReadOnlySet<string>? ignored = null;
+            if (PendingDeletedRecordIds?.TryGetValue(other.EntityName, out var deleted) == true)
+                ignored = deleted;
+
+            foreach (var recordId in recordIds)
+            {
+                if (IsIgnoredRecord(recordId, ignored))
+                    continue;
+
+                if (_session.Records.RecordExists(other.EntityName, recordId, _batch))
+                    ThrowUniqueIndexConflict(other, index);
+            }
         }
     }
 
@@ -1528,6 +1698,13 @@ internal sealed class JsonColdStoreEntityRecordStore
 
     private static bool IsIgnoredRecord(string recordId, IReadOnlySet<string>? ignoredRecordIds) =>
         ignoredRecordIds?.Contains(recordId) == true;
+
+    // The records this save deletes, per entity type: a unique value one of them held is free for another type.
+    internal IReadOnlyDictionary<string, HashSet<string>>? PendingDeletedRecordIds { get; set; }
+
+    // The types whose keys share one key space with this type: every type of its hierarchy.
+    internal IReadOnlyList<JsonColdStoreEntityDescriptor> TypesOfHierarchy(JsonColdStoreEntityDescriptor descriptor) =>
+        _modelDescriptor.TypesOfHierarchy(descriptor);
 
     internal bool RecordExists(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
         _session.Records.RecordExists(descriptor.EntityName, recordId, _batch);
