@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -71,5 +72,23 @@ internal static partial class JsonColdStoreDateTimeText
 
         public override void Write(Utf8JsonWriter writer, DateTime value, JsonSerializerOptions options) =>
             writer.WriteStringValue(value);
+
+        // A DateTime as the key of a dictionary: read as System.Text.Json reads it, then as written local time.
+        // Written as System.Text.Json writes it (the text of the default serializer, '+' not escaped).
+        public override DateTime ReadAsPropertyName(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            if (reader.TryGetDateTime(out var value))
+                return value;
+            if (TryReadWrittenLocal(reader.GetString(), out var local))
+                return local;
+
+            return reader.GetDateTime();
+        }
+
+        public override void WriteAsPropertyName(Utf8JsonWriter writer, DateTime value, JsonSerializerOptions options)
+        {
+            var text = JsonSerializer.Serialize(value);
+            writer.WritePropertyName(JsonEncodedText.Encode(text.AsSpan(1, text.Length - 2), JavaScriptEncoder.UnsafeRelaxedJsonEscaping));
+        }
     }
 }
