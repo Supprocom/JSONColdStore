@@ -201,6 +201,16 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                 "JSONColdStore transactions cannot mix multiple EF models.");
         }
 
+        // Different keys with one record name in this transaction: refused now, nothing is written.
+        var keyed = _batches.SelectMany(saved => saved.Operations)
+            .Concat(batch.Operations)
+            .Select(JsonColdStoreKeyCheck.FromOperation)
+            .OfType<JsonColdStoreKeyedOperation>()
+            .ToList();
+        JsonColdStoreKeyCheck.ThrowIfNameIsShared(
+            keyed,
+            keyed.Count - batch.Operations.Count(operation => operation.KeyValues is not null));
+
         _batches.Add(batch);
     }
 
@@ -352,6 +362,14 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                 group => group.Select(operation => operation.RecordId).ToHashSet(StringComparer.Ordinal),
                 StringComparer.Ordinal);
 
+        // Under the writer lock: a file that holds another key is never written over or deleted.
+        await JsonColdStoreKeyCheck.EnsureStoredKeysAsync(
+            entityStore,
+            JsonColdStoreKeyCheck.Select(
+                operations.Select(JsonColdStoreKeyCheck.FromOperation).OfType<JsonColdStoreKeyedOperation>(),
+                () => entityStore.FolderIgnoresCase),
+            cancellationToken).ConfigureAwait(false);
+
         EnsureNoDuplicateUniqueIndexValues(writes);
 
         foreach (var write in writes)
@@ -446,7 +464,13 @@ internal sealed record JsonColdStoreTransactionalSaveBatch(
 
 internal abstract record JsonColdStoreTransactionalOperation(
     JsonColdStoreEntityDescriptor Descriptor,
-    string RecordId);
+    string RecordId)
+{
+    // Set only for a key that may share its record name with another key (JsonColdStoreKeyCheck).
+    internal IReadOnlyList<object?>? KeyValues { get; init; }
+
+    internal Microsoft.EntityFrameworkCore.Update.IUpdateEntry? Entry { get; init; }
+}
 
 internal sealed record JsonColdStoreTransactionalWrite(
     JsonColdStoreEntityDescriptor Descriptor,

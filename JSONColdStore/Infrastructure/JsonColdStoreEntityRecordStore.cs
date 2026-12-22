@@ -25,6 +25,13 @@ internal sealed class JsonColdStoreEntityRecordStore
         Converters = { new JsonStringEnumConverter(), new NullableGuidConverter() },
     };
 
+    /// <summary>The value as a stored record reads it back: written and read with the options of a record.</summary>
+    internal static object? ReadBack(object value) =>
+        JsonSerializer.Deserialize(
+            JsonSerializer.SerializeToUtf8Bytes(value, value.GetType(), EntityWriteJsonOptions),
+            value.GetType(),
+            EntityReadJsonOptions);
+
     private readonly JsonColdStoreDatabaseSession _session;
     private readonly JsonColdStoreModelDescriptor _modelDescriptor;
     private readonly JsonColdStoreModelCatalog _modelCatalog;
@@ -65,8 +72,19 @@ internal sealed class JsonColdStoreEntityRecordStore
     }
 
     /// <summary>Applies everything staged so far as one journal entry.</summary>
-    internal Task CommitAsync(CancellationToken cancellationToken = default) =>
-        _session.Records.Journal.CommitAsync(_batch, cancellationToken);
+    internal Task CommitAsync(CancellationToken cancellationToken = default)
+    {
+        // Before anything is written: paths that differ only in case are one file on a folder that ignores case.
+        if (!_batch.IsEmpty && FolderIgnoresCase)
+            JsonColdStoreKeyCheck.ThrowIfPathsDifferOnlyInCase(_batch.Files);
+
+        return _session.Records.Journal.CommitAsync(_batch, cancellationToken);
+    }
+
+    private bool? _folderIgnoresCase;
+
+    /// <summary>Asked once per store instance, and only when a key with an encoded name needs it.</summary>
+    internal bool FolderIgnoresCase => _folderIgnoresCase ??= JsonColdStoreKeyCheck.FolderIgnoresCase(_session.Options);
 
     /// <summary>The stored SHA-256 of a record's file bytes, or null when none is stored.</summary>
     internal Task<string?> ReadRecordHashAsync(
@@ -279,14 +297,19 @@ internal sealed class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(descriptor);
 
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
-        var recordId = descriptor.CreateRecordId(keyValue);
+        var keyValues = descriptor.Key.ToKeyValues(keyValue);
+        var recordId = descriptor.Key.CreateRecordIdFromValues(keyValues);
+        // A key that may share its record name with another key is found only when the file holds that key.
+        var mustHoldKey = descriptor.Key.NeedsCheck(keyValues)
+            || (!descriptor.Key.NeverEncodedName && !JsonColdStoreNameEncoder.IsReadableRecordName(recordId) && FolderIgnoresCase);
         if (_session.Records.RecordExists(descriptor.EntityName, recordId))
         {
             var record = await _session.Records.ReadNamedRecordAsync(
                 descriptor.EntityName,
                 recordId,
                 cancellationToken);
-            return DeserializeEntity(record, descriptor);
+            var entity = DeserializeEntity(record, descriptor, checkFileName: !mustHoldKey);
+            return !mustHoldKey || HoldsKey(descriptor, entity, record.Payload, keyValues) ? entity : null;
         }
 
         if (_session.LegacyRecords.RecordExists(descriptor, recordId))
@@ -295,10 +318,76 @@ internal sealed class JsonColdStoreEntityRecordStore
                 descriptor,
                 recordId,
                 cancellationToken);
-            return DeserializeEntity(payload, descriptor);
+            var entity = DeserializeEntity(payload, descriptor);
+            return !mustHoldKey || HoldsKey(descriptor, entity, payload, keyValues) ? entity : null;
         }
 
         return null;
+    }
+
+    private static bool HoldsKey(
+        JsonColdStoreEntityDescriptor descriptor,
+        object? entity,
+        byte[] payload,
+        IReadOnlyList<object?> keyValues) =>
+        entity is not null && IsKey(descriptor, ReadKey(descriptor, entity, payload), keyValues);
+
+    private static JsonColdStoreStoredKey ReadKey(
+        JsonColdStoreEntityDescriptor descriptor,
+        object entity,
+        byte[] payload)
+    {
+        using var document = JsonDocument.Parse(payload);
+        var json = descriptor.Key.PropertyNames
+            .Select(name => document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty(name, out var value)
+                    ? JsonSerializer.Serialize(value)
+                    : null)
+            .ToArray();
+        return new JsonColdStoreStoredKey(descriptor.Key.GetKeyValues(entity), json);
+    }
+
+    // The same key is what EF Core's key comparer says. A key type of one's own is not always read back
+    // as it was written (a struct with a constructor and no setters comes back as its default value):
+    // such a key is compared by the stored text of the key, which is what was written.
+    internal static bool IsKey(
+        JsonColdStoreEntityDescriptor descriptor,
+        JsonColdStoreStoredKey stored,
+        IReadOnlyList<object?> requested) =>
+        descriptor.Key.ReadsBackExactly()
+            ? descriptor.Key.KeysEqual(stored.Values, requested)
+            : Enumerable.Range(0, stored.Json.Count).All(i => ToJson(requested[i]) == stored.Json[i]);
+
+    internal static string ToJson(object? value) =>
+        value is null ? "null" : JsonSerializer.Serialize(value, value.GetType(), EntityWriteJsonOptions);
+
+    // The keys the files under this record name hold: the current file and a legacy file, if stored.
+    // Read under the writer lock by a save that must not write over another key's record.
+    internal async Task<IReadOnlyList<JsonColdStoreStoredKey>> ReadStoredKeysAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        CancellationToken cancellationToken = default)
+    {
+        var keys = new List<JsonColdStoreStoredKey>();
+        if (_session.Records.RecordExists(descriptor.EntityName, recordId))
+        {
+            var record = await _session.Records.ReadNamedRecordAsync(
+                descriptor.EntityName,
+                recordId,
+                cancellationToken);
+            keys.Add(ReadKey(descriptor, DeserializeEntity(record, descriptor, checkFileName: false)!, record.Payload));
+        }
+
+        if (_session.LegacyRecords.RecordExists(descriptor, recordId))
+        {
+            var payload = await _session.LegacyRecords.ReadRecordAsync(
+                descriptor,
+                recordId,
+                cancellationToken);
+            keys.Add(ReadKey(descriptor, DeserializeEntity(payload, descriptor)!, payload));
+        }
+
+        return keys;
     }
 
     internal async Task<IReadOnlyList<TEntity>> ReadEntitiesByIndexAsync<TEntity>(
@@ -1585,12 +1674,15 @@ internal sealed class JsonColdStoreEntityRecordStore
             indexKey,
             StringComparison.Ordinal);
 
+    // checkFileName is false where the key a file holds is being compared with another key: on a folder
+    // that ignores case the file asked for can be the file of another key.
     private static object? DeserializeEntity(
         JsonColdStoreRecord record,
-        JsonColdStoreEntityDescriptor descriptor)
+        JsonColdStoreEntityDescriptor descriptor,
+        bool checkFileName = true)
     {
         if (record.PlainFilePath is not null)
-            return DeserializePlainEntity(record, descriptor);
+            return DeserializePlainEntity(record, descriptor, checkFileName);
 
         try
         {
@@ -1607,7 +1699,8 @@ internal sealed class JsonColdStoreEntityRecordStore
                     Payload = JsonColdStorePlainRecord.ToUtf8Text(record.Payload),
                     PlainFilePath = record.EnvelopeFilePath,
                 },
-                descriptor);
+                descriptor,
+                checkFileName);
         }
     }
 
@@ -1617,7 +1710,8 @@ internal sealed class JsonColdStoreEntityRecordStore
     /// </summary>
     private static object? DeserializePlainEntity(
         JsonColdStoreRecord record,
-        JsonColdStoreEntityDescriptor descriptor)
+        JsonColdStoreEntityDescriptor descriptor,
+        bool checkFileName = true)
     {
         var filePath = record.PlainFilePath!;
         var positions = new Lazy<Dictionary<string, (int Line, int Column)>>(
@@ -1700,7 +1794,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 throw JsonColdStorePlainRecord.Error(filePath, PositionOf(string.Empty), ex.Message);
             }
 
-            if (!string.Equals(computedRecordId, record.RecordId, StringComparison.Ordinal))
+            if (checkFileName && !string.Equals(computedRecordId, record.RecordId, StringComparison.Ordinal))
             {
                 throw JsonColdStorePlainRecord.Error(
                     filePath,
@@ -1974,6 +2068,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
     }
 }
+
+internal sealed record JsonColdStoreStoredKey(object?[] Values, IReadOnlyList<string?> Json);
 
 internal sealed record JsonColdStoreEntityVerificationResult(
     int VerifiedRecords,
