@@ -68,7 +68,9 @@ internal static class JsonColdStoreConcurrencyTokens
             }
 
             conflicts.Add(entry);
-            described.Add($"'{descriptor.EntityName}' with key {string.Join(", ", key)}");
+            described.Add($"'{descriptor.EntityName}' with key " + (JsonColdStoreSensitiveData.IsShown(entry.ToEntityEntry().Context)
+                ? string.Join(", ", key)
+                : "{'" + string.Join("', '", descriptor.Key.PropertyNames) + "'} (EnableSensitiveDataLogging shows the value)"));
         }
 
         if (conflicts.Count > 0)

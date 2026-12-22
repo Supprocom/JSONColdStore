@@ -815,9 +815,11 @@ internal sealed class JsonColdStoreEntityRecordStore
                 if (indexedRecordIds.Contains(recordId))
                     continue;
 
+                // The name of its file: in an encrypted store it doesn't show the key.
+                var file = JsonColdStoreRecordNames.ForEntity(_session.Options, descriptor.EntityName).Name(recordId);
                 throw new InvalidDataException(
                     $"The JSONColdStore index '{index.StorageName}' for entity '{descriptor.EntityName}' "
-                    + $"references missing record '{recordId}'.");
+                    + $"references missing record '{file}'.");
             }
 
             var expectedBuckets = CreateExpectedIndexBuckets(index, indexRecords);

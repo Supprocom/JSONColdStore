@@ -2788,7 +2788,8 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             () => context.Database.VerifyJsonColdStoreAsync());
 
         Assert.Contains("missing record", exception.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains(missingRecordId, exception.Message, StringComparison.Ordinal);
+        Assert.Contains(JsonColdStoreNameEncoder.EncodePathSegment(missingRecordId), exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(missingRecordId, exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
