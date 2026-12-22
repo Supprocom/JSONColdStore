@@ -311,8 +311,19 @@ public sealed class JsonColdStoreTransactionReadsTests
         await using (var init = new Db(directory, encrypted))
             await init.Database.EnsureCreatedAsync();
         Directory.CreateDirectory(Path.Combine(directory, "Item"));
-        File.WriteAllText(Path.Combine(directory, "Item", "5.json"), "{\"Id\":5,\"Tag\":\"old\",\"Text\":\"legacy five\"}");
-        File.WriteAllText(Path.Combine(directory, "Item", "6.json"), "{\"Id\":6,\"Tag\":\"old\",\"Text\":\"legacy six\"}");
+        // An encrypted store keeps its old-layout files in the old encrypted envelope.
+        var legacy = new Storage.JsonColdStoreLegacyRecordStore(
+            encrypted
+                ? new JsonColdStoreOptionsBuilder(directory)
+                    .UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(Enumerable.Repeat((byte)7, 32).ToArray()))
+                    .Build()
+                : new JsonColdStoreOptionsBuilder(directory).Build());
+        foreach (var (id, text) in new[] { (5, "legacy five"), (6, "legacy six") })
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes($"{{\"Id\":{id},\"Tag\":\"old\",\"Text\":\"{text}\"}}");
+            File.WriteAllBytes(Path.Combine(directory, "Item", id + ".json"), encrypted ? legacy.Encrypt(bytes) : bytes);
+        }
+
         return directory;
     }
 
@@ -321,6 +332,9 @@ public sealed class JsonColdStoreTransactionReadsTests
     [InlineData(false, "change")]
     [InlineData(false, "delete-add-back")]
     [InlineData(false, "all")]
+    [InlineData(true, "delete")]
+    [InlineData(true, "change")]
+    [InlineData(true, "delete-add-back")]
     public async Task ARecordOfTheOldLayoutThatTheTransactionDeletedOrChangedIsReadAsThePostTransactionStore(
         bool encrypted,
         string scenario)

@@ -209,9 +209,16 @@ internal sealed class JsonColdStoreRecordStore
         var activeRecordPath = JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
             [.. recordPath]);
-        var payload = Overlay is not null && Overlay.TryGet(recordPath, out var staged) && staged is not null
-            ? staged
-            : await JsonColdStoreAtomicFileWriter.ReadAsync(
+        byte[]? staged = null;
+        var isStaged = Overlay is not null && Overlay.TryGet(recordPath, out staged);
+        if (isStaged && staged is null)
+        {
+            // Deleted by the transaction: as absent as after the commit, although the file is still there.
+            throw new FileNotFoundException("The record is deleted in this transaction.", activeRecordPath);
+        }
+
+        var payload = staged
+            ?? await JsonColdStoreAtomicFileWriter.ReadAsync(
                 _options,
                 recordPath,
                 cancellationToken);
@@ -250,22 +257,6 @@ internal sealed class JsonColdStoreRecordStore
         return false;
     }
 
-    // The record names of an entity, without opening a file.
-    internal IEnumerable<string> ListRecordIds(string entityName)
-    {
-        var recordsDirectory = JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            "entities",
-            JsonColdStoreNameEncoder.EncodePathSegment(entityName),
-            "records");
-
-        if (!CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory))
-            yield break;
-
-        foreach (var recordPath in JsonColdStoreRecordFiles.Enumerate(recordsDirectory))
-            yield return DecodeCurrentRecordId(recordPath);
-    }
-
     internal bool EntityHasRecords(string entityName)
     {
         var recordsDirectory = JsonColdStorePathValidator.GetSafeChildPath(
@@ -293,19 +284,7 @@ internal sealed class JsonColdStoreRecordStore
         string entityName,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        var recordsDirectory = JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            "entities",
-            JsonColdStoreNameEncoder.EncodePathSegment(entityName),
-            "records");
-
-        var recordPaths = Overlay is null
-            ? CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory)
-                ? JsonColdStoreRecordFiles.Enumerate(recordsDirectory)
-                : []
-            : ListRecordFiles(entityName, recordsDirectory);
-
-        foreach (var recordPath in recordPaths)
+        foreach (var recordPath in CurrentRecordFiles(entityName))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var recordId = DecodeCurrentRecordId(recordPath);
@@ -314,6 +293,33 @@ internal sealed class JsonColdStoreRecordStore
                 : await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
             yield return DecodeRecordFile(recordId, recordPath, payload, _options);
         }
+    }
+
+    /// <summary>
+    /// The record ids of the current layout, from the file names alone: no file is opened. One id per record, also
+    /// when it is stored under two names. Inside a transaction, records it wrote are listed and records it deleted
+    /// are not.
+    /// </summary>
+    internal IEnumerable<string> ListRecordIds(string entityName)
+    {
+        foreach (var recordPath in CurrentRecordFiles(entityName))
+            yield return DecodeCurrentRecordId(recordPath);
+    }
+
+    private IEnumerable<string> CurrentRecordFiles(string entityName)
+    {
+        var recordsDirectory = JsonColdStorePathValidator.GetSafeChildPath(
+            _options.DatabaseDirectory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(entityName),
+            "records");
+
+        if (Overlay is not null)
+            return ListRecordFiles(entityName, recordsDirectory);
+
+        return CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory)
+            ? JsonColdStoreRecordFiles.Enumerate(recordsDirectory)
+            : [];
     }
 
     // The record files of an entity as they will be after the commit of the transaction: the stored files without
