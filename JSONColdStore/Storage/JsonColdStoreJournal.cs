@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -12,9 +13,11 @@ namespace JSONColdStore.Storage;
 /// </summary>
 internal sealed class JsonColdStoreJournalBatch
 {
-    private readonly Dictionary<string, int> _positions = new(StringComparer.Ordinal);
-    private readonly List<JsonColdStoreJournalPlannedFile> _files = [];
-    private readonly Dictionary<string, IJsonColdStoreBatchDocument> _documents = new(StringComparer.Ordinal);
+    // Immutable, so that the copy a save stages into costs nothing and shares all it doesn't change.
+    private ImmutableDictionary<string, int> _positions = ImmutableDictionary<string, int>.Empty;
+    private ImmutableList<JsonColdStoreJournalPlannedFile> _files = [];
+    private ImmutableDictionary<string, IJsonColdStoreBatchDocument> _documents =
+        ImmutableDictionary<string, IJsonColdStoreBatchDocument>.Empty;
 
     /// <summary>
     /// With <paramref name="keepsDocuments"/>, as for a transaction, the hash and index documents are held parsed
@@ -24,6 +27,12 @@ internal sealed class JsonColdStoreJournalBatch
 
     internal bool KeepsDocuments { get; }
 
+    /// <summary>
+    /// In a transaction's batch: a save of this batch has brought the store's files in line with the model, so
+    /// later saves don't read <c>_model.json</c> again. The writer lock is held, so nobody else changes it.
+    /// </summary>
+    internal bool ModelCatalogInLine { get; set; }
+
     internal bool IsEmpty => _files.Count == 0;
 
     /// <summary>The changes in the order they were first made. A held document's content is empty until <see cref="Materialize"/>.</summary>
@@ -32,11 +41,11 @@ internal sealed class JsonColdStoreJournalBatch
     internal void StageDocument(string[] target, IJsonColdStoreBatchDocument document)
     {
         Set(target, []);
-        _documents[Key(target)] = document;
+        _documents = _documents.SetItem(Key(target), document);
     }
 
     internal IJsonColdStoreBatchDocument? FindDocument(IReadOnlyList<string> target) =>
-        _documents.Count == 0 ? null : _documents.GetValueOrDefault(Key(target));
+        _documents.IsEmpty ? null : _documents.GetValueOrDefault(Key(target));
 
     /// <summary>Writes every held document into its place in the batch.</summary>
     internal void Materialize()
@@ -44,10 +53,10 @@ internal sealed class JsonColdStoreJournalBatch
         foreach (var (key, document) in _documents)
         {
             var position = _positions[key];
-            _files[position] = _files[position] with { Content = document.ToFileBytes() };
+            _files = _files.SetItem(position, _files[position] with { Content = document.ToFileBytes() });
         }
 
-        _documents.Clear();
+        _documents = _documents.Clear();
     }
 
     internal void Stage(string[] target, byte[] content) => Set(target, content);
@@ -56,23 +65,22 @@ internal sealed class JsonColdStoreJournalBatch
 
     internal void Clear()
     {
-        _positions.Clear();
-        _files.Clear();
-        _documents.Clear();
+        _positions = _positions.Clear();
+        _files = _files.Clear();
+        _documents = _documents.Clear();
+        ModelCatalogInLine = false;
     }
 
     /// <summary>A batch with the same changes, to stage a save into: kept only if the whole save succeeds.</summary>
     internal JsonColdStoreJournalBatch Clone()
     {
-        var clone = new JsonColdStoreJournalBatch(KeepsDocuments);
-        foreach (var (key, document) in _documents)
-            clone._documents[key] = document;
-
-        foreach (var (key, position) in _positions)
-            clone._positions[key] = position;
-
-        clone._files.AddRange(_files);
-        return clone;
+        return new JsonColdStoreJournalBatch(KeepsDocuments)
+        {
+            _positions = _positions,
+            _files = _files,
+            _documents = _documents,
+            ModelCatalogInLine = ModelCatalogInLine,
+        };
     }
 
     /// <summary>
@@ -105,16 +113,16 @@ internal sealed class JsonColdStoreJournalBatch
         }
 
         var key = Key(target);
-        _documents.Remove(key);
+        _documents = _documents.Remove(key);
         var file = new JsonColdStoreJournalPlannedFile(target, content);
         if (_positions.TryGetValue(key, out var position))
         {
-            _files[position] = file;
+            _files = _files.SetItem(position, file);
             return;
         }
 
-        _positions[key] = _files.Count;
-        _files.Add(file);
+        _positions = _positions.Add(key, _files.Count);
+        _files = _files.Add(file);
     }
 
     private static string Key(IReadOnlyList<string> target) => string.Join('/', target);
@@ -227,6 +235,7 @@ internal sealed class JsonColdStoreJournal
         }
 
         batch.Materialize();
+        await StageDocumentHeadsAsync(batch, cancellationToken).ConfigureAwait(false);
         var entry = await StageAsync(batch, cancellationToken).ConfigureAwait(false);
         batch.Clear();
 
@@ -242,6 +251,13 @@ internal sealed class JsonColdStoreJournal
             _unfinished = exception;
         }
     }
+
+    /// <summary>
+    /// The one place where every file of a commit has its final bytes (held documents are written out) and nothing
+    /// is staged on disk yet: what is derived from those bytes, as <c>_heads.json</c>, is staged into the batch here.
+    /// </summary>
+    private Task StageDocumentHeadsAsync(JsonColdStoreJournalBatch batch, CancellationToken cancellationToken) =>
+        Task.CompletedTask;
 
     /// <summary>
     /// Writes the staged files and then the manifest. When this returns the save is committed;

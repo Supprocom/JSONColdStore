@@ -155,7 +155,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
     private readonly JsonColdStoreOptions _options;
     private readonly JsonColdStoreDatabaseLock _writerLock;
     private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
-    private readonly List<JsonColdStoreKeyedOperation> _keyedOperations = [];
+    private readonly Dictionary<string, JsonColdStoreKeyedOperation> _keyedOperations = new(StringComparer.Ordinal);
     private JsonColdStoreDatabaseSession? _session;
     private JsonColdStoreModelDescriptor? _modelDescriptor;
     private IModel? _model;
@@ -221,13 +221,28 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         return _session;
     }
 
-    /// <summary>The keys that may share a record name that earlier saves of this transaction wrote or deleted.</summary>
-    internal IReadOnlyList<JsonColdStoreKeyedOperation> KeyedOperations => _keyedOperations;
+    /// <summary>
+    /// The keys that may share a record name that earlier saves of this transaction wrote or deleted, the first
+    /// of each record name.
+    /// </summary>
+    internal IReadOnlyDictionary<string, JsonColdStoreKeyedOperation> KeyedOperations => _keyedOperations;
+
+    /// <summary>
+    /// Tests: this transaction writes its hash and index documents at every save, as 0.2.1 did. Before its first save.
+    /// </summary>
+    internal void WriteDocumentsAtEverySave()
+    {
+        if (!Batch.IsEmpty)
+            throw new InvalidOperationException("The transaction has already saved.");
+
+        Batch = new JsonColdStoreJournalBatch();
+    }
 
     internal void Publish(JsonColdStoreJournalBatch batch, IEnumerable<JsonColdStoreKeyedOperation> keyed)
     {
         ThrowIfCompleted();
-        _keyedOperations.AddRange(keyed);
+        foreach (var operation in keyed)
+            _keyedOperations.TryAdd(JsonColdStoreKeyCheck.NameOf(operation), operation);
         Batch = batch;
         if (_session is not null)
         {

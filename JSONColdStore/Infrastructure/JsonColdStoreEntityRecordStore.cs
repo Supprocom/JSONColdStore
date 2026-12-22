@@ -1597,6 +1597,12 @@ internal sealed class JsonColdStoreEntityRecordStore
                 return;
 
             await RebuildIndexesOfOldStoreAsync(cancellationToken);
+            if (_batch.ModelCatalogInLine)
+            {
+                _modelCatalogValidatedForReads = true;
+                _modelCatalogValidatedForWrites = true;
+                return;
+            }
         }
         else if (_modelCatalogValidatedForReads || _modelCatalogValidatedForWrites)
         {
@@ -1635,7 +1641,10 @@ internal sealed class JsonColdStoreEntityRecordStore
         if (catalogExists)
             _modelCatalogValidatedForReads = true;
         if (createIfMissing)
+        {
             _modelCatalogValidatedForWrites = true;
+            _batch.ModelCatalogInLine = _batch.KeepsDocuments;
+        }
     }
 
     private static bool IndexIsRecorded(

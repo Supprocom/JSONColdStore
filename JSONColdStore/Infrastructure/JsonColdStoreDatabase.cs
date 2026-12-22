@@ -156,8 +156,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         var keyedOperations = JsonColdStoreKeyCheck.Collect(entries, modelDescriptor);
         var checkedOperations = JsonColdStoreKeyCheck.Select(keyedOperations, () => entityStore.FolderIgnoresCase).ToList();
         // Inside a transaction, keys of earlier saves count as well: they are named by key alone.
-        var earlierKeyed = transaction?.KeyedOperations ?? [];
-        JsonColdStoreKeyCheck.ThrowIfNameIsShared([.. earlierKeyed, .. checkedOperations], earlierKeyed.Count);
+        JsonColdStoreKeyCheck.ThrowIfNameIsShared(checkedOperations, transaction?.KeyedOperations);
         await JsonColdStoreKeyCheck.EnsureStoredKeysAsync(entityStore, checkedOperations, cancellationToken);
         EnsureInsertedKeysAreNew(pendingChanges, entityStore);
         await ValidatePendingUniqueIndexesAsync(
@@ -218,7 +217,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         return saved;
     }
 
-    // Refused before anything looks at the store for such a key, with the entry that has it.
+    // Refused before anything looks at the store for such an entity or key, with the entry that has it.
     private static void ThrowIfKeyTooLong(IEnumerable<IUpdateEntry> entries, JsonColdStoreModelDescriptor modelDescriptor)
     {
         foreach (var entry in entries)
@@ -227,6 +226,16 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 continue;
 
             var descriptor = modelDescriptor.FindEntity(entry.EntityType);
+            var folderLength = JsonColdStoreNameEncoder.EncodePathSegment(descriptor.EntityName).Length;
+            if (folderLength > JsonColdStoreNameEncoder.MaxFileNameLength)
+            {
+                throw new DbUpdateException(
+                    $"The name of the JSONColdStore entity '{descriptor.EntityName}' is too long: its folder name would "
+                    + $"have {folderLength} characters, and at most {JsonColdStoreNameEncoder.MaxFileNameLength} are "
+                    + "possible. Nothing was saved.",
+                    [entry]);
+            }
+
             var recordId = descriptor.CreateRecordIdFromEntity(entry.ToEntityEntry().Entity, entry);
             var length = JsonColdStoreNameEncoder.GetRecordFileNameLength(recordId);
             if (length > JsonColdStoreNameEncoder.MaxFileNameLength)

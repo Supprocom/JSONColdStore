@@ -152,33 +152,34 @@ internal static class JsonColdStoreKeyCheck
     }
 
     // Different keys with one record name in the same save, or the same transaction: no I/O.
-    // Only the operations from firstOfThisSave on belong to the save being made; the others are named
-    // by key alone, because their entries are from earlier saves.
+    // The keys of earlier saves of the transaction are looked up, not gone through again; they are named by key
+    // alone, because their entries are from those saves.
     internal static void ThrowIfNameIsShared(
-        IReadOnlyList<JsonColdStoreKeyedOperation> operations,
-        int firstOfThisSave = 0)
+        IEnumerable<JsonColdStoreKeyedOperation> operations,
+        IReadOnlyDictionary<string, JsonColdStoreKeyedOperation>? earlier = null)
     {
-        var first = new Dictionary<string, int>(StringComparer.Ordinal);
-        for (var index = 0; index < operations.Count; index++)
+        var first = new Dictionary<string, JsonColdStoreKeyedOperation>(StringComparer.Ordinal);
+        foreach (var operation in operations)
         {
-            var operation = operations[index];
             ThrowIfRecordCannotTellTheKey(operation);
-            var name = operation.Descriptor.EntityName + "\u001F" + operation.RecordId;
-            if (!first.TryGetValue(name, out var firstIndex))
+            var name = NameOf(operation);
+            var fromThisSave = false;
+            if (earlier is null || !earlier.TryGetValue(name, out var other))
             {
-                first[name] = index;
-                continue;
+                if (!first.TryGetValue(name, out other))
+                {
+                    first[name] = operation;
+                    continue;
+                }
+
+                fromThisSave = true;
             }
 
-            var other = operations[firstIndex];
             if (operation.Descriptor.Key.KeysEqual(operation.KeyValues, other.KeyValues))
                 continue;
 
-            if (index < firstOfThisSave)
-                continue;
-
             var entries = new List<IUpdateEntry>();
-            if (firstIndex >= firstOfThisSave && other.Entry is not null)
+            if (fromThisSave && other.Entry is not null)
                 entries.Add(other.Entry);
             if (operation.Entry is not null)
                 entries.Add(operation.Entry);
@@ -191,6 +192,10 @@ internal static class JsonColdStoreKeyCheck
                 entries);
         }
     }
+
+    /// <summary>The record file a key names, as one text: entity and record name.</summary>
+    internal static string NameOf(JsonColdStoreKeyedOperation operation) =>
+        operation.Descriptor.EntityName + "\u001F" + operation.RecordId;
 
     // A key type of one's own whose JSON is empty (a struct with only fields or private members) leaves
     // no trace of the key in the record: every key of the type would look like every other. Never stored.

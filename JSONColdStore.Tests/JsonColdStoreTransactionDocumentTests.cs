@@ -1,3 +1,7 @@
+using System.Text;
+using System.Text.Json;
+using JSONColdStore.Infrastructure;
+using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
@@ -19,7 +23,11 @@ public sealed class JsonColdStoreTransactionDocumentTests
         public double Amount { get; set; }
     }
 
-    private sealed class Db(string path) : DbContext
+    private const string Shared = "SharedEntityWithAVeryLongName";
+
+    private static readonly string TooLong = Shared + new string('x', 200);
+
+    private sealed class Db(string path, string mode = "plain") : DbContext
     {
         public DbSet<Entry> Entries => Set<Entry>();
 
@@ -35,7 +43,113 @@ public sealed class JsonColdStoreTransactionDocumentTests
         }
 
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(path, builder =>
+            {
+                builder.UseFsyncOnWrite(false);
+                if (mode == "encrypted")
+                    builder.UseEncryptionKey(EncryptionKey());
+                if (mode == "integrity")
+                    builder.UseIntegrityKey(IntegrityKey());
+            });
+    }
+
+    private static JsonColdStoreEncryptionKey EncryptionKey() =>
+        JsonColdStoreEncryptionKey.FromBytes(Enumerable.Repeat((byte)7, 32).ToArray());
+
+    private static JsonColdStoreIntegrityKey IntegrityKey() =>
+        JsonColdStoreIntegrityKey.FromBytes(Enumerable.Repeat((byte)9, 32).ToArray());
+
+    // The files under entities/ as text, with every envelope opened. A hash is checked against the record file
+    // of its own store and then left out, because an encrypted record has other bytes each time it is written.
+    private static SortedDictionary<string, string> Decoded(string directory, string mode)
+    {
+        var builder = new JsonColdStoreOptionsBuilder(directory);
+        if (mode == "encrypted")
+            builder.UseEncryptionKey(EncryptionKey());
+        if (mode == "integrity")
+            builder.UseIntegrityKey(IntegrityKey());
+        var options = builder.Build();
+
+        var root = Path.Combine(directory, "entities");
+        var files = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var file in Directory.GetFiles(root, "*", SearchOption.AllDirectories))
+        {
+            var bytes = File.ReadAllBytes(file);
+            if (JsonColdStorePayloadCodec.IsEnvelope(bytes))
+                bytes = JsonColdStorePayloadCodec.Decode(bytes, options);
+            var text = Encoding.UTF8.GetString(bytes);
+            if (Path.GetFileName(file) == "hashes.json")
+            {
+                var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(text)!;
+                foreach (var (recordId, hash) in hashes)
+                {
+                    var record = Assert.Single(Directory.GetFiles(
+                        Path.Combine(Path.GetDirectoryName(file)!, "records"), recordId + ".*"));
+                    Assert.Equal(JsonColdStoreHashStore.ComputeHash(File.ReadAllBytes(record)), hash);
+                }
+
+                text = string.Join(",", hashes.Keys);
+            }
+
+            files[Path.GetRelativePath(root, file)] = text;
+        }
+
+        return files;
+    }
+
+    [Theory]
+    [InlineData("plain")]
+    [InlineData("encrypted")]
+    [InlineData("integrity")]
+    public async Task HoldingTheDocumentsCommitsWhatWritingThemAtEverySaveCommits(string mode)
+    {
+        var stores = new List<SortedDictionary<string, string>>();
+        foreach (var hold in new[] { false, true })
+        {
+            var directory = NewDirectory();
+            await using (var db = new Db(directory, mode))
+            {
+                db.Entries.AddRange(New(1, "a"), New(2, "a"), New(3, "b"));
+                await db.SaveChangesAsync();
+                await using var transaction = await db.Database.BeginTransactionAsync();
+                if (!hold)
+                    ((JsonColdStoreTransaction)transaction).WriteDocumentsAtEverySave();
+                await SavesAsync(db);
+                await transaction.CommitAsync();
+            }
+
+            stores.Add(Decoded(directory, mode));
+        }
+
+        Assert.Equal(stores[0], stores[1]);
+    }
+
+    private sealed class LongNameDb(string path) : DbContext
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            modelBuilder.SharedTypeEntity<Dictionary<string, object>>(TooLong, entity =>
+            {
+                entity.IndexerProperty<int>("Id").ValueGeneratedNever();
+                entity.HasKey("Id");
+            });
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
             options.UseJsonColdStoreDatabase(path, builder => builder.UseFsyncOnWrite(false));
+    }
+
+    [Fact]
+    public async Task AnEntityWhoseFolderNameIsTooLongIsNamedWithTheLengthAndNothingIsSaved()
+    {
+        var directory = NewDirectory();
+        await using var db = new LongNameDb(directory);
+        db.Set<Dictionary<string, object>>(TooLong).Add(new Dictionary<string, object> { ["Id"] = 1 });
+
+        var exception = await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
+
+        Assert.Contains(TooLong, exception.Message, StringComparison.Ordinal);
+        Assert.Contains("folder name would have", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("at most 255", exception.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Path.Combine(directory, "entities")));
     }
 
     private static string NewDirectory() =>
