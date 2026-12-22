@@ -13,6 +13,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         JsonColdStoreStartupValidationResult startupValidationResult,
         JsonColdStoreRecordStore records,
         JsonColdStoreLegacyRecordStore legacyRecords,
+        JsonColdStoreEncryptionConversionResult? encryptionConversion,
         JsonColdStoreDatabaseLock? writerLock,
         bool ownsWriterLock)
     {
@@ -22,6 +23,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         StartupValidationResult = startupValidationResult;
         Records = records;
         LegacyRecords = legacyRecords;
+        EncryptionConversion = encryptionConversion;
         _writerLock = writerLock;
         _ownsWriterLock = ownsWriterLock;
     }
@@ -38,23 +40,38 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
 
     internal JsonColdStoreLegacyRecordStore LegacyRecords { get; }
 
+    /// <summary>
+    /// What this open did to encrypt a plain store, or null when it did nothing. A caller that has
+    /// EF's logger reports it through JsonColdStoreWriterOpenLog.
+    /// </summary>
+    internal JsonColdStoreEncryptionConversionResult? EncryptionConversion { get; }
+
     internal static async Task<JsonColdStoreDatabaseSession> OpenAsync(
         JsonColdStoreOptions options,
         bool acquireWriterLock = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        JsonColdStoreEncryptionConversionSettings? conversionSettings = null,
+        IReadOnlyCollection<string>? legacyFolders = null,
+        Action<string>? onEncrypting = null)
     {
         return await OpenCoreAsync(
             options,
             acquireWriterLock,
             existingWriterLock: null,
             ownsWriterLock: acquireWriterLock,
+            conversionSettings,
+            legacyFolders,
+            onEncrypting,
             cancellationToken);
     }
 
     internal static async Task<JsonColdStoreDatabaseSession> OpenWithExistingWriterLockAsync(
         JsonColdStoreOptions options,
         JsonColdStoreDatabaseLock writerLock,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        JsonColdStoreEncryptionConversionSettings? conversionSettings = null,
+        IReadOnlyCollection<string>? legacyFolders = null,
+        Action<string>? onEncrypting = null)
     {
         ArgumentNullException.ThrowIfNull(writerLock);
 
@@ -63,6 +80,9 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             acquireWriterLock: true,
             existingWriterLock: writerLock,
             ownsWriterLock: false,
+            conversionSettings,
+            legacyFolders,
+            onEncrypting,
             cancellationToken);
     }
 
@@ -71,6 +91,9 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         bool acquireWriterLock,
         JsonColdStoreDatabaseLock? existingWriterLock,
         bool ownsWriterLock,
+        JsonColdStoreEncryptionConversionSettings? conversionSettings,
+        IReadOnlyCollection<string>? legacyFolders,
+        Action<string>? onEncrypting,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -81,12 +104,31 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             if (acquireWriterLock && writerLock is null)
                 writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(options, cancellationToken);
 
+            // A wrong integrity key is refused before the first file of a plain store is touched.
+            if (acquireWriterLock)
+                await JsonColdStoreEncryptionConversion.RefuseWrongIntegrityKeyAsync(options, cancellationToken);
+
             JsonColdStoreStoreMetadata metadata;
             JsonColdStoreRecordStore records;
             JsonColdStoreRecoveryResult recoveryResult;
+            JsonColdStoreEncryptionConversionResult? conversion = null;
             if (acquireWriterLock)
             {
                 (metadata, records, recoveryResult) = await RecoverAsync(options, cancellationToken);
+
+                // A key on a plain store (or a conversion a crash left half done) is finished by a writer, never a reader.
+                var encrypted = await JsonColdStoreEncryptionConversion.EnsureEncryptedAsync(
+                    options,
+                    new JsonColdStoreCatalog(options),
+                    metadata,
+                    records,
+                    conversionSettings,
+                    legacyFolders,
+                    onEncrypting,
+                    cancellationToken);
+                metadata = encrypted.Metadata;
+                records = encrypted.Records;
+                conversion = encrypted.Conversion;
             }
             else
             {
@@ -111,6 +153,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
                 startupValidationResult,
                 records,
                 legacyRecords,
+                conversion,
                 writerLock,
                 ownsWriterLock);
         }

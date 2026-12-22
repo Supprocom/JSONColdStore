@@ -137,8 +137,13 @@ public sealed record JsonColdStoreIntegrityOptions
 /// <summary>Retention behavior for quarantined corrupt files.</summary>
 public sealed record JsonColdStoreQuarantineOptions
 {
-    /// <summary>How long quarantined files should be retained.</summary>
-    public TimeSpan Retention { get; init; } = TimeSpan.FromDays(30);
+    /// <summary>
+    /// How long damaged record files that a repair moved to <c>_quarantine/records</c> (and those that 0.2.0 moved there) are kept
+    /// before they are deleted. The default is <see cref="Timeout.InfiniteTimeSpan"/>: the library never deletes by itself.
+    /// Files in <c>_quarantine/kept</c> (broken plain JSON, names that are not record names, records whose keyed checksum does
+    /// not match) are never deleted by the library.
+    /// </summary>
+    public TimeSpan Retention { get; init; } = Timeout.InfiniteTimeSpan;
 }
 
 /// <summary>Cold index maintenance behavior.</summary>

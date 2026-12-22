@@ -82,7 +82,6 @@ public sealed class JsonColdStoreDirectReadTests
                 for (var number = 1; number <= 150; number++)
                 {
                     using var context = NewContext(root);
-                    // Both records are always written: a query could come back short while saves run.
                     context.Accounts.UpdateRange(
                         new DirectAccount { Id = 1, Name = "a", Version = number },
                         new DirectAccount { Id = 2, Name = "b", Version = number });

@@ -63,6 +63,17 @@ internal sealed class JsonColdStoreHashStore
             await WriteDocumentAsync(entityName, hashes, cancellationToken).ConfigureAwait(false);
     }
 
+    internal Task<Dictionary<string, string>> ReadAllAsync(
+        string entityName,
+        CancellationToken cancellationToken = default) =>
+        ReadDocumentAsync(entityName, cancellationToken);
+
+    internal Task WriteAllAsync(
+        string entityName,
+        Dictionary<string, string> hashes,
+        CancellationToken cancellationToken = default) =>
+        WriteDocumentAsync(entityName, hashes, cancellationToken);
+
     private async Task<Dictionary<string, string>> ReadDocumentAsync(
         string entityName,
         CancellationToken cancellationToken)
@@ -89,7 +100,8 @@ internal sealed class JsonColdStoreHashStore
                 .ConfigureAwait(false);
         }
 
-        var json = _protectDocuments && JsonColdStorePayloadCodec.IsEnvelope(bytes)
+        // The content decides: a store being encrypted holds plain and protected documents side by side.
+        var json = JsonColdStorePayloadCodec.IsEnvelope(bytes)
             ? JsonColdStorePayloadCodec.Decode(bytes, _options)
             : bytes;
         var document = JsonSerializer.Deserialize<Dictionary<string, string>>(json, HashJsonOptions);

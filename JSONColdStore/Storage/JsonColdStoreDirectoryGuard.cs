@@ -35,7 +35,18 @@ internal static class JsonColdStoreDirectoryGuard
     internal static string CreateDatabaseRoot(string databaseDirectory)
     {
         var root = JsonColdStorePathValidator.NormalizeDatabaseDirectory(databaseDirectory);
-        Directory.CreateDirectory(root);
+        try
+        {
+            Directory.CreateDirectory(root);
+        }
+        catch (IOException ex) when (File.Exists(root))
+        {
+            throw new IOException(
+                $"The store folder '{root}' can't be created, because a file with that name is in the way. "
+                + "Choose another folder name in UseJsonColdStoreDatabase, or move the file.",
+                ex);
+        }
+
         ThrowIfDatabaseRootIsReparsePoint(root);
         return root;
     }

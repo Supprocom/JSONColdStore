@@ -119,6 +119,16 @@ internal sealed class JsonColdStoreJournal
     internal Exception? Unfinished => _unfinished;
 
     /// <summary>
+    /// For an operation that is not a user's save (a conversion, a rebuild, a repair): its result would claim
+    /// something that isn't so while a commit is not in place, so it throws the reason instead of going on.
+    /// </summary>
+    internal void ThrowIfUnfinished()
+    {
+        if (_unfinished is { } unfinished)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(unfinished).Throw();
+    }
+
+    /// <summary>
     /// Stages, commits and publishes the batch, then empties it. Once the manifest is written the save
     /// counted: a failure to put its files in place is kept in <see cref="Unfinished"/>, not thrown, and
     /// the token is no longer looked at.
@@ -142,6 +152,10 @@ internal sealed class JsonColdStoreJournal
 
         var entry = await StageAsync(batch, cancellationToken).ConfigureAwait(false);
         batch.Clear();
+
+        // The manifest is the commit point: the save is decided, so a cancellation after it must not
+        // stop the publish and report a failure for a save that counts. A failure of the publish itself
+        // is kept in _unfinished and reported by the next write.
         try
         {
             await PublishAsync(entry, CancellationToken.None).ConfigureAwait(false);

@@ -34,7 +34,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
                 DiagnosticCounter.Empty,
                 DiagnosticCounter.Empty,
                 DiagnosticCounter.Empty,
-                DiagnosticCounter.Empty,
+                default(JsonColdStoreQuarantineSummary),
                 snapshots: 0,
                 DiagnosticCounter.Empty,
                 DiagnosticCounter.Empty,
@@ -52,7 +52,9 @@ internal sealed class JsonColdStoreDiagnosticsStore
         var pendingManifests = CountFiles(skippedUnsafePaths, "_transactions", "pending", "*.json");
         var failedManifests = CountFiles(skippedUnsafePaths, "_transactions", "failed", "*.json");
         var stagedWrites = CountRecordFiles(skippedUnsafePaths, "_transactions", "staged");
-        var quarantineFiles = CountRecordFiles(skippedUnsafePaths, "_quarantine", "records");
+        var quarantineFiles = JsonColdStoreQuarantineNotice.Summarize(
+            _options.DatabaseDirectory,
+            path => RecordSkippedUnsafePath(skippedUnsafePaths, path));
         var snapshots = CountDirectories(skippedUnsafePaths, "_snapshots");
         var eventLogs = CountFiles(skippedUnsafePaths, "_events", "*.jsonl");
         var temporaryFiles = CountTemporaryFiles(_options.DatabaseDirectory, skippedUnsafePaths);
@@ -80,7 +82,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
         DiagnosticCounter pendingManifests,
         DiagnosticCounter failedManifests,
         DiagnosticCounter stagedWrites,
-        DiagnosticCounter quarantineFiles,
+        JsonColdStoreQuarantineSummary quarantineFiles,
         int snapshots,
         DiagnosticCounter eventLogs,
         DiagnosticCounter temporaryFiles,
@@ -111,11 +113,16 @@ internal sealed class JsonColdStoreDiagnosticsStore
             LegacyChecksumSidecarFileCount =
                 entityDiagnostics.Sum(entity => entity.LegacyChecksumSidecarFileCount),
             LegacySharedRowsFileCount = entityDiagnostics.Sum(entity => entity.LegacySharedRowsFileCount),
+            EncryptionPending = metadata?.EncryptionPending ?? false,
+            EncryptedExistingStoreAt = metadata?.EncryptedExistingStoreAt,
+            EncryptedExistingFileCount = metadata?.EncryptedExistingFiles ?? 0,
             PlaintextProtectedDocumentCount = plaintextProtectedDocuments.Count,
             PendingManifestCount = pendingManifests.Count,
             FailedManifestCount = failedManifests.Count,
             StagedWriteCount = stagedWrites.Count,
             QuarantineFileCount = quarantineFiles.Count,
+            QuarantineBytes = quarantineFiles.Bytes,
+            OldestQuarantineAt = quarantineFiles.Oldest,
             SnapshotCount = snapshots,
             EventLogFileCount = eventLogs.Count,
             TemporaryFileCount = temporaryFiles.Count,
@@ -469,6 +476,9 @@ internal sealed class JsonColdStoreDiagnosticsStore
             var count = 0;
             foreach (var childDirectory in Directory.EnumerateDirectories(directory))
             {
+                if (Path.GetFileName(childDirectory).StartsWith(JsonColdStoreSnapshotStore.IncompletePrefix, StringComparison.Ordinal))
+                    continue;
+
                 if (JsonColdStoreDirectoryWalker.IsReparsePoint(childDirectory))
                 {
                     RecordSkippedUnsafePath(skippedUnsafePaths, childDirectory);
