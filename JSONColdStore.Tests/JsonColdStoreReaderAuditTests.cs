@@ -13,19 +13,22 @@ public sealed class JsonColdStoreReaderAuditTests
     {
         var root = NewDirectory();
         SeedStore(root);
-        await StagePartlyAppliedSaveAsync(root);
+        var writer = await StagePartlyAppliedSaveAsync(root, holdWriterLock: true);
 
         using var context = NewContext(root);
         var count = Task.Run(() => context.Accounts.AsNoTracking().Count());
         var any = Task.Run(() => context.Accounts.AsNoTracking().Any(a => a.Id == 2));
         var found = Task.Run(() => context.Accounts.AsNoTracking().FirstOrDefault(a => a.Id == 3)?.Name);
         var indexed = Task.Run(() => context.Accounts.AsNoTracking().Where(a => a.Name == "b").Count());
-        await FinishTheSaveSoonAsync(root);
+        await FinishTheSaveSoonAsync(writer!);
 
         Assert.Equal(2, await count);
         Assert.False(await any);
         Assert.Equal("new", await found);
         Assert.Equal(0, await indexed);
+
+        // The save is in place and nothing is left pending, whoever finished it.
+        Assert.Empty(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
     }
 
     [Fact]
@@ -57,48 +60,67 @@ public sealed class JsonColdStoreReaderAuditTests
         Assert.Equal(1, during.RecordFileCount);
     }
 
-    // The entry is committed and its first operations are applied; a writer is "still publishing".
-    private static async Task StagePartlyAppliedSaveAsync(string root)
+    // The entry is committed and its first operations are applied; a writer is "still publishing". With
+    // holdWriterLock the writer is really at work: it keeps the lock, as a real writer does, and the caller
+    // finishes the save and releases the lock.
+    private static async Task<JsonColdStoreDatabaseSession?> StagePartlyAppliedSaveAsync(string root, bool holdWriterLock = false)
     {
         var options = OptionsFor(root);
         using var context = NewContext(root);
-        await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
-        var batch = new JsonColdStoreJournalBatch();
-        var store = new JsonColdStoreEntityRecordStore(
-            session,
-            JsonColdStoreModelDescriptor.Create(context.Model),
-            batch);
-        await store.WriteEntityAsync(new DirectAccount { Id = 1, Name = "overwritten", Version = 5 }, typeof(DirectAccount));
-        await store.DeleteEntityAsync(new DirectAccount { Id = 2 }, typeof(DirectAccount));
-        await store.WriteEntityAsync(new DirectAccount { Id = 3, Name = "new", Version = 5 }, typeof(DirectAccount));
-        var entry = await session.Records.Journal.StageAsync(batch);
-
-        foreach (var operation in entry.Manifest.Operations.Take(4))
+        var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
+        try
         {
-            if (operation.Action == JsonColdStoreJournal.PublishAction)
+            var batch = new JsonColdStoreJournalBatch();
+            var store = new JsonColdStoreEntityRecordStore(
+                session,
+                JsonColdStoreModelDescriptor.Create(context.Model),
+                batch);
+            await store.WriteEntityAsync(new DirectAccount { Id = 1, Name = "overwritten", Version = 5 }, typeof(DirectAccount));
+            await store.DeleteEntityAsync(new DirectAccount { Id = 2 }, typeof(DirectAccount));
+            await store.WriteEntityAsync(new DirectAccount { Id = 3, Name = "new", Version = 5 }, typeof(DirectAccount));
+            var entry = await session.Records.Journal.StageAsync(batch);
+
+            foreach (var operation in entry.Manifest.Operations.Take(4))
             {
-                File.Move(
-                    Path.Combine([root, .. operation.Staged!]),
-                    Path.Combine([root, .. operation.Target]),
-                    overwrite: true);
+                if (operation.Action == JsonColdStoreJournal.PublishAction)
+                {
+                    File.Move(
+                        Path.Combine([root, .. operation.Staged!]),
+                        Path.Combine([root, .. operation.Target]),
+                        overwrite: true);
+                }
+                else
+                {
+                    File.Delete(Path.Combine([root, .. operation.Target]));
+                }
             }
-            else
-            {
-                File.Delete(Path.Combine([root, .. operation.Target]));
-            }
+
+            Assert.True(JsonColdStoreCommitSequence.HasPendingManifest(options));
+        }
+        catch
+        {
+            await session.DisposeAsync();
+            throw;
         }
 
-        Assert.True(JsonColdStoreCommitSequence.HasPendingManifest(options));
+        if (holdWriterLock)
+            return session;
+
+        await session.DisposeAsync();
+        return null;
     }
 
-    // Opening a session with the writer lock completes the pending manifest, as a restarted writer would.
-    private static async Task FinishTheSaveSoonAsync(string root)
+    // The writer at work finishes its save, as a restarted writer would, and lets go of the lock.
+    private static async Task FinishTheSaveSoonAsync(JsonColdStoreDatabaseSession writer)
     {
         await Task.Delay(300);
         await Task.Run(async () =>
         {
-            await using var session = await JsonColdStoreDatabaseSession.OpenAsync(OptionsFor(root));
-            Assert.Equal(1, session.RecoveryResult.CompletedManifests);
+            await using (writer)
+            {
+                var result = await writer.Records.RecoverPendingManifestsAsync();
+                Assert.Equal(1, result.CompletedManifests);
+            }
         });
     }
 
