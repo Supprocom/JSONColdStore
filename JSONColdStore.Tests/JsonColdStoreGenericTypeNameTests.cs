@@ -54,7 +54,7 @@ public sealed class JsonColdStoreGenericTypeNameTests : IDisposable
     }
 
     [Fact]
-    public void OfTwoFoldersTheExactNameWinsElseTheOneWrittenLast()
+    public void OfTwoFoldersWithFullNamesTheExactOneWinsElseTheOneWrittenLast()
     {
         var first = Argument("1.0.0.0");
         var third = Argument("3.0.0.0");
@@ -79,6 +79,47 @@ public sealed class JsonColdStoreGenericTypeNameTests : IDisposable
     }
 
     [Fact]
+    public void TheFolderWithoutTheAssemblyPartsWinsAlsoOverTheExactName()
+    {
+        var argument = Argument("1.0.0.0");
+        var other = Path.Combine(_directory, "other");
+        var store = Path.Combine(_directory, "store");
+        Save(argument, store, 1);
+        // What an earlier version that saves into the same store adds: a folder with the full name.
+        Save(argument, other, 2);
+        var full = NameFolderByTheFullName(other, argument);
+        Directory.Move(FolderPath(other, full), FolderPath(store, full));
+
+        var warnings = new List<string>();
+        Assert.Equal([1], Ids(argument, store, warnings));
+
+        Assert.Contains(Path.GetFileName(FolderPath(store, full)), Assert.Single(warnings), StringComparison.Ordinal);
+        Save(argument, store, 3);
+        Assert.Equal([1, 3], Ids(argument, store));
+        Assert.Equal(2, FolderNames(store).Length);
+    }
+
+    // Two assemblies of different names with a type of the same name: the names of Box of each are equal without the
+    // assembly parts.
+    [Fact]
+    public void AModelCannotHoldTwoTypesThatDifferInTheAssemblyOnly()
+    {
+        var first = typeof(Box<>).MakeGenericType(Argument("1.0.0.0"));
+        var second = typeof(Box<>).MakeGenericType(Argument("1.0.0.0", "JsonColdStoreOtherArgument"));
+        var builder = new ModelBuilder();
+
+        var refused = Record.Exception(() =>
+        {
+            builder.Entity(first);
+            builder.Entity(second);
+        });
+
+        Assert.True(
+            refused is not null || builder.Model.GetEntityTypes().Count() < 2,
+            string.Join(", ", builder.Model.GetEntityTypes().Select(type => type.ClrType.FullName)));
+    }
+
+    [Fact]
     public void ANonGenericTypeKeepsItsName()
     {
         using var context = new PlainContext(_directory);
@@ -89,9 +130,9 @@ public sealed class JsonColdStoreGenericTypeNameTests : IDisposable
     }
 
     // A type of the same name from an assembly of the same name: what two versions of an app see.
-    private static Type Argument(string version)
+    private static Type Argument(string version, string assembly = "JsonColdStoreSharedArgument")
     {
-        var name = new AssemblyName("JsonColdStoreSharedArgument") { Version = new Version(version) };
+        var name = new AssemblyName(assembly) { Version = new Version(version) };
         return AssemblyBuilder.DefineDynamicAssembly(name, AssemblyBuilderAccess.Run)
             .DefineDynamicModule(name.Name!)
             .DefineType("Shared.Argument", TypeAttributes.Public | TypeAttributes.Class)

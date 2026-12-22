@@ -56,7 +56,9 @@ internal static partial class JsonColdStoreEntityNames
             ? entityType.ClrType.FullName
             : entityType.Name;
 
-    // Today's exact name, else the one written last, else the name without the assembly parts.
+    // The name without the assembly parts, else today's exact name, else the one written last. Only a version that
+    // uses the name without the parts makes such a folder, so it holds the current records; an earlier version that
+    // saves afterwards makes one with the exact name.
     private static string Stored(DbContext context, string full, string plain)
     {
         var store = context.GetService<IDbContextOptions>()
@@ -89,11 +91,12 @@ internal static partial class JsonColdStoreEntityNames
         if (folders.Count == 0)
             return plain;
 
-        var used = folders.Any(folder => folder.Name == full)
-            ? folders.First(folder => folder.Name == full)
-            : folders.OrderByDescending(folder => LastWritten(folder.Path))
-                .ThenBy(folder => folder.Name, StringComparer.Ordinal)
-                .First();
+        var used = folders
+            .OrderByDescending(folder => folder.Name == plain)
+            .ThenByDescending(folder => folder.Name == full)
+            .ThenByDescending(folder => LastWritten(folder.Path))
+            .ThenBy(folder => folder.Name, StringComparer.Ordinal)
+            .First();
         if (folders.Count > 1 && Reported.TryAdd(store + "|" + full, 0))
         {
             var others = string.Join(", ", folders.Where(folder => folder.Path != used.Path).Select(folder => folder.Path));
