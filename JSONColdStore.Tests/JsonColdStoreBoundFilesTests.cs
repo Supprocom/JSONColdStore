@@ -236,6 +236,42 @@ public sealed class JsonColdStoreBoundFilesTests
         Assert.Equal(before, Snapshot(directory));
     }
 
+    [Fact]
+    public async Task AStoreInTheFirstFormatIsNotConvertedUnderAnotherKeyId()
+    {
+        var directory = NewDirectory();
+        await AddAsync(directory, Keys.Encryption, "a");
+        MakeVersion1(directory);
+        var options = Options(directory, Keys.Encryption);
+        var first = options with { Encryption = options.Encryption! with { KeyId = "first" } };
+        foreach (var file in Records(directory).Append(Path.Combine(directory, "_model.json")))
+        {
+            var json = JsonColdStorePayloadCodec.Decode(
+                await File.ReadAllBytesAsync(file),
+                options with { Integrity = options.Integrity with { VerifyOnRead = false } });
+            await File.WriteAllBytesAsync(file, JsonColdStorePayloadCodec.Encode(json, first));
+        }
+
+        var before = Snapshot(directory);
+
+        await using (var context = new BoundContext(directory, Keys.Encryption, keyId: "second"))
+        {
+            context.Notes.Add(new Note { Id = "b" });
+            var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+            Assert.Contains("another key id", exception.ToString());
+        }
+
+        Assert.Equal(before, Snapshot(directory));
+
+        await using (var context = new BoundContext(directory, Keys.Encryption, keyId: "first"))
+        {
+            context.Notes.Add(new Note { Id = "b" });
+            await context.SaveChangesAsync();
+        }
+
+        Assert.Equal(["a", "b"], await ReadIdsAsync(directory, Keys.Encryption));
+    }
+
     // ----- helpers ------------------------------------------------------------------------------
 
     private static async Task TakeFilesAsync(string directory, Keys keys)
@@ -356,7 +392,8 @@ public sealed class JsonColdStoreBoundFilesTests
         int minimumFormat = 1,
         byte integrityByte = 1,
         byte encryptionByte = 0,
-        bool checksums = true)
+        bool checksums = true,
+        string? keyId = null)
         : DbContext
     {
         public DbSet<Note> Notes => Set<Note>();
@@ -372,7 +409,11 @@ public sealed class JsonColdStoreBoundFilesTests
                 {
                     var key = new byte[32];
                     key[0] = encryptionByte;
-                    builder.UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(key));
+                    builder.UseEncryption(new JsonColdStoreEncryptionOptions
+                    {
+                        Key = JsonColdStoreEncryptionKey.FromBytes(key),
+                        KeyId = keyId,
+                    });
                 }
                 if (keys is Keys.Integrity or Keys.Both)
                 {

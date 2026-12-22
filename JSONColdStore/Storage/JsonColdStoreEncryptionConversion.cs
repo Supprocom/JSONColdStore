@@ -148,6 +148,27 @@ internal sealed class JsonColdStoreEncryptionConversion
         }
     }
 
+    // Files under another key id can be read with that id or with none, but not once the store says that every file
+    // is in the new format. All are looked at before the first change: one conversion reads them all anyway.
+    private static async Task RefuseAnotherKeyIdAsync(JsonColdStoreOptions options, CancellationToken cancellationToken)
+    {
+        if (options.Encryption is not { KeyId.Length: > 0 })
+            return;
+
+        foreach (var path in EnumerateCheckedFiles(JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory)))
+        {
+            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(options, path, cancellationToken).ConfigureAwait(false);
+            var place = JsonColdStoreFilePath.In(options.DatabaseDirectory, path);
+            if (JsonColdStorePayloadCodec.IsOfAnotherKeyId(bytes, options, place))
+                throw AnotherKeyId(place, "Nothing was changed.");
+        }
+    }
+
+    private static InvalidOperationException AnotherKeyId(JsonColdStoreFilePath file, string state) =>
+        new(
+            $"The file {file.Value} was encrypted with the store's key under another key id than the configured one. "
+            + state + " Configure the key id that the store was written with, or none.");
+
     /// <summary>
     /// The one entry point, for writers: switches a plain store to encrypted when a key is configured,
     /// and converts it while the metadata says so. Returns the store's new metadata and record store.
@@ -192,6 +213,9 @@ internal sealed class JsonColdStoreEncryptionConversion
                 + string.Join(", ", plain)
                 + ". Nothing was changed. Move them out of the store, or convert it once without RequireEncryptedStore.");
         }
+
+        if (rewrite || metadata.FileFormatPending)
+            await RefuseAnotherKeyIdAsync(options, cancellationToken).ConfigureAwait(false);
 
         if (rewrite)
         {
@@ -849,7 +873,10 @@ internal sealed class JsonColdStoreEncryptionConversion
         }
         catch (CryptographicException)
         {
-            // Damaged without a checksum, or another key id: it stays as it is, and every other file is converted.
+            if (JsonColdStorePayloadCodec.IsOfAnotherKeyId(bytes, _options, from))
+                throw AnotherKeyId(from, "The conversion stopped there and goes on with the next save.");
+
+            // Damaged without a checksum: it stays as it is, and every other file is converted.
             _undecryptable.Add(from.Value);
             return null;
         }
