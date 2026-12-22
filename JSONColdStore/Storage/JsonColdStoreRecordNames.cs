@@ -20,11 +20,14 @@ internal sealed class JsonColdStoreRecordNames
     private readonly JsonColdStoreOptions _options;
     private readonly JsonColdStoreSealedNames? _sealed;
     private readonly bool _pending;
+    // Where the ids of this folder are listed: what a long name can be matched against.
+    private readonly string[] _list;
     // The names that don't give their id back, with the ids known for them.
     private Dictionary<string, string>? _longIds;
 
-    private JsonColdStoreRecordNames(JsonColdStoreOptions options, string folder)
+    private JsonColdStoreRecordNames(JsonColdStoreOptions options, string folder, string[]? list = null)
     {
+        _list = list ?? ["entities", folder, "hashes.json"];
         _options = options;
         Folder = folder;
         if (options is { Encryption: { } encryption, Files: { Encrypted: true, Format: >= JsonColdStoreFileBinding.CheckedFormat } files })
@@ -42,6 +45,10 @@ internal sealed class JsonColdStoreRecordNames
 
     internal static JsonColdStoreRecordNames ForEntity(JsonColdStoreOptions options, string entityName) =>
         new(options, JsonColdStoreNameEncoder.EncodePathSegment(entityName));
+
+    /// <summary>For the files of an old-layout folder, which are listed in the folder itself.</summary>
+    internal static JsonColdStoreRecordNames ForOldLayout(JsonColdStoreOptions options, string folder) =>
+        new(options, folder, JsonColdStoreOldLayout.Segments(folder));
 
     /// <summary>For the files of a records directory.</summary>
     internal static JsonColdStoreRecordNames ForDirectory(JsonColdStoreOptions options, string recordsDirectory) =>
@@ -133,18 +140,15 @@ internal sealed class JsonColdStoreRecordNames
         }
     }
 
-    /// <summary>
-    /// The file name of a record of the old layout, which is the id itself. An id too long to be sealed into its
-    /// name keeps it: the old layout has nothing that would list it.
-    /// </summary>
-    internal string OldLayoutName(string recordId) =>
-        _sealed is not null && Encoding.UTF8.GetByteCount(recordId) <= JsonColdStoreSealedNames.MaxSealedIdBytes
-            ? _sealed.Name(Folder, recordId)
-            : recordId;
+    /// <summary>The file name of a record of the old layout, which is the id itself where names aren't sealed.</summary>
+    internal string OldLayoutName(string recordId) => _sealed?.Name(Folder, recordId) ?? recordId;
 
     /// <summary>The id of an old-layout file name. Any text can be a key there, also one that looks sealed.</summary>
     internal string OldLayoutId(string name)
     {
+        if (_sealed is not null && JsonColdStoreSealedNames.IsLong(name))
+            return LongIds().GetValueOrDefault(name, name);
+
         if (_sealed is null || !JsonColdStoreSealedNames.IsSealed(name))
             return name;
 
@@ -180,10 +184,10 @@ internal sealed class JsonColdStoreRecordNames
             names[_sealed.Name(Folder, recordId)] = recordId;
     }
 
-    // What hashes.json lists. A document that can't be read lists nothing; it is reported where it is checked.
+    // What the list of the folder names. A document that can't be read lists nothing; it is reported where it is checked.
     private IEnumerable<string> ListedIds()
     {
-        string[] segments = ["entities", Folder, "hashes.json"];
+        var segments = _list;
         try
         {
             var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, segments);

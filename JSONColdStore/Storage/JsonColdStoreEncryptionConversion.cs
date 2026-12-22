@@ -170,6 +170,16 @@ internal sealed class JsonColdStoreEncryptionConversion
         var addKey = options.Integrity.Key is not null && !metadata.KeyedChecksums;
         var rewrite = encrypt || addKey || metadata.FileFormat < JsonColdStoreFileBinding.CheckedFormat;
 
+        // The conversion says so in the store file before it binds the first file: a store file of the first
+        // format beside bound files is not from a save.
+        if (metadata.FileFormat < JsonColdStoreFileBinding.BoundFormat
+            && !metadata.FileFormatPending
+            && !options.TakesFilesAsTheyAre
+            && catalog.HoldsSavedFiles(every: true))
+        {
+            throw JsonColdStoreCatalog.SavedFilesWithoutTheirStoreFile();
+        }
+
         // In a store that was already encrypted, a plain file is one reads refuse when encryption is required.
         var plain = !encrypt && !metadata.EncryptionPending && options.Encryption is not null
             && (rewrite || metadata.FileFormatPending)
@@ -218,7 +228,11 @@ internal sealed class JsonColdStoreEncryptionConversion
         var conversion = new JsonColdStoreEncryptionConversion(options, settings, legacyFolders);
         var files = await conversion.ConvertAsync(cancellationToken).ConfigureAwait(false);
         // What the files hold is written down before others are refused.
-        await JsonColdStoreHeads.RebuildAsync(options, metadata.Policy.EncryptionEnabled, cancellationToken)
+        await JsonColdStoreHeads.RebuildAsync(
+                options,
+                metadata.Policy.EncryptionEnabled,
+                cancellationToken,
+                conversion._legacyFolders)
             .ConfigureAwait(false);
         settings.AfterStep?.Invoke("heads");
         if (conversion._undecryptable.Count > 0)
@@ -694,7 +708,7 @@ internal sealed class JsonColdStoreEncryptionConversion
                 var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken)
                     .ConfigureAwait(false);
                 var encrypted = JsonColdStoreLegacyRecordStore.IsEncrypted(bytes);
-                var names = JsonColdStoreRecordNames.For(_options, name);
+                var names = JsonColdStoreRecordNames.ForOldLayout(_options, name);
                 var stem = Path.GetFileNameWithoutExtension(file);
                 // The one document of a shared type has no key in its name.
                 var target = names.Sealed && !fileName.StartsWith('_')
@@ -705,7 +719,22 @@ internal sealed class JsonColdStoreEncryptionConversion
 
                 // The new name and the removal of the old one in one step: a kill leaves one of them as the record.
                 var batch = new JsonColdStoreJournalBatch();
-                batch.Stage([name, target + ".json"], encrypted ? bytes : _legacy.Encrypt(bytes));
+                var written = encrypted ? bytes : _legacy.Encrypt(bytes);
+                batch.Stage([name, target + ".json"], written);
+                // A long name doesn't give its id back: the folder lists it in the same step, so a conversion
+                // that is run again can still name it.
+                if (JsonColdStoreSealedNames.IsLong(target) && !string.Equals(target, stem, StringComparison.Ordinal))
+                {
+                    var listPath = JsonColdStoreOldLayout.Segments(name);
+                    var list = new SortedDictionary<string, string>(
+                        JsonColdStoreOldLayout.ReadUnchecked(_options, name),
+                        StringComparer.Ordinal)
+                    {
+                        [names.OldLayoutId(stem)] = JsonColdStoreHashStore.ComputeHash(written),
+                    };
+                    batch.Stage(listPath, JsonColdStoreHeads.EncodeList(_options, listPath, list));
+                }
+
                 if (!string.Equals(target, stem, StringComparison.Ordinal))
                     batch.Delete([name, fileName]);
 
@@ -741,6 +770,7 @@ internal sealed class JsonColdStoreEncryptionConversion
                 ? null
                 : _options.Encryption with { RequireEncryptedStore = false },
             MinimumFileFormat = 1,
+            TakesFilesAsTheyAre = false,
         };
         foreach (var snapshot in Directory.EnumerateDirectories(snapshotsDirectory).Order(StringComparer.Ordinal))
         {

@@ -17,6 +17,10 @@ public sealed record JsonColdStoreOptions
     /// </summary>
     public int MinimumFileFormat { get; init; } = 1;
 
+    // Set by a repair that was asked to take the files as they are: it may open a store whose files are saved ones
+    // while its _store.json is missing or of the first format.
+    internal bool TakesFilesAsTheyAre { get; init; }
+
     /// <summary>Set for each open store from its store file.</summary>
     internal Storage.JsonColdStoreFileBinding? Files { get; init; }
 

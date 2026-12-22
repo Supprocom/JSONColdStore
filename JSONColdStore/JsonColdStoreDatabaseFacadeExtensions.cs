@@ -234,6 +234,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             {
                 VerifyOnRead = storeOptions.Integrity.EnableChecksums,
             },
+            TakesFilesAsTheyAre = takeFilesAsTheyAre,
             // The check of every record at the start would stop on the very files to be repaired.
             StartupMode = takeFilesAsTheyAre ? JsonColdStoreStartupMode.MetadataOnly : storeOptions.StartupMode,
         };
@@ -264,6 +265,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                 session.Options,
                 session.Metadata.Policy.EncryptionEnabled,
                 entityStore.RecordIdsOfDocument,
+                JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(JsonColdStoreModelDescriptor.Create(context)),
                 cancellationToken);
         }
 

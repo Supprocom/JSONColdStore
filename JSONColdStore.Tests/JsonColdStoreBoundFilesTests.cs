@@ -166,6 +166,8 @@ public sealed class JsonColdStoreBoundFilesTests
 
         Assert.False(File.Exists(Path.Combine(directory, "_store.json")));
         Assert.Equal(before, Snapshot(directory));
+        // The files are a converted store's: with the right key, only a repair that takes them opens it again.
+        await TakeFilesAsync(directory, Keys.Encryption);
         await AddAsync(directory, Keys.Encryption, "b");
         Assert.Equal(["a", "b"], await ReadIdsAsync(directory, Keys.Encryption));
     }
@@ -197,6 +199,10 @@ public sealed class JsonColdStoreBoundFilesTests
 
         if (!planted)
         {
+            var refused = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+            Assert.Contains("takeFilesAsTheyAre", refused.ToString(), StringComparison.Ordinal);
+            Assert.Equal(before, Snapshot(directory));
+            await context.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
             await context.SaveChangesAsync();
             Assert.Equal(["a", "b"], await ReadIdsAsync(directory, Keys.Integrity));
             return;
@@ -231,6 +237,12 @@ public sealed class JsonColdStoreBoundFilesTests
     }
 
     // ----- helpers ------------------------------------------------------------------------------
+
+    private static async Task TakeFilesAsync(string directory, Keys keys)
+    {
+        await using var context = new BoundContext(directory, keys);
+        await context.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
+    }
 
     private static JsonColdStoreOptions Options(string directory, Keys keys, bool checksums = true)
     {

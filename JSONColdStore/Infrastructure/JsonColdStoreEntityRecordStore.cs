@@ -102,10 +102,8 @@ internal sealed class JsonColdStoreEntityRecordStore
             return;
         }
 
-        if (_session.LegacyRecords.GetExistingRecordPath(descriptor, recordId) is { } path)
-        {
-            _batch.Delete(JsonColdStoreFilePath.In(_session.Options.DatabaseDirectory, path).Value.Split('/'));
-        }
+        // Where the old-layout files are listed, the file and its line go in the same save.
+        _session.LegacyRecords.StageDelete(_batch, descriptor, recordId);
     }
 
     internal async Task WriteEntityAsync<TEntity>(
@@ -693,7 +691,16 @@ internal sealed class JsonColdStoreEntityRecordStore
             imported++;
         }
 
-        _session.LegacyRecords.DeleteSharedRowsIfExists(descriptor);
+        if (_batch is null)
+        {
+            _session.LegacyRecords.DeleteSharedRowsIfExists(descriptor);
+        }
+        else
+        {
+            _session.LegacyRecords.StageDeleteSharedRows(_batch, descriptor);
+            await CommitAsync(cancellationToken);
+        }
+
         return imported;
     }
 
@@ -1535,10 +1542,15 @@ internal sealed class JsonColdStoreEntityRecordStore
     /// </summary>
     internal IEnumerable<string> RecordIdsOfDocument(string entityFolder, byte[] payload)
     {
+        // An entity's folder, or a folder of the old layout.
         var descriptor = _modelDescriptor.Entities.FirstOrDefault(candidate => string.Equals(
-            JsonColdStoreNameEncoder.EncodePathSegment(candidate.EntityName),
-            entityFolder,
-            StringComparison.Ordinal));
+                JsonColdStoreNameEncoder.EncodePathSegment(candidate.EntityName),
+                entityFolder,
+                StringComparison.Ordinal))
+            ?? _modelDescriptor.Entities.FirstOrDefault(candidate => string.Equals(
+                JsonColdStoreLegacyRecordStore.GetLegacyEntityDirectoryName(candidate),
+                entityFolder,
+                StringComparison.Ordinal));
         if (descriptor is null)
             return [];
 

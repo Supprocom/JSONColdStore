@@ -361,18 +361,16 @@ public sealed class JsonColdStoreAddedKeyTests
         File.Delete(Path.Combine(store.Directory, "_model.json"));
         var addedBytes = File.ReadAllBytes(added);
 
-        await AddAsync(store, withKey: true, 7);
-
+        // The other files are a converted store's, so without its store file nothing is opened or written.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => AddAsync(store, withKey: true, 7));
         await using (var context = store.Context(withKey: true))
         {
             await Assert.ThrowsAsync<InvalidOperationException>(
-                async () => await context.Database.ReadJsonColdStoreAsync<Person>(1));
-            Assert.NotNull(await context.Database.ReadJsonColdStoreAsync<Person>(5));
-            var diagnostics = await context.Database.GetJsonColdStoreDiagnosticsAsync();
-            Assert.Null(diagnostics.EncryptedExistingStoreAt);
+                async () => await context.Database.ReadJsonColdStoreAsync<Person>(5));
         }
 
         Assert.Equal(addedBytes, File.ReadAllBytes(added));
+        Assert.False(File.Exists(Path.Combine(store.Directory, "_store.json")));
     }
 
     [Theory]

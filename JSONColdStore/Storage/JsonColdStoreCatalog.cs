@@ -29,13 +29,127 @@ internal sealed class JsonColdStoreCatalog
 
         var storeFile = GetStoreFilePath();
         if (StoreFileExists(storeFile))
-            return await LoadAndValidateAsync(cancellationToken);
+        {
+            var stored = await LoadAndValidateAsync(cancellationToken);
+            if (stored.TakenAsFound)
+            {
+                await WriteMetadataAsync(stored, cancellationToken);
+                await AppendTakenAsFoundAsync(
+                    stored,
+                    "_store.json was of the first format beside saved files; a repair took them as they are.",
+                    cancellationToken);
+            }
 
-        ThrowIfFormat3LostItsStoreFile();
+            return stored;
+        }
 
         var metadata = NewStoreMetadata();
+        var takenAsFound = _options.TakesFilesAsTheyAre
+            && (_options.Encryption is not null || _options.Integrity.Key is not null)
+            && (HasHeadsFile() || FindBoundFile() is not null);
         await WriteMetadataAsync(metadata, cancellationToken);
+        if (takenAsFound)
+        {
+            await AppendTakenAsFoundAsync(metadata, "_store.json was missing; a repair took the files as they are.",
+                cancellationToken);
+        }
+
         return metadata;
+    }
+
+    private async Task AppendTakenAsFoundAsync(
+        JsonColdStoreStoreMetadata metadata,
+        string detail,
+        CancellationToken cancellationToken)
+    {
+        var files = new JsonColdStoreFileBinding();
+        files.Take(metadata);
+        await new JsonColdStoreEventLog(_options with { Files = files }, metadata.Policy.EncryptionEnabled)
+            .AppendAsync(
+                "store.taken-as-found",
+                detail: detail,
+                cancellationToken: cancellationToken,
+                evenIfDisabled: true);
+    }
+
+    internal static InvalidOperationException SavedFilesWithoutTheirStoreFile() => new(
+        "This JSONColdStore folder has files of a converted store, and its _store.json is missing or of the first "
+        + "format. Nothing was changed. Restore the whole store from a full backup, or call "
+        + "RepairJsonColdStoreAsync(takeFilesAsTheyAre: true) to keep the files as they are now.");
+
+    // What is wrong with the key is said first.
+    private void ThrowForSavedFilesWithoutStoreFile()
+    {
+        if (_options.Encryption is null && FilesAreEncrypted())
+        {
+            throw new InvalidOperationException(
+                "This JSONColdStore database is encrypted and requires a configured encryption key.");
+        }
+
+        ThrowIfNoEncryptedFileDecrypts();
+        throw SavedFilesWithoutTheirStoreFile();
+    }
+
+    /// <summary>
+    /// Whether there are files only a converted store has: <c>_heads.json</c>, a bound <c>_model.json</c> or a bound
+    /// record. Without <paramref name="every"/> only the first record of each entity is looked at, which is cheap
+    /// enough for every open.
+    /// </summary>
+    internal bool HoldsSavedFiles(bool every)
+    {
+        if (HasHeadsFile())
+            return true;
+
+        var model = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "_model.json");
+        if (JsonColdStoreFileSystem.FileExists(model) && IsBoundFile(model))
+            return true;
+
+        var entities = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "entities");
+        if (!JsonColdStoreFileSystem.DirectoryExists(entities))
+            return false;
+
+        foreach (var entity in Directory.EnumerateDirectories(entities))
+        {
+            var records = Path.Combine(entity, "records");
+            if (!JsonColdStoreFileSystem.DirectoryExists(records))
+                continue;
+
+            var files = Directory.EnumerateFiles(records, "*.jcs");
+            if ((every ? files : files.Take(1)).Any(IsBoundFile))
+                return true;
+        }
+
+        return false;
+    }
+
+    // The header says it; the rest of the file is not read.
+    private static bool IsBoundFile(string path)
+    {
+        JsonColdStoreFileGuard.ThrowIfReparsePoint(path, "The JSONColdStore file cannot be a reparse point.");
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        Span<byte> header = stackalloc byte[64];
+        var read = stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
+        return JsonColdStorePayloadCodec.IsBoundEnvelope(header[..read]);
+    }
+
+    // For a repair that takes the files as they are: what the store file has to say about saved files.
+    private JsonColdStoreStoreMetadata TakeSavedFiles(JsonColdStoreStoreMetadata metadata)
+    {
+        var found = FindBoundFile();
+        return metadata with
+        {
+            FileFormat = JsonColdStoreFileBinding.CheckedFormat,
+            FileFormatPending = false,
+            EncryptionPending = false,
+            StoreId = found?.StoreId ?? metadata.StoreId,
+            KeyedChecksums = _options.Integrity.Key is not null && found is { Keyed: true },
+            Policy = metadata.Policy with
+            {
+                EncryptionEnabled = metadata.Policy.EncryptionEnabled
+                    || (_options.Encryption is not null && FilesAreEncrypted()),
+            },
+            TakenAsFound = true,
+        };
     }
 
     /// <summary>
@@ -71,18 +185,23 @@ internal sealed class JsonColdStoreCatalog
         // A store with a key has bound files from the start. Files already bound keep their store id, so a lost
         // _store.json doesn't make them unreadable.
         var protects = _options.Encryption is not null || _options.Integrity.Key is not null;
-        var found = protects ? FindBoundFile() : null;
+        var found = HoldsStoreContent() ? FindBoundFile() : null;
         var hasHeads = HasHeadsFile();
         ThrowIfFoundFilesAreBelowMinimum(found, hasHeads);
+        // A save writes _store.json before the first file it binds, so without it these are not left by one.
+        if ((found is not null || hasHeads) && !(_options.TakesFilesAsTheyAre && protects))
+            throw SavedFilesWithoutTheirStoreFile();
+
         if (protects)
         {
             var empty = found is null && !FolderHoldsFilesBesidesLocks();
             metadata = metadata with
             {
-                FileFormat = found is not null && !hasHeads
-                    ? JsonColdStoreFileBinding.BoundFormat
-                    : JsonColdStoreFileBinding.CheckedFormat,
-                FileFormatPending = found is null && !empty && MayConvertFoundFiles(),
+                FileFormat = JsonColdStoreFileBinding.CheckedFormat,
+                // Where only old-layout files are there, they are converted and listed also when the store has
+                // to be encrypted from the start; a plain one among them is refused by the conversion.
+                FileFormatPending = found is null && !hasHeads && !empty
+                    && (MayConvertFoundFiles() || (_options.MinimumFileFormat <= 1 && !HoldsEntityFiles())),
                 KeyedChecksums = _options.Integrity.Key is not null && (empty || found is { Keyed: true }),
                 StoreId = found?.StoreId ?? metadata.StoreId,
             };
@@ -96,6 +215,12 @@ internal sealed class JsonColdStoreCatalog
             metadata = metadata with { EncryptionPending = true };
 
         return metadata;
+    }
+
+    private bool HoldsEntityFiles()
+    {
+        var entities = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "entities");
+        return Directory.Exists(entities) && JsonColdStoreDirectoryWalker.EnumerateFiles(entities).Any();
     }
 
     private void ThrowIfBelowMinimum(JsonColdStoreStoreMetadata metadata)
@@ -265,8 +390,18 @@ internal sealed class JsonColdStoreCatalog
         if (StoreFileExists(storeFile))
             return await LoadAndValidateAsync(cancellationToken);
 
-        // A reader of a folder with files and no store file holds it to the same minimum as a writer, and reads it
-        // as the writer's new store file would say.
+        // A reader of a folder with files and no store file holds it to the same minimum as a writer, refuses saved
+        // files, and reads the folder as the writer's new store file would say.
+        var empty = !HoldsStoreContent();
+        if (!empty && (HasHeadsFile() || FindBoundFile() is not null))
+        {
+            // A writer may have created the store while this looked at it.
+            if (StoreFileExists(storeFile))
+                return await LoadAndValidateAsync(cancellationToken);
+            if (!_options.TakesFilesAsTheyAre)
+                ThrowForSavedFilesWithoutStoreFile();
+        }
+
         return _options.MinimumFileFormat > 1 && HoldsStoreContent()
             ? NewStoreMetadata()
             : JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
@@ -297,8 +432,25 @@ internal sealed class JsonColdStoreCatalog
                 + "version can't open it. Nothing was changed. A copy of the store from before the update opens here.");
         }
 
+        // Only for a store opened with a key: the check protects nothing else, and every open would pay for it.
+        var withoutItsStoreFile = (_options.Encryption is not null || _options.Integrity.Key is not null)
+            && metadata.FileFormat < JsonColdStoreFileBinding.BoundFormat
+            && HoldsSavedFiles(every: _options.TakesFilesAsTheyAre);
+        if (withoutItsStoreFile && _options.TakesFilesAsTheyAre)
+            return TakeSavedFiles(metadata);
+
         Validate(metadata, JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes));
         ValidateFileFormat(metadata, bytes);
+        if (withoutItsStoreFile)
+        {
+            // A conversion may have written the store file anew while this looked at the files.
+            var again = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, GetStoreFilePath(), cancellationToken);
+            if (!again.AsSpan().SequenceEqual(bytes))
+                return await LoadAndValidateAsync(cancellationToken);
+
+            throw SavedFilesWithoutTheirStoreFile();
+        }
+
         return metadata;
     }
 
@@ -468,6 +620,10 @@ internal sealed record JsonColdStoreStoreMetadata
     public required string ProviderVersion { get; init; }
 
     public required JsonColdStoreStorePolicySnapshot Policy { get; init; }
+
+    /// <summary>Set on what a repair reads in place of a store file it has to write anew.</summary>
+    [JsonIgnore]
+    internal bool TakenAsFound { get; init; }
 
     /// <summary>
     /// Set when a key was added to a store that was written without one and the conversion is not
