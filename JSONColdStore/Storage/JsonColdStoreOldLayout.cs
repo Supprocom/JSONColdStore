@@ -15,6 +15,11 @@ internal static class JsonColdStoreOldLayout
 
     internal static string[] Segments(string folder) => [folder, FileName];
 
+    /// <summary>A folder the store makes for itself in its root, never one of the old layout, whatever a type is named.</summary>
+    internal static bool IsStoreFolder(string name) =>
+        name is "entities" or "_events" or JsonColdStoreDatabaseLock.LockDirectoryName or "_quarantine" or "_snapshots"
+            or "_transactions";
+
     internal static bool IsNotTheList(string path) =>
         !string.Equals(Path.GetFileName(path), FileName, StringComparison.Ordinal);
 

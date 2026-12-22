@@ -3688,7 +3688,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public async Task ReadJsonColdStoreIndexAsyncUsesLegacyIndexShard()
+    public async Task ReadJsonColdStoreIndexAsyncReadsLegacyRecordsBesideAnOldIndexShard()
     {
         var directory = TestDirectory("legacy-index-" + Guid.NewGuid().ToString("N"));
         var matchId = Guid.Parse("70000000-0000-0000-0000-000000000003");
@@ -3761,7 +3761,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public async Task ReadJsonColdStoreIndexAsyncUsesLegacyKeyScopedIndexShard()
+    public async Task ReadJsonColdStoreIndexAsyncReadsLegacyRecordsBesideAnOldKeyScopedIndexShard()
     {
         var directory = TestDirectory("legacy-key-scoped-index-" + Guid.NewGuid().ToString("N"));
         var matchId = Guid.Parse("70000000-0000-0000-0000-000000000006");
@@ -3793,7 +3793,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public async Task ReadJsonColdStoreIndexAsyncReturnsEmptyWhenLegacyKeyScopedShardIsMissing()
+    public async Task ReadJsonColdStoreIndexAsyncScansLegacyRecordsWhenLegacyKeyScopedShardIsMissing()
     {
         var directory = TestDirectory("legacy-missing-key-scoped-index-" + Guid.NewGuid().ToString("N"));
         var matchId = Guid.Parse("70000000-0000-0000-0000-000000000015");
@@ -3812,11 +3812,11 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             "Value",
             indexKey.ToString());
 
-        Assert.Empty(matches);
+        Assert.Equal(matchId, Assert.Single(matches).Id);
     }
 
     [Fact]
-    public async Task ReadJsonColdStoreIndexAsyncReturnsEmptyWhenLegacyKeyScopedValueIsNotGuid()
+    public async Task ReadJsonColdStoreIndexAsyncScansLegacyRecordsWhenLegacyKeyScopedValueIsNotGuid()
     {
         var directory = TestDirectory("legacy-key-scoped-index-nonguid-" + Guid.NewGuid().ToString("N"));
         var matchId = Guid.Parse("70000000-0000-0000-0000-000000000016");
@@ -3834,11 +3834,11 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             "Value",
             "legacy-key-not-guid");
 
-        Assert.Empty(matches);
+        Assert.Equal(matchId, Assert.Single(matches).Id);
     }
 
     [Fact]
-    public async Task ReadJsonColdStoreIndexAsyncRejectsReparsePointLegacyIndexShard()
+    public async Task ReadJsonColdStoreIndexAsyncNeverOpensReparsePointLegacyIndexShard()
     {
         var directory = TestDirectory("legacy-linked-index-" + Guid.NewGuid().ToString("N"));
         var outside = TestDirectory("legacy-linked-index-outside-" + Guid.NewGuid().ToString("N"));
@@ -3856,28 +3856,22 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         JsonColdStoreReparsePointTestHelper.CreateRequiredFileLink(
             shardPath,
             outsideFile,
-            nameof(ReadJsonColdStoreIndexAsyncRejectsReparsePointLegacyIndexShard));
+            nameof(ReadJsonColdStoreIndexAsyncNeverOpensReparsePointLegacyIndexShard));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
         builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
 
         using var context = new WritableDbContext(builder.Options);
-        var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
-            () => context.Database.ReadJsonColdStoreIndexAsync<WritableEntity>(
-                "Value",
-                "legacy-linked-index-match"));
+        var matches = await context.Database.ReadJsonColdStoreIndexAsync<WritableEntity>(
+            "Value",
+            "legacy-linked-index-match");
 
-        AssertRedactedLegacyIndexShardException(
-            exception,
-            directory,
-            shardPath,
-            outsideFile,
-            outsidePayload);
+        Assert.Equal(matchId, Assert.Single(matches).Id);
         Assert.True(File.Exists(shardPath));
         Assert.Equal(outsidePayload, await File.ReadAllTextAsync(outsideFile));
     }
 
     [Fact]
-    public async Task ReadJsonColdStoreIndexAsyncRejectsReparsePointLegacyKeyScopedIndexShard()
+    public async Task ReadJsonColdStoreIndexAsyncNeverOpensReparsePointLegacyKeyScopedIndexShard()
     {
         var directory = TestDirectory("legacy-linked-key-scoped-index-" + Guid.NewGuid().ToString("N"));
         var outside = TestDirectory("legacy-linked-key-scoped-index-outside-" + Guid.NewGuid().ToString("N"));
@@ -3898,22 +3892,16 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         JsonColdStoreReparsePointTestHelper.CreateRequiredFileLink(
             shardPath,
             outsideFile,
-            nameof(ReadJsonColdStoreIndexAsyncRejectsReparsePointLegacyKeyScopedIndexShard));
+            nameof(ReadJsonColdStoreIndexAsyncNeverOpensReparsePointLegacyKeyScopedIndexShard));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
         builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
 
         using var context = new WritableDbContext(builder.Options);
-        var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
-            () => context.Database.ReadJsonColdStoreIndexAsync<WritableEntity>(
-                "Value",
-                indexKey.ToString()));
+        var matches = await context.Database.ReadJsonColdStoreIndexAsync<WritableEntity>(
+            "Value",
+            indexKey.ToString());
 
-        AssertRedactedLegacyIndexShardException(
-            exception,
-            directory,
-            shardPath,
-            outsideFile,
-            outsidePayload);
+        Assert.Equal(matchId, Assert.Single(matches).Id);
         Assert.True(File.Exists(shardPath));
         Assert.Equal(outsidePayload, await File.ReadAllTextAsync(outsideFile));
     }
@@ -4096,7 +4084,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public async Task LinqWhereUsesLegacyIndexShardWithoutCreatingMetadata()
+    public async Task LinqWhereReadsLegacyRecordsWithoutCreatingMetadata()
     {
         var directory = TestDirectory("query-legacy-index-" + Guid.NewGuid().ToString("N"));
         var id = Guid.Parse("80000000-0000-0000-0000-000000000007");
@@ -4301,7 +4289,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public async Task LinqToListAsyncUsesLegacyIndexShardWithoutCreatingMetadata()
+    public async Task LinqToListAsyncReadsLegacyRecordsWithoutCreatingMetadata()
     {
         var directory = TestDirectory("query-async-legacy-index-" + Guid.NewGuid().ToString("N"));
         var id = Guid.Parse("81000000-0000-0000-0000-000000000004");
@@ -5456,20 +5444,6 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         await File.WriteAllTextAsync(
             Path.Combine(indexDirectory, $"{indexKey:D}.json"),
             JsonSerializer.Serialize(recordIds.ToList(), new JsonSerializerOptions { WriteIndented = true }));
-    }
-
-    private static void AssertRedactedLegacyIndexShardException(
-        JsonColdStoreUnsafePathException exception,
-        string directory,
-        string shardPath,
-        string outsideFile,
-        string outsidePayload)
-    {
-        Assert.Contains("legacy index shard", exception.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain(directory, exception.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain(shardPath, exception.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain(outsideFile, exception.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain(outsidePayload, exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<string> CorruptStoredRecordAsync(string directory, Guid id)
