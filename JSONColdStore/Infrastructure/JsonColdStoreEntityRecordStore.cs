@@ -1939,14 +1939,26 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
 
         var materializationContext = new MaterializationContext(new ValueBuffer(values), descriptor.Context!);
+        var consumed = new bool[properties.Length];
+        object entity;
         if (entityType.ConstructorBinding?.ParameterBindings.Count > 0)
-            return descriptor.Materializer!.GetMaterializer(entityType)(materializationContext);
+        {
+            if (!entityType.GetComplexProperties().Any())
+                return descriptor.Materializer!.GetMaterializer(entityType)(materializationContext);
 
-        var entity = descriptor.Materializer!.GetEmptyMaterializer(entityType)(materializationContext);
+            // EF's materializer for this constructor also reads the complex values from a value buffer that
+            // holds the complex types' properties; they are read from their own JSON object instead.
+            entity = JsonColdStoreComplexValues.ConstructEntity(entityType, properties, values, consumed);
+        }
+        else
+        {
+            entity = descriptor.Materializer!.GetEmptyMaterializer(entityType)(materializationContext);
+        }
+
         for (var index = 0; index < properties.Length; index++)
         {
             var property = properties[index];
-            if (!present[index] || property.IsShadowProperty())
+            if (!present[index] || consumed[index] || property.IsShadowProperty())
                 continue;
 
             switch (property.GetMemberInfo(forMaterialization: true, forSet: true))
