@@ -139,6 +139,42 @@ public sealed class JsonColdStoreEntityFaultTests
             options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
     }
 
+    private sealed class LabelContext(string directory) : DbContext
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            modelBuilder.SharedTypeEntity<Dictionary<string, object>>("Label", entity =>
+            {
+                entity.IndexerProperty<string>("Id");
+                entity.IndexerProperty<string>("Name");
+                entity.HasKey("Id");
+            });
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(
+                directory,
+                store => store.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
+    }
+
+    // Every file of the store's folder with its bytes, without the writer lock's own folder.
+    private static string Files(string directory) =>
+        string.Join(
+            "\n",
+            Directory.GetFiles(directory, "*", SearchOption.AllDirectories)
+                .Select(file => Path.GetRelativePath(directory, file))
+                .Where(file => !file.StartsWith(JsonColdStoreDatabaseLock.LockDirectoryName, StringComparison.Ordinal))
+                .Order(StringComparer.Ordinal)
+                .Select(file => file + " " + Convert.ToHexString(File.ReadAllBytes(Path.Combine(directory, file)))));
+
+    private static async Task<string> OldLayoutAsync(string folder, params (string File, string Json)[] files)
+    {
+        var directory = NewDirectory();
+        Directory.CreateDirectory(Path.Combine(directory, folder));
+        foreach (var (file, json) in files)
+            await File.WriteAllTextAsync(Path.Combine(directory, folder, file), json);
+
+        return directory;
+    }
+
     private static string NewDirectory() =>
         Path.Combine(Path.GetTempPath(), "jsoncoldstore-entity-fault-tests", Guid.NewGuid().ToString("N"));
 
@@ -290,5 +326,64 @@ public sealed class JsonColdStoreEntityFaultTests
         var found = await read.Database.ReadJsonColdStoreIndexAsync<Painted>("Shade", 1);
 
         Assert.Equal("a,c", string.Join(",", found.Select(value => value.Id).Order(StringComparer.Ordinal)));
+    }
+
+    [Fact]
+    public async Task TwoOldLayoutFilesWithOneKeyAndDifferentContentStopTheImportAndChangeNothing()
+    {
+        var directory = await OldLayoutAsync(
+            nameof(Price),
+            ("1.5.json", "{\"Id\":1.5,\"Name\":\"one\"}"),
+            ("1.50.json", "{\"Id\":1.50,\"Name\":\"other\"}"));
+        var before = Files(directory);
+        await using var db = new PriceContext(directory);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => db.Database.EnsureCreatedAsync());
+
+        Assert.Contains("1.5.json", error.Message, StringComparison.Ordinal);
+        Assert.Contains("1.50.json", error.Message, StringComparison.Ordinal);
+        Assert.Equal(before, Files(directory));
+    }
+
+    [Fact]
+    public async Task TwoOldLayoutFilesWithOneKeyAndTheSameContentBecomeOneRecord()
+    {
+        var directory = await OldLayoutAsync(
+            nameof(Price),
+            ("1.5.json", "{\"Id\":1.5,\"Name\":\"one\"}"),
+            ("1.50.json", "{ \"Name\": \"one\", \"Id\": 1.50 }"));
+        await using var db = new PriceContext(directory);
+
+        await db.Database.EnsureCreatedAsync();
+
+        Assert.Equal("one", Assert.Single(await db.Database.ScanJsonColdStoreAsync<Price>()).Name);
+    }
+
+    [Fact]
+    public async Task TwoOldLayoutRowsWithOneKeyAndDifferentContentStopTheImportAndChangeNothing()
+    {
+        var directory = await OldLayoutAsync(
+            "Label",
+            ("_rows.json", "[{\"Id\":\"a\",\"Name\":\"one\"},{\"Id\":\"a\",\"Name\":\"other\"}]"));
+        var before = Files(directory);
+        await using var db = new LabelContext(directory);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => db.Database.EnsureCreatedAsync());
+
+        Assert.Contains("_rows.json", error.Message, StringComparison.Ordinal);
+        Assert.Equal(before, Files(directory));
+    }
+
+    [Fact]
+    public async Task TwoOldLayoutRowsWithOneKeyAndTheSameContentBecomeOneRecord()
+    {
+        var directory = await OldLayoutAsync(
+            "Label",
+            ("_rows.json", "[{\"Id\":\"a\",\"Name\":\"one\"},{\"Id\":\"a\",\"Name\":\"one\"}]"));
+        await using var db = new LabelContext(directory);
+
+        await db.Database.EnsureCreatedAsync();
+
+        Assert.Single(await db.Set<Dictionary<string, object>>("Label").ToListAsync());
     }
 }

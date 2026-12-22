@@ -228,6 +228,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
 
         using var writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(_options, cancellationToken).ConfigureAwait(false);
 
+        // Before anything is written: records of the old layout that can't all be brought over.
+        await ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(cancellationToken).ConfigureAwait(false);
+
         // New means the folder held no store at all: no store or model file, no record in either layout.
         var brandNew = !JsonColdStoreFileSystem.FileExists(markerFilePath) && HoldsNoStore();
         AfterTheLookForTests.Value?.Invoke();
@@ -251,6 +254,29 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, markerFilePath);
 
         return (existed, brandNew || markerPending);
+    }
+
+    // Read as a reader reads, which writes nothing. A store whose old-layout files are compared with what was
+    // saved, or must be encrypted, is only read rightly by the writer: it is checked there, before the import.
+    private async Task ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(CancellationToken cancellationToken)
+    {
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context);
+        if (_options.Encryption?.RequireEncryptedStore == true
+            || !modelDescriptor.Entities.Any(new JsonColdStoreLegacyRecordStore(_options).HasAnyRecordFile))
+        {
+            return;
+        }
+
+        await using var reader = await JsonColdStoreDatabaseSession.OpenAsync(
+            _options,
+            acquireWriterLock: false,
+            cancellationToken).ConfigureAwait(false);
+        if (JsonColdStoreHeads.Applies(reader.Options))
+            return;
+
+        await new JsonColdStoreEntityRecordStore(reader, modelDescriptor)
+            .ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private bool HoldsNoStore()
@@ -288,6 +314,7 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger)).ConfigureAwait(false);
         JsonColdStoreWriterOpenLog.Report(session, _logger);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
+        await entityStore.ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.ImportLegacyRecordsAsync(cancellationToken).ConfigureAwait(false);
         JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
