@@ -58,6 +58,15 @@ internal sealed class JsonColdStoreJournalBatch
 
     private void Set(string[] target, byte[]? content)
     {
+        // Every step of every save passes here before anything is written. A name the file system can't hold
+        // would be found only after the save counted, and the save could then never be finished.
+        if (!JsonColdStoreNameEncoder.FitsFileNames(target))
+        {
+            throw new InvalidOperationException(
+                $"The save would need a file or folder name longer than {JsonColdStoreNameEncoder.MaxFileNameLength} bytes "
+                + "(a key, or the name of an entity or index, is too long). Nothing was changed.");
+        }
+
         var key = Key(target);
         var file = new JsonColdStoreJournalPlannedFile(target, content);
         if (_positions.TryGetValue(key, out var position))

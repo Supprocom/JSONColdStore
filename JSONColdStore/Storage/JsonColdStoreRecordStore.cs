@@ -853,6 +853,14 @@ internal sealed class JsonColdStoreRecordStore
 
             if (journal is not null)
             {
+                // Looked at first: a step with such a name can't even be looked at on disk.
+                if (journal.Operations.Any(operation => !FitsFileNames(operation)))
+                {
+                    await SetAsideTooLongAsync(manifestPath, journal, failedDetails, cancellationToken);
+                    failed++;
+                    continue;
+                }
+
                 try
                 {
                     // The whole manifest is looked at before the first step is applied: with the content of a step gone,
@@ -892,6 +900,15 @@ internal sealed class JsonColdStoreRecordStore
             if (manifest is null)
             {
                 await SetAsideAsync(manifestPath, cancellationToken);
+                failed++;
+                continue;
+            }
+
+            if (!JsonColdStoreNameEncoder.FitsFileNames(manifest.TargetPathSegments)
+                || (manifest.StagedPathSegments is not null && !JsonColdStoreNameEncoder.FitsFileNames(manifest.StagedPathSegments)))
+            {
+                await SetAsideAsync(manifestPath, cancellationToken);
+                await LogNameTooLongAsync(manifest.ManifestId, cancellationToken);
                 failed++;
                 continue;
             }
@@ -999,6 +1016,69 @@ internal sealed class JsonColdStoreRecordStore
 
         return new JsonColdStoreRecoveryResult(completed, failed, deletedOrphanedStagedWrites);
     }
+
+    private static bool FitsFileNames(JsonColdStoreJournalOperation operation) =>
+        JsonColdStoreNameEncoder.FitsFileNames(operation.Target)
+        && (operation.Staged is null || JsonColdStoreNameEncoder.FitsFileNames(operation.Staged));
+
+    // A save that names a file the file system can't hold can never be applied; kept pending, it would stop every
+    // later access. It goes to failed/ with its staged files. Steps run in order, so those before the first such
+    // name may be in place already: then it is noted and reported like any save that is only partly there.
+    private async Task SetAsideTooLongAsync(
+        string manifestPath,
+        JsonColdStoreJournalManifest journal,
+        List<string> failedDetails,
+        CancellationToken cancellationToken)
+    {
+        var done = new List<string>();
+        var missing = new List<string>();
+        var notApplied = new List<string>();
+        foreach (var operation in journal.Operations)
+        {
+            var name = string.Join('/', operation.Target);
+            if (!FitsFileNames(operation))
+            {
+                missing.Add(name);
+                continue;
+            }
+
+            if (operation.Action != JsonColdStoreJournal.PublishAction || operation.Staged is null)
+                continue;
+
+            JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, operation.Staged);
+            var staged = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. operation.Staged]);
+            (JsonColdStoreFileSystem.FileExists(staged) ? notApplied : done).Add(name);
+        }
+
+        if (done.Count > 0)
+        {
+            var partly = new JsonColdStoreJournalContentMissingException(
+                $"The save {journal.JournalId:N} counted, but it names a file the file system can't hold: "
+                + $"{string.Join(", ", missing)}. Done: {string.Join(", ", done)}. "
+                + $"Not applied: {(notApplied.Count == 0 ? "none" : string.Join(", ", notApplied))}. "
+                + "This save is only partly in place: some records are new and some are old.",
+                done.Count)
+            {
+                Done = done,
+                Missing = missing,
+                NotApplied = notApplied,
+            };
+            failedDetails.Add(partly.Message);
+            await JsonColdStorePartialSaves.WriteNoteAsync(_options, journal.JournalId.ToString("N"), partly, cancellationToken);
+        }
+
+        await SetAsideAsync(manifestPath, cancellationToken);
+        await LogNameTooLongAsync(journal.JournalId, cancellationToken);
+    }
+
+    // Written also with the event log off: nothing else tells that a save was set aside.
+    private Task LogNameTooLongAsync(Guid manifestId, CancellationToken cancellationToken) =>
+        _eventLog.AppendAsync(
+            "manifest.failed",
+            manifestId: manifestId,
+            detail: "name-too-long",
+            cancellationToken: cancellationToken,
+            evenIfDisabled: true);
 
     /// <summary>A manifest that parses but lacks what a replay needs is as damaged as one that doesn't parse.</summary>
     private static void ThrowIfIncomplete(

@@ -144,6 +144,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             })];
         }
 
+        ThrowIfKeyTooLong(entries, modelDescriptor);
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
         entityStore.PendingDeletedRecordIds = pendingChanges.DeletedRecordIdsByEntity;
         await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
@@ -211,6 +212,28 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         await entityStore.CommitAsync(cancellationToken);
         JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
         return saved;
+    }
+
+    // Refused before anything looks at the store for such a key, with the entry that has it.
+    private static void ThrowIfKeyTooLong(IEnumerable<IUpdateEntry> entries, JsonColdStoreModelDescriptor modelDescriptor)
+    {
+        foreach (var entry in entries)
+        {
+            if (entry.EntityState is not (EntityState.Added or EntityState.Modified or EntityState.Deleted))
+                continue;
+
+            var descriptor = modelDescriptor.FindEntity(entry.EntityType);
+            var recordId = descriptor.CreateRecordIdFromEntity(entry.ToEntityEntry().Entity, entry);
+            var length = JsonColdStoreNameEncoder.GetRecordFileNameLength(recordId);
+            if (length > JsonColdStoreNameEncoder.MaxFileNameLength)
+            {
+                throw new DbUpdateException(
+                    $"The key of the JSONColdStore entity '{descriptor.EntityName}' is too long: the record's file name would "
+                    + $"have {length} characters, and at most {JsonColdStoreNameEncoder.MaxFileNameLength} are possible. "
+                    + "Nothing was saved.",
+                    [entry]);
+            }
+        }
     }
 
     // Stages the removal of the owned records of every owner this save removes or inserts, except those
