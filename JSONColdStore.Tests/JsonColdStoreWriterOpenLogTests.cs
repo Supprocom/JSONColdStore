@@ -31,6 +31,12 @@ public sealed class JsonColdStoreWriterOpenLogTests
         Assert.Contains("1 quarantined file ", line.Text, StringComparison.Ordinal);
         Assert.Contains(Path.Combine(root, "_quarantine"), line.Text, StringComparison.Ordinal);
         Assert.DoesNotContain(root, error, StringComparison.Ordinal);
+
+        // Once per process and folder through EF's logger too.
+        Save(root, 2, builder => builder.LogTo(
+            (id, level) => id.Id == QuarantinedFilesEventId,
+            data => lines.Add((data.EventId.Id, data.LogLevel, data.ToString()))));
+        Assert.Single(lines);
     }
 
     [Fact]
@@ -82,6 +88,7 @@ public sealed class JsonColdStoreWriterOpenLogTests
             $"Encrypting an existing store in {root}. This happens once.",
             lines[0].Text);
         Assert.DoesNotContain("files", lines[0].Text, StringComparison.Ordinal);
+        Assert.Equal(LogLevel.Warning, lines[0].Level);
         Assert.Contains("JSONColdStore encrypted an existing plain store", lines[1].Text, StringComparison.Ordinal);
         Assert.Contains(root, lines[1].Text, StringComparison.Ordinal);
         Assert.DoesNotContain("Encrypting an existing store", error, StringComparison.Ordinal);
@@ -95,7 +102,7 @@ public sealed class JsonColdStoreWriterOpenLogTests
     }
 
     [Fact]
-    public void WithoutAnyLoggingTheEncryptionWarningIsOneLineOnStandardErrorAndTheMessageBeforeItIsNot()
+    public void WithoutAnyLoggingX()
     {
         var root = NewDirectory();
         Save(root, 1, _ => { });
@@ -110,8 +117,9 @@ public sealed class JsonColdStoreWriterOpenLogTests
         var lines = error.Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Where(line => line.Contains(root, StringComparison.Ordinal))
             .ToArray();
-        var line = Assert.Single(lines);
-        Assert.Contains("EncryptedExistingStore", line, StringComparison.Ordinal);
+        Assert.Equal(2, lines.Length);
+        Assert.Single(lines, line => line.Contains("EncryptingExistingStore", StringComparison.Ordinal));
+        Assert.Single(lines, line => line.Contains("EncryptedExistingStore", StringComparison.Ordinal));
     }
 
     private static string CaptureStandardError(Action action)

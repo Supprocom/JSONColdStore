@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -17,6 +18,8 @@ internal static class JsonColdStoreWriterOpenLog
 {
     internal static readonly EventId QuarantinedFiles = new(63021, "JsonColdStore.QuarantinedFiles");
 
+    private static readonly ConcurrentDictionary<string, byte> QuarantineReported = new(StringComparer.Ordinal);
+
     internal static void Report(
         JsonColdStoreDatabaseSession session,
         IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
@@ -28,7 +31,11 @@ internal static class JsonColdStoreWriterOpenLog
         JsonColdStoreRecoveryLog.ReportFailedSaves(session, logger);
 
         var folder = session.Options.DatabaseDirectory;
-        if (JsonColdStoreQuarantineNotice.Describe(folder) is { } notice)
+
+        // Once per process and folder, like the failed saves: the notice scans the quarantine folders.
+        if (!QuarantineReported.ContainsKey(folder)
+            && JsonColdStoreQuarantineNotice.Describe(folder) is { } notice
+            && QuarantineReported.TryAdd(folder, 0))
             JsonColdStoreWarnings.Warn(logger, QuarantinedFiles, "{Detail}", folder, notice);
     }
 

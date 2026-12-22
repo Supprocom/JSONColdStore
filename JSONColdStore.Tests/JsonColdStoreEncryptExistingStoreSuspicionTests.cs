@@ -74,7 +74,7 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
 
         // The folder of a type in the model is still converted.
         Assert.Equal(0x01, File.ReadAllBytes(Path.Combine(store.Directory, "Customer", "legacy1.json"))[0]);
-        var warning = string.Join("\n", T.LogSink.For(store.Directory));
+        var warning = string.Join("\n", T.LogSink.For(store.Directory, 63001, 63002));
         Assert.Contains("Not encrypted, because it doesn't belong to the model", warning);
         Assert.Contains("Properties", warning);
         Assert.Contains("obj", warning);
@@ -109,7 +109,7 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         Assert.Equal(before, File.ReadAllBytes(path));
         Assert.Empty(T.FindMarkers(store.Directory, store.Markers));
         Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
-        Assert.Contains("entities/Note", string.Join("\n", T.LogSink.For(store.Directory)));
+        Assert.Contains("entities/Note", string.Join("\n", T.LogSink.For(store.Directory, 63001, 63002)));
     }
 
     // ----- 3. a wrong integrity key during the conversion --------------------------------------

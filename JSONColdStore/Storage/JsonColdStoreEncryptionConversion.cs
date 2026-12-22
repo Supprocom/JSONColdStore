@@ -396,6 +396,9 @@ internal sealed class JsonColdStoreEncryptionConversion
             return;
 
         await _records.Journal.CommitAsync(_batch, cancellationToken).ConfigureAwait(false);
+
+        // A commit that is not in place is not converted: going on would clear EncryptionPending for files still plain.
+        _records.Journal.ThrowIfUnfinished();
         _batchBytes = 0;
         Step("batch");
     }

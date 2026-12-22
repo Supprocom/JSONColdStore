@@ -929,7 +929,9 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
             options.UseJsonColdStoreDatabase(directory, configure);
             if (logged)
             {
-                options.LogTo(LogSink.Write, LogLevel.Warning);
+                options.LogTo(
+                    (id, level) => level >= LogLevel.Warning,
+                    data => LogSink.Write(data.EventId.Id, data.ToString()));
                 options.ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
             }
         }
@@ -951,14 +953,21 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
         }
     }
 
-    /// <summary>Warnings written through EF's logger, kept per store folder because every message names it.</summary>
+    /// <summary>
+    /// Warnings written through EF's logger, kept per store folder because every message names it. The tests
+    /// here are about the encryption warnings, so they ask by event id (63001 by default, 63002 for the
+    /// folders that were not encrypted); other warnings of the store, such as kept saves, are not theirs.
+    /// </summary>
     internal static class LogSink
     {
-        private static readonly ConcurrentQueue<string> Lines = new();
+        private static readonly ConcurrentQueue<(int Id, string Line)> Lines = new();
 
-        internal static void Write(string line) => Lines.Enqueue(line);
+        internal static void Write(int eventId, string line) => Lines.Enqueue((eventId, line));
 
-        internal static List<string> For(string directory) =>
-            [.. Lines.Where(line => line.Contains(directory, StringComparison.Ordinal))];
+        internal static List<string> For(string directory, params int[] eventIds) =>
+            [.. Lines
+                .Where(entry => (eventIds.Length == 0 ? entry.Id == 63001 : eventIds.Contains(entry.Id))
+                    && entry.Line.Contains(directory, StringComparison.Ordinal))
+                .Select(entry => entry.Line)];
     }
 }

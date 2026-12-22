@@ -51,7 +51,7 @@ internal static class JsonColdStoreEncryptionLog
     }
 
     /// <summary>
-    /// Before a conversion starts, at Information level: the warning above follows when files were encrypted. The files aren't counted yet, and the folder isn't walked twice for
+    /// Before a conversion starts, as a warning, so an app that shows EF's messages from Warning on hears of a first start that runs for minutes. The files aren't counted yet, and the folder isn't walked twice for
     /// a number, so the text has none.
     /// </summary>
     internal static void ReportStarting(
@@ -65,8 +65,7 @@ internal static class JsonColdStoreEncryptionLog
             EncryptingExistingStore,
             StartingMessage,
             directory,
-            directory,
-            LogLevel.Information);
+            directory);
     }
 
     private const string StartingMessage =

@@ -146,7 +146,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             session,
             JsonColdStoreModelDescriptor.Create(context.Model));
 
-        return await entityStore.RebuildIndexesAsync<TEntity>(cancellationToken);
+        var rebuilt = await entityStore.RebuildIndexesAsync<TEntity>(cancellationToken);
+        session.Records.Journal.ThrowIfUnfinished();
+        return rebuilt;
     }
 
     /// <summary>
@@ -175,7 +177,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             session,
             JsonColdStoreModelDescriptor.Create(context.Model));
 
-        return await entityStore.RebuildIndexesAsync(cancellationToken);
+        var rebuilt = await entityStore.RebuildIndexesAsync(cancellationToken);
+        session.Records.Journal.ThrowIfUnfinished();
+        return rebuilt;
     }
 
     /// <summary>
@@ -258,6 +262,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             JsonColdStoreModelDescriptor.Create(context.Model));
         var result = await session.Records.RepairAllRecordsAsync(cancellationToken);
         var rebuiltIndexRecordCount = await entityStore.RebuildIndexesAsync(cancellationToken);
+        session.Records.Journal.ThrowIfUnfinished();
 
         return new JsonColdStoreRepairResult(
             result.VerifiedRecords,

@@ -9,8 +9,7 @@ namespace JSONColdStore.Infrastructure;
 /// The one way JSONColdStore warns. The warning goes through EF's own event path, so
 /// DbContextOptionsBuilder.LogTo, an ILoggerFactory and ConfigureWarnings all see it. When nobody
 /// listens and the event isn't ignored on purpose, one line goes to standard error, once per
-/// process, store folder and kind of warning (the event id). A message of a lower level than a
-/// warning is only sent to EF's logger.
+/// process, store folder and kind of warning (the event id).
 /// </summary>
 internal static class JsonColdStoreWarnings
 {
@@ -21,17 +20,16 @@ internal static class JsonColdStoreWarnings
         EventId eventId,
         string message,
         string folder,
-        T1 first,
-        LogLevel level = LogLevel.Warning)
+        T1 first)
     {
         ArgumentNullException.ThrowIfNull(logger);
 
         var definition = new EventDefinition<T1>(
             logger.Options,
             eventId,
-            level,
+            LogLevel.Warning,
             eventId.Name!,
-            logLevel => LoggerMessage.Define<T1>(logLevel, eventId, message));
+            level => LoggerMessage.Define<T1>(level, eventId, message));
         var heard = false;
         if (logger.ShouldLog(definition))
         {
@@ -47,7 +45,7 @@ internal static class JsonColdStoreWarnings
         }
 
         if (!heard)
-            WriteToStandardErrorOnce(logger, eventId, level, folder, () => definition.GenerateMessage(first));
+            WriteToStandardErrorOnce(logger, eventId, folder, () => definition.GenerateMessage(first));
     }
 
     internal static void Warn<T1, T2>(
@@ -56,17 +54,16 @@ internal static class JsonColdStoreWarnings
         string message,
         string folder,
         T1 first,
-        T2 second,
-        LogLevel level = LogLevel.Warning)
+        T2 second)
     {
         ArgumentNullException.ThrowIfNull(logger);
 
         var definition = new EventDefinition<T1, T2>(
             logger.Options,
             eventId,
-            level,
+            LogLevel.Warning,
             eventId.Name!,
-            logLevel => LoggerMessage.Define<T1, T2>(logLevel, eventId, message));
+            level => LoggerMessage.Define<T1, T2>(level, eventId, message));
         var heard = false;
         if (logger.ShouldLog(definition))
         {
@@ -82,20 +79,17 @@ internal static class JsonColdStoreWarnings
         }
 
         if (!heard)
-            WriteToStandardErrorOnce(logger, eventId, level, folder, () => definition.GenerateMessage(first, second));
+            WriteToStandardErrorOnce(logger, eventId, folder, () => definition.GenerateMessage(first, second));
     }
 
     // Nobody listens, and the event wasn't ignored on purpose: the app would never see it.
     private static void WriteToStandardErrorOnce(
         IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger,
         EventId eventId,
-        LogLevel level,
         string folder,
         Func<string> text)
     {
-        // Only a warning is written to standard error: a listener that filters out a lower level looks the same as none.
-        if (level >= LogLevel.Warning
-            && logger.Options.WarningsConfiguration.GetBehavior(eventId) is null
+        if (logger.Options.WarningsConfiguration.GetBehavior(eventId) is null
             && WrittenToStandardError.TryAdd("stderr|" + eventId.Id + "|" + folder, 0))
         {
             Console.Error.WriteLine("warn: " + eventId.Name + ": " + text());

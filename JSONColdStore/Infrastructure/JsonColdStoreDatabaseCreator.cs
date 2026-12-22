@@ -125,6 +125,7 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.ImportLegacyRecordsAsync(cancellationToken).ConfigureAwait(false);
+        JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
 
         return !existed;
     }
