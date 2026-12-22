@@ -221,6 +221,13 @@ internal static class JsonColdStoreQueryGuard
                     return Seen(node);
                 if (IsNullConstant(node.Left) && IsNullComparable(Resolve(node.Right)))
                     return Seen(node);
+
+                // `(record as Derived) != null` is a type test.
+                if (IsNullConstant(node.Right) && IsSafeCast(node.Left)
+                    || IsNullConstant(node.Left) && IsSafeCast(node.Right))
+                {
+                    return node;
+                }
             }
 
             if (mode != WalkMode.Strict
@@ -255,6 +262,9 @@ internal static class JsonColdStoreQueryGuard
             Resolve(cast.Operand) is { Type: IEntityType from } reference && InSameHierarchy(from, cast.Type) is { } to
                 ? reference with { Type = to }
                 : null;
+
+        private bool IsSafeCast(Expression expression) =>
+            expression is UnaryExpression { NodeType: ExpressionType.TypeAs } cast && ResolveCast(cast) is not null;
 
         private bool IsRoot(Expression? expression) =>
             root is not null
