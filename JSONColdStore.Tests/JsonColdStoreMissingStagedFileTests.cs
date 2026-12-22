@@ -174,7 +174,8 @@ public sealed class JsonColdStoreMissingStagedFileTests
         Seed(root, encrypted);
         var entry = await StageAsync(root, options, encrypted);
         await StripSha256Async(root, entry, options, encrypted);
-        for (var step = 0; step < 4; step++)
+        var publishes = entry.Manifest.Operations.Count(operation => operation.Action == JsonColdStoreJournal.PublishAction);
+        for (var step = 0; step < publishes; step++)
             ApplyStep(root, entry, step);
 
         // A copy of the store by a tool that leaves out empty folders: the manifest is there, the staged folder isn't.

@@ -98,9 +98,10 @@ public sealed class JsonColdStorePlainDocumentTests
 
         if (!required)
         {
-            // The save's hashes.json is gone, so the save is set aside and not finished, and the file is refused.
+            // The records are compared by content where that can be read, so the save is finished; the next read
+            // then refuses the file.
             await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(options))
-                Assert.Equal(0, session.RecoveryResult.CompletedManifests);
+                Assert.Equal(1, session.RecoveryResult.CompletedManifests);
 
             var plain = await File.ReadAllBytesAsync(hashes);
             var refused = await Assert.ThrowsAsync<InvalidDataException>(() => ReadIdsAsync(directory, key, required));
