@@ -131,6 +131,87 @@ public sealed class JsonColdStoreInheritanceTests
         Assert.Equal(["c3:Cat"], last.Animals.Where(a => a.Name == "tom").ToList().Select(Describe).ToArray());
     }
 
+    // A unique value that moves between types in one save by a change, not by a delete. One type refuses it today
+    // (the old value of the changed record still counts); the hierarchy may refuse it too, but never save one value twice.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AUniqueValueThatMovesBetweenTypesByAChangeIsNeverSavedTwice(bool encrypted, bool dogFirst)
+    {
+        using var seeded = Seeded(encrypted);
+        var directory = seeded.Directory;
+        using (var context = Open(directory, encrypted))
+        {
+            if (dogFirst)
+                context.Add(new Dog { Id = "t2", Name = "tom" });
+
+            context.Animals.Single(a => a.Id == "c").Name = "tim";
+            if (!dogFirst)
+                context.Add(new Dog { Id = "t2", Name = "tom" });
+
+            AssertSavedRightOrRefused(
+                context,
+                directory,
+                encrypted,
+                ["c:Cat=tim", "d:Dog=rex", "p:Puppy=bit", "t2:Dog=tom"],
+                ["c:Cat=tom", "d:Dog=rex", "p:Puppy=bit"]);
+        }
+    }
+
+    [Theory, MemberData(nameof(Modes))]
+    public void TwoTypesThatSwapTheirUniqueValuesNeverSaveOneValueTwice(bool encrypted)
+    {
+        using var seeded = Seeded(encrypted);
+        var directory = seeded.Directory;
+        using var context = Open(directory, encrypted);
+        context.Animals.Single(a => a.Id == "c").Name = "rex";
+        context.Animals.Single(a => a.Id == "d").Name = "tom";
+
+        AssertSavedRightOrRefused(
+            context,
+            directory,
+            encrypted,
+            ["c:Cat=rex", "d:Dog=tom", "p:Puppy=bit"],
+            ["c:Cat=tom", "d:Dog=rex", "p:Puppy=bit"]);
+    }
+
+    private static void AssertSavedRightOrRefused(
+        ZooContext context,
+        string directory,
+        bool encrypted,
+        string[] savedState,
+        string[] untouchedState)
+    {
+        var refused = false;
+        try
+        {
+            context.SaveChanges();
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or DbUpdateException)
+        {
+            refused = true;
+        }
+
+        using var after = Open(directory, encrypted);
+        var state = after.Animals.OrderBy(a => a.Id).ToList().Select(a => Describe(a) + "=" + a.Name).ToArray();
+        Assert.Equal(state.Length, after.Animals.Select(a => a.Name).Distinct().Count());
+        Assert.Equal(refused ? untouchedState : savedState, state);
+    }
+
+    [Theory, MemberData(nameof(Modes))]
+    public void ExecuteDeleteOnABaseTypeAndOnALeafStopsAndDeletesNothing(bool encrypted)
+    {
+        using var context = Seeded(encrypted);
+        var directory = context.Directory;
+        Assert.ThrowsAny<Exception>(() => context.Animals.ExecuteDelete());
+        Assert.ThrowsAny<Exception>(() => context.Set<Cat>().ExecuteDelete());
+
+        using var after = Open(directory, encrypted);
+        Assert.Equal(3, after.Animals.Count());
+    }
+
     [Theory, MemberData(nameof(Modes))]
     public void ExecuteUpdateOnATypeWithDerivedTypesStopsAndOnALeafWorks(bool encrypted)
     {
