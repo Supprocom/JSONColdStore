@@ -262,6 +262,57 @@ public sealed class JsonColdStoreConcurrencyTokenTests
         await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => reader.SaveChangesAsync());
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void UpdateAndRemoveOfARecordThatIsNotStoredAreRefused(bool inMemory, bool inTransaction)
+    {
+        var store = Seeded(inMemory);
+        using var context = store();
+        using var transaction = inTransaction ? context.Database.BeginTransaction() : null;
+
+        // A type without a token.
+        context.Update(new Plain { Id = 7, Text = "never stored" });
+        Assert.Throws<DbUpdateConcurrencyException>(() => context.SaveChanges());
+        context.ChangeTracker.Clear();
+        context.Remove(new Plain { Id = 7 });
+        Assert.Throws<DbUpdateConcurrencyException>(() => context.SaveChanges());
+        context.ChangeTracker.Clear();
+
+        // Saved and removed: the transaction's own saves count.
+        context.Add(new Plain { Id = 8, Text = "added" });
+        context.SaveChanges();
+        context.ChangeTracker.Clear();
+        context.Update(new Plain { Id = 8, Text = "changed" });
+        context.SaveChanges();
+        context.ChangeTracker.Clear();
+        context.Remove(new Plain { Id = 8 });
+        context.SaveChanges();
+        context.ChangeTracker.Clear();
+        context.Update(new Plain { Id = 8, Text = "after the removal" });
+        Assert.Throws<DbUpdateConcurrencyException>(() => context.SaveChanges());
+        context.ChangeTracker.Clear();
+
+        transaction?.Commit();
+        Assert.Null(context.Set<Plain>().Find(7));
+        Assert.Null(context.Set<Plain>().Find(8));
+    }
+
+    [Theory, MemberData(nameof(Providers))]
+    public void UpdateAsAnotherTypeOfTheHierarchyIsRefused(bool inMemory)
+    {
+        var store = Seeded(inMemory);
+        using var context = store();
+        context.Add(new Plain { Id = 9, Text = "base" });
+        context.SaveChanges();
+        context.ChangeTracker.Clear();
+
+        context.Update(new DerivedPlain { Id = 9, Text = "derived" });
+
+        Assert.Throws<DbUpdateConcurrencyException>(() => context.SaveChanges());
+    }
+
     private static byte[] BigEndian(ulong number)
     {
         var bytes = new byte[8];
@@ -429,6 +480,15 @@ public sealed class JsonColdStoreConcurrencyTokenTests
         public Guid Version { get; set; }
     }
 
+    private class Plain
+    {
+        public int Id { get; set; }
+
+        public string Text { get; set; } = "";
+    }
+
+    private sealed class DerivedPlain : Plain;
+
     private sealed class Shadowed
     {
         public int Id { get; set; }
@@ -455,6 +515,8 @@ public sealed class JsonColdStoreConcurrencyTokenTests
             modelBuilder.Entity<Note>().Property(note => note.Id).ValueGeneratedNever();
             modelBuilder.Entity<Note>().Property(note => note.Stamp).IsConcurrencyToken();
             modelBuilder.Entity<LongNote>();
+            modelBuilder.Entity<Plain>().Property(row => row.Id).ValueGeneratedNever();
+            modelBuilder.Entity<DerivedPlain>();
             modelBuilder.Entity<Shadowed>().Property(row => row.Id).ValueGeneratedNever();
             modelBuilder.Entity<Shadowed>().Property<byte[]>("Version").IsRowVersion();
             if (inMemory)

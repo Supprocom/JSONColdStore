@@ -377,6 +377,17 @@ internal sealed class JsonColdStoreEntityRecordStore
             + "names as the store writes them). Version 0.2.0 allowed this. Delete or move one of the two records "
             + "(list both with AsNoTracking and no filter by the key, or query each type on its own), then call VerifyJsonColdStoreAsync.");
 
+    // Whether the type itself (not a derived one) stores a record of this name, the saves of a transaction included.
+    internal async Task<bool> IsStoredAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        CancellationToken cancellationToken)
+    {
+        await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+        return _session.Records.RecordExists(descriptor.EntityName, recordId)
+            || _session.LegacyRecords.RecordExists(descriptor, recordId);
+    }
+
     internal async Task<object?> ReadOwnEntityAsync(
         JsonColdStoreEntityDescriptor descriptor,
         object keyValue,

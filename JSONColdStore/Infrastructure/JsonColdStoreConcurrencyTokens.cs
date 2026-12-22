@@ -6,8 +6,9 @@ using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
 
-// Concurrency tokens (IsConcurrencyToken, IsRowVersion): a save that changes or deletes a record is refused when
-// the stored record no longer has the token values that the context read.
+// A save that changes or deletes a record is refused when the record isn't stored, and, for a type with
+// concurrency tokens (IsConcurrencyToken, IsRowVersion), when the stored record no longer has the token values
+// that the context read.
 internal static class JsonColdStoreConcurrencyTokens
 {
     // IsRowVersion: the provider gives the property a new value at every save.
@@ -40,11 +41,22 @@ internal static class JsonColdStoreConcurrencyTokens
                 continue;
 
             var tokens = read.EntityType.GetFlattenedProperties().Where(property => property.IsConcurrencyToken).ToArray();
-            if (tokens.Length == 0)
-                continue;
-
             var descriptor = modelDescriptor.FindEntity(read.EntityType);
             var key = descriptor.Key.GetKeyValues(read.ToEntityEntry().Entity, read);
+            if (tokens.Length == 0)
+            {
+                // Only that it is there: a record that can't be read can still be replaced or removed.
+                if (await entityStore.IsStoredAsync(descriptor, descriptor.Key.CreateRecordIdFromValues(key), cancellationToken)
+                        .ConfigureAwait(false))
+                {
+                    continue;
+                }
+
+                conflicts.Add(entry);
+                described.Add($"'{descriptor.EntityName}' with key {descriptor.Key.DescribeKey(key)}");
+                continue;
+            }
+
             var record = await entityStore.ReadOwnEntityAsync(
                     descriptor,
                     key.Length == 1 ? key[0]! : key,
