@@ -71,8 +71,9 @@ internal static class JsonColdStorePartialSaves
                 // Cut by a kill, or not readable: the save is still only partly in place.
             }
 
-            notes.Add(note is { Id.Length: > 0 }
-                ? note
+            // The file's name says which save it is; a note without one of its lists counts as unreadable.
+            notes.Add(note is { Done: not null, Missing: not null, NotApplied: not null }
+                ? note with { Id = id }
                 : new PartialSaveNote(id, [], [], [], "The note of this save can't be read."));
         }
 
