@@ -65,7 +65,7 @@ public sealed class JsonColdStoreOldLayoutGapsTests
     }
 
     [Fact]
-    public async Task AnOldKeyScopedIndexFileThatIsNullLeavesTheRecordsToAnswer()
+    public async Task TheRecordsAnswerBesideAnOldKeyScopedIndexFileThatIsNull()
     {
         var directory = NewDirectory();
         var key = Guid.NewGuid().ToString("D");
@@ -79,7 +79,7 @@ public sealed class JsonColdStoreOldLayoutGapsTests
     }
 
     [Fact]
-    public async Task AnOldIndexFileWithNullForAValueLeavesTheRecordsToAnswer()
+    public async Task TheRecordsAnswerBesideAnOldIndexFileWithNullForAValue()
     {
         var directory = NewDirectory();
         Write(directory, ["Item", "a.json"], """{"Id":"a","Tag":"t"}""");
@@ -92,7 +92,7 @@ public sealed class JsonColdStoreOldLayoutGapsTests
     }
 
     [Fact]
-    public async Task AValueThatIsNoGuidIsLookedUpInTheRecordsBesideAKeyScopedIndexFolder()
+    public async Task TheRecordsAnswerForAValueThatIsNoGuidBesideAKeyScopedIndexFolder()
     {
         var directory = NewDirectory();
         Write(directory, ["Item", "a.json"], """{"Id":"a","Tag":"t"}""");
@@ -136,17 +136,16 @@ public sealed class JsonColdStoreOldLayoutGapsTests
     }
 
     [Fact]
-    public async Task ALinkedOldKeyScopedIndexFolderIsAnError()
+    public async Task ALinkedOldKeyScopedIndexFolderIsNeverOpened()
     {
         var directory = NewDirectory();
         Write(directory, ["Item", "a.json"], """{"Id":"a","Tag":"t"}""");
         LinkToOutside(directory, ["Item", "_index_Tag"], "other.json", "[]");
         await using var context = new GapsContext(directory);
 
-        var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
-            () => context.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), "t"));
+        var found = await context.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), "t");
 
-        AssertNamesTheFolder(exception, "Item/_index_Tag", directory);
+        Assert.Equal("a", Assert.Single(found).Id);
     }
 
     [Fact]
@@ -166,6 +165,47 @@ public sealed class JsonColdStoreOldLayoutGapsTests
         });
 
         AssertNamesTheFolder(exception, "Item", directory);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARecordThatAnOldIndexLacksIsFoundByItsValue(bool keyScoped)
+    {
+        var directory = NewDirectory();
+        var value = Guid.NewGuid().ToString("D");
+        Write(directory, ["Item", "a.json"], $$"""{"Id":"a","Tag":"{{value}}"}""");
+        Write(directory, ["Item", "b.json"], $$"""{"Id":"b","Tag":"{{value}}"}""");
+        if (keyScoped)
+            Write(directory, ["Item", "_index_Tag", value + ".json"], """["a"]""");
+        else
+            Write(directory, ["Item", "_index_Tag.json"], $$"""{"{{value}}":["a"]}""");
+
+        await using var context = new GapsContext(directory);
+        var found = await context.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), value);
+
+        Assert.Equal("a,b", string.Join(",", found.Select(item => item.Id).Order(StringComparer.Ordinal)));
+    }
+
+    [Fact]
+    public async Task AUniqueValueThatAnOldIndexLacksIsRefused()
+    {
+        var directory = NewDirectory();
+        await using (var context = new GapsContext(directory))
+        {
+            // The first save makes the current index, which has no entry for the record below.
+            context.Vouchers.Add(new Voucher { Id = "z", Code = "other" });
+            await context.SaveChangesAsync();
+        }
+
+        Write(directory, ["Voucher", "a.json"], """{"Id":"a","Code":"taken"}""");
+        Write(directory, ["Voucher", "_index_Code.json"], """{"taken":[]}""");
+
+        await using var writer = new GapsContext(directory);
+        writer.Vouchers.Add(new Voucher { Id = "b", Code = "taken" });
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => writer.SaveChangesAsync());
+
+        Assert.Contains("unique index", exception.Message, StringComparison.Ordinal);
     }
 
     // ----- fixtures ----------------------------------------------------------------------------
@@ -200,6 +240,13 @@ public sealed class JsonColdStoreOldLayoutGapsTests
         Assert.DoesNotContain(directory, exception.Message, StringComparison.Ordinal);
     }
 
+    public sealed class Voucher
+    {
+        public string Id { get; set; } = "";
+
+        public string Code { get; set; } = "";
+    }
+
     public sealed class Link
     {
         public string Id { get; set; } = "";
@@ -225,6 +272,8 @@ public sealed class JsonColdStoreOldLayoutGapsTests
 
         public DbSet<_Invoice> Invoices => Set<_Invoice>();
 
+        public DbSet<Voucher> Vouchers => Set<Voucher>();
+
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
             options.UseJsonColdStoreDatabase(directory, store =>
             {
@@ -241,6 +290,11 @@ public sealed class JsonColdStoreOldLayoutGapsTests
                 entity.HasIndex(item => item.Tag);
             });
             modelBuilder.Entity<_Invoice>().HasKey(invoice => invoice.Id);
+            modelBuilder.Entity<Voucher>(entity =>
+            {
+                entity.HasKey(voucher => voucher.Id);
+                entity.HasIndex(voucher => voucher.Code).IsUnique();
+            });
             modelBuilder.SharedTypeEntity<Link>("Links").HasKey(link => link.Id);
         }
     }

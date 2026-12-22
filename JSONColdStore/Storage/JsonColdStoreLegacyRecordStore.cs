@@ -17,11 +17,6 @@ internal sealed class JsonColdStoreLegacyRecordStore
 
     private static readonly byte[] Utf8Bom = [0xEF, 0xBB, 0xBF];
 
-    private static readonly JsonSerializerOptions IndexJsonOptions = new()
-    {
-        WriteIndented = true,
-    };
-
     private static readonly JsonSerializerOptions SharedRowsJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -240,59 +235,6 @@ internal sealed class JsonColdStoreLegacyRecordStore
                 normalizedPayload,
                 Encoding.UTF8.GetBytes(row.GetRawText()));
         }
-    }
-
-    internal async Task<JsonColdStoreLegacyIndexLookup> LookupIndexAsync(
-        JsonColdStoreEntityDescriptor descriptor,
-        JsonColdStoreIndexDescriptor index,
-        string indexKey,
-        object indexValue,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(descriptor);
-        ArgumentNullException.ThrowIfNull(index);
-
-        // The old layout's index files are plain. With RequireEncryptedStore the records answer instead.
-        // Nor are they listed: where files are compared with what was saved, the records answer too.
-        if (_options.Encryption?.RequireEncryptedStore == true || Compared)
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-
-        var entityDirectory = GetEntityDirectory(descriptor);
-        if (!LegacyDirectoryExistsAndIsSafe(entityDirectory))
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-
-        var keyScoped = await TryReadKeyScopedIndexAsync(
-            entityDirectory,
-            index.StorageName,
-            indexValue,
-            cancellationToken);
-        if (keyScoped is not null)
-            return keyScoped;
-
-        var shardPath = JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            descriptor.ClrType.Name,
-            $"_index_{index.StorageName}.json");
-        if (!LegacyIndexShardFileExists(shardPath))
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-
-        Dictionary<string, List<string>>? shard;
-        try
-        {
-            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, shardPath, cancellationToken);
-            shard = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(
-                bytes,
-                IndexJsonOptions);
-        }
-        catch (Exception ex) when (IsRecoverableLegacyIndexReadFailure(ex))
-        {
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-        }
-
-        if (shard is not null && shard.TryGetValue(indexKey, out var recordIds))
-            return CreateLookupFromIndex(recordIds);
-
-        return JsonColdStoreLegacyIndexLookup.FallbackToScan;
     }
 
     internal void DeleteRecordIfExists(JsonColdStoreEntityDescriptor descriptor, string recordId)
@@ -542,73 +484,6 @@ internal sealed class JsonColdStoreLegacyRecordStore
         }
     }
 
-    private async Task<JsonColdStoreLegacyIndexLookup?> TryReadKeyScopedIndexAsync(
-        string entityDirectory,
-        string indexName,
-        object indexValue,
-        CancellationToken cancellationToken)
-    {
-        var keyScopedDirectory = JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            Path.GetFileName(entityDirectory),
-            $"_index_{indexName}");
-        if (!LegacyDirectoryExistsAndIsSafe(keyScopedDirectory))
-            return null;
-
-        var key = Convert.ToString(indexValue, System.Globalization.CultureInfo.InvariantCulture);
-        // Such a folder has a file per Guid. For any other value it says nothing, so the records are read.
-        if (!Guid.TryParse(key, out var guidKey))
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-
-        var shardPath = JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            Path.GetFileName(entityDirectory),
-            $"_index_{indexName}",
-            $"{guidKey:D}.json");
-        if (!LegacyIndexShardFileExists(shardPath))
-            return JsonColdStoreLegacyIndexLookup.FromIndex([]);
-
-        List<string>? recordIds;
-        try
-        {
-            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, shardPath, cancellationToken);
-            recordIds = JsonSerializer.Deserialize<List<string>>(
-                bytes,
-                IndexJsonOptions);
-        }
-        catch (Exception ex) when (IsRecoverableLegacyIndexReadFailure(ex))
-        {
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-        }
-
-        return CreateLookupFromIndex(recordIds);
-    }
-
-    private static bool IsRecoverableLegacyIndexReadFailure(Exception exception) =>
-        exception is not JsonColdStoreUnsafePathException
-        && exception is IOException
-            or UnauthorizedAccessException
-            or JsonException
-            or InvalidDataException;
-
-    private static JsonColdStoreLegacyIndexLookup CreateLookupFromIndex(IEnumerable<string>? recordIds)
-    {
-        // Null where a list of record ids belongs says nothing about which records there are: they are read.
-        if (recordIds is null)
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-
-        var safeRecordIds = new List<string>();
-        foreach (var recordId in recordIds)
-        {
-            if (!JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
-                return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-
-            safeRecordIds.Add(recordId);
-        }
-
-        return JsonColdStoreLegacyIndexLookup.FromIndex(safeRecordIds);
-    }
-
     private static void ValidateLegacyRecordId(string recordId)
     {
         if (!JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
@@ -732,14 +607,6 @@ internal sealed class JsonColdStoreLegacyRecordStore
         return JsonColdStoreFileSystem.FileExists(rowsPath);
     }
 
-    private static bool LegacyIndexShardFileExists(string shardPath)
-    {
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            shardPath,
-            "The legacy index shard existence target cannot be a reparse point.");
-        return JsonColdStoreFileSystem.FileExists(shardPath);
-    }
-
     private string GetEntityDirectory(JsonColdStoreEntityDescriptor descriptor) =>
         JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
@@ -821,17 +688,3 @@ internal sealed record JsonColdStoreLegacySharedRow(
     IReadOnlyDictionary<string, object?> Entity,
     byte[] Payload,
     byte[] Source);
-
-internal sealed record JsonColdStoreLegacyIndexLookup(bool UseIndex, IReadOnlyList<string> RecordIds)
-{
-    internal static JsonColdStoreLegacyIndexLookup FallbackToScan { get; } = new(false, []);
-
-    internal static JsonColdStoreLegacyIndexLookup FromIndex(IEnumerable<string> recordIds) =>
-        new(
-            true,
-            recordIds
-                .Where(recordId => !string.IsNullOrWhiteSpace(recordId))
-                .Distinct(StringComparer.Ordinal)
-                .Order(StringComparer.Ordinal)
-                .ToArray());
-}
