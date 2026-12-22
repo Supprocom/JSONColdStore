@@ -23,10 +23,25 @@ public sealed class JsonColdStoreOldIndexTests
         public string Code { get; set; } = "";
     }
 
+    public sealed class Fragile
+    {
+        public static bool Break;
+
+        public Fragile()
+        {
+            if (Break)
+                throw new InvalidOperationException("the constructor of Fragile fails");
+        }
+
+        public string Id { get; set; } = "";
+        public string Name { get; set; } = "";
+    }
+
     private sealed class Db(string directory, JsonColdStoreEncryptionKey? key = null, List<string>? log = null) : DbContext
     {
         public DbSet<Item> Items => Set<Item>();
         public DbSet<Uq> Uqs => Set<Uq>();
+        public DbSet<Fragile> Fragiles => Set<Fragile>();
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -34,6 +49,11 @@ public sealed class JsonColdStoreOldIndexTests
             {
                 entity.HasKey(value => value.Id);
                 entity.HasIndex(value => value.Tag);
+            });
+            modelBuilder.Entity<Fragile>(entity =>
+            {
+                entity.HasKey(value => value.Id);
+                entity.HasIndex(value => value.Name);
             });
             modelBuilder.Entity<Uq>(entity =>
             {
@@ -75,11 +95,18 @@ public sealed class JsonColdStoreOldIndexTests
     private static async Task<string> OldStoreAsync(
         string providerVersion = "0.1.0-alpha.10+b631",
         JsonColdStoreEncryptionKey? key = null,
-        bool dropIndexEntry = true)
+        bool dropIndexEntry = true,
+        bool withFragile = false)
     {
         var directory = NewDirectory();
         await using (var db = new Db(directory, key))
         {
+            if (withFragile)
+            {
+                for (var i = 0; i < 3; i++)
+                    db.Fragiles.Add(new Fragile { Id = "f" + i, Name = "n" });
+            }
+
             for (var i = 0; i < 6; i++)
             {
                 db.Items.Add(new Item { Id = "i" + i, Tag = "t" });
@@ -141,7 +168,7 @@ public sealed class JsonColdStoreOldIndexTests
 
         Assert.Single(log, line => line.Contains("Rebuilding the indexes", StringComparison.Ordinal) && line.Contains("once", StringComparison.Ordinal));
         Assert.Single(log, line => line.Contains("12 records", StringComparison.Ordinal) || line.Contains("13 records", StringComparison.Ordinal));
-        Assert.Contains(log, line => line.Contains("2 indexes", StringComparison.Ordinal));
+        Assert.Contains(log, line => line.Contains("3 indexes", StringComparison.Ordinal));
 
         // The gap comes back by hand: a store that was rebuilt is not rebuilt again.
         await new JsonColdStoreIndexStore(Options(directory), false).RemoveAsync(EntityName(typeof(Item)), "Tag", "i1");
@@ -320,6 +347,31 @@ public sealed class JsonColdStoreOldIndexTests
 
         Assert.Contains("None of the records", exception.ToString(), StringComparison.Ordinal);
         Assert.Null((await MetadataAsync(directory)).IndexesRebuiltAt);
+    }
+
+    [Fact]
+    public async Task OneTypeWithNoReadableRecordStopsTheRebuildThenTheFixedClassGetsAWholeIndex()
+    {
+        var directory = await OldStoreAsync(withFragile: true);
+        Fragile.Break = true;
+        try
+        {
+            var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveOneAsync(directory));
+            Assert.Contains("Fragile", exception.ToString(), StringComparison.Ordinal);
+            Assert.Null((await MetadataAsync(directory)).IndexesRebuiltAt);
+            Assert.Equal("i0,i1,i3,i4,i5", string.Join(",", await TagIndexAsync(directory)));
+        }
+        finally
+        {
+            Fragile.Break = false;
+        }
+
+        await SaveOneAsync(directory);
+
+        Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
+        await using var db = new Db(directory);
+        var found = await db.Database.ReadJsonColdStoreIndexAsync<Fragile>("Name", "n");
+        Assert.Equal("f0,f1,f2", string.Join(",", found.Select(item => item.Id).Order(StringComparer.Ordinal)));
     }
 
     [Fact]

@@ -100,23 +100,27 @@ internal sealed class JsonColdStoreEntityRecordStore
         var indexes = 0;
         foreach (var descriptor in _modelDescriptor.Entities)
         {
-            records += await BuildIndexesAsync(
+            var unreadableBefore = report.Unreadable.Count;
+            var readable = await BuildIndexesAsync(
                 descriptor,
                 descriptor.Indexes,
                 enforceUnique: false,
                 cancellationToken,
                 target,
                 report);
-            indexes += descriptor.Indexes.Count;
-        }
 
-        // Not one record could be read, though some exist: that is a wrong key or setting, not damage. Nothing is
-        // written, so the indexes are not marked as rebuilt from nothing.
-        if (records == 0 && report.Unreadable.Count > 0)
-        {
-            throw new InvalidDataException(
-                "None of the records of this JSONColdStore store could be read, so its indexes were not rebuilt. "
-                + "Check the key and the settings it was written with. First: " + report.Unreadable.Items[0]);
+            // Records of one type exist and none of them can be read: a wrong key or setting, or a class that fails
+            // for every row. An empty index marked as rebuilt would hide them once that is fixed, so nothing is written.
+            if (readable == 0 && report.Unreadable.Count > unreadableBefore)
+            {
+                throw new InvalidDataException(
+                    $"None of the records of '{descriptor.EntityName}' could be read, so the indexes of this JSONColdStore store "
+                    + "were not rebuilt and nothing was written. Check the key and settings it was written with and the class. First: "
+                    + report.Unreadable.Items[unreadableBefore]);
+            }
+
+            records += readable;
+            indexes += descriptor.Indexes.Count;
         }
 
         var marked = metadata with { IndexesRebuiltAt = DateTimeOffset.UtcNow };
