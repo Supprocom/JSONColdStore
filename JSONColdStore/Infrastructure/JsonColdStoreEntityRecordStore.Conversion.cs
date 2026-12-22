@@ -401,6 +401,21 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         var ids = new string[records.Count];
         var keys = new Dictionary<(string Root, string Key), int>();
         var taken = new HashSet<(string Entity, string Name)>();
+        // On a folder that ignores case a new name must not differ only in case from a file the batch removes.
+        var oldNames = records
+            .Select(record => (record.Descriptor.EntityName, Name: JsonColdStoreNameEncoder.EncodeRecordName(record.OldRecordId)))
+            .ToHashSet();
+        var oldNamesIgnoringCase = oldNames
+            .Select(old => (old.EntityName, Name: old.Name.ToUpperInvariant()))
+            .ToHashSet();
+        bool DiffersOnlyInCase(JsonColdStoreEntityDescriptor descriptor, string recordId)
+        {
+            var name = JsonColdStoreNameEncoder.EncodeRecordName(recordId);
+            return FolderIgnoresCase
+                && !oldNames.Contains((descriptor.EntityName, name))
+                && oldNamesIgnoringCase.Contains((descriptor.EntityName, name.ToUpperInvariant()));
+        }
+
         for (var index = 0; index < records.Count; index++)
         {
             var record = records[index];
@@ -417,7 +432,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             }
 
             var names = JsonColdStoreKeyNames.For(record.Descriptor.Key, record.Key);
-            ids[index] = names.OldIsExact && taken.Add(ClaimedName(record.Descriptor, names.OldId!))
+            ids[index] = names.OldIsExact && !DiffersOnlyInCase(record.Descriptor, names.OldId!)
+                && taken.Add(ClaimedName(record.Descriptor, names.OldId!))
                 ? names.OldId!
                 : names.ExactId;
         }
