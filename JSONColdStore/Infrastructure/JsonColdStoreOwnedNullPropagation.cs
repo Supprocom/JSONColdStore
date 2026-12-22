@@ -9,6 +9,7 @@ namespace JSONColdStore.Infrastructure;
 internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
 {
     private readonly HashSet<(Type Owner, string Name)> _ownedReferences;
+    private readonly HashSet<Expression> _guarded = new(ReferenceEqualityComparer.Instance);
 
     private JsonColdStoreOwnedNullPropagation(HashSet<(Type Owner, string Name)> ownedReferences) =>
         _ownedReferences = ownedReferences;
@@ -35,7 +36,7 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
     private static Type Lift(Type type) =>
         type.IsValueType && Nullable.GetUnderlyingType(type) is null ? typeof(Nullable<>).MakeGenericType(type) : type;
 
-    private static Expression Guard(Expression owner, Func<Expression, Expression> access)
+    private Expression Guard(Expression owner, Func<Expression, Expression> access)
     {
         var variable = Expression.Variable(owner.Type);
         var value = access(variable);
@@ -43,7 +44,7 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
         if (value.Type != lifted)
             value = Expression.Convert(value, lifted);
 
-        return Expression.Block(
+        var block = Expression.Block(
             lifted,
             [variable],
             Expression.Assign(variable, owner),
@@ -51,7 +52,13 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
                 Expression.Equal(variable, Expression.Constant(null, owner.Type)),
                 Expression.Default(lifted),
                 value));
+        _guarded.Add(block);
+        return block;
     }
+
+    // A value that came out of a guarded member and may be missing: a reference, or a nullable value type.
+    private bool MayBeMissing(Expression expression) =>
+        _guarded.Contains(expression) && (!expression.Type.IsValueType || Nullable.GetUnderlyingType(expression.Type) is not null);
 
     protected override Expression VisitMember(MemberExpression node)
     {
@@ -61,20 +68,89 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
             return Guard(owner, variable => Expression.MakeMemberAccess(variable, node.Member));
         }
 
+        if (node.Expression is not null)
+        {
+            var visited = Visit(node.Expression)!;
+            if (!ReferenceEquals(visited, node.Expression) && MayBeMissing(visited))
+            {
+                // A member of something that may be missing: a reference is read null-safe, and so is a
+                // nullable value (except its own HasValue, Value and GetValueOrDefault, which are the answer).
+                if (!visited.Type.IsValueType)
+                    return Guard(visited, variable => Expression.MakeMemberAccess(variable, node.Member));
+
+                if (node.Member.DeclaringType != visited.Type)
+                {
+                    return Guard(
+                        visited,
+                        variable => Expression.MakeMemberAccess(Expression.Property(variable, "Value"), node.Member));
+                }
+            }
+
+            return ReferenceEquals(visited, node.Expression) ? node : node.Update(visited);
+        }
+
         return base.VisitMember(node);
     }
 
     protected override Expression VisitMethodCall(MethodCallExpression node)
     {
-        if (node.Object is MemberExpression { Expression: { } inner } && IsOwnedReference(inner) && !node.Object.Type.IsValueType)
+        var target = node.Object is null ? null : Visit(node.Object);
+        var parameters = node.Method.GetParameters();
+        var arguments = node.Arguments.Select(Visit).ToArray();
+        for (var index = 0; index < arguments.Length; index++)
         {
-            var target = Visit(node.Object)!;
-            var arguments = node.Arguments.Select(Visit).ToArray();
-            return Guard(target, variable => Expression.Call(variable, node.Method, arguments!));
+            if (arguments[index]!.Type != parameters[index].ParameterType
+                && Nullable.GetUnderlyingType(arguments[index]!.Type) == parameters[index].ParameterType)
+            {
+                // The value is missing: as in EF Core, that stops the query (a nullable value has no value).
+                arguments[index] = Expression.Convert(arguments[index]!, parameters[index].ParameterType);
+            }
         }
 
-        return base.VisitMethodCall(node);
+        if (target is not null && !target.Type.IsValueType && MayBeMissing(target))
+            return Guard(target, variable => Expression.Call(variable, node.Method, arguments!));
+
+        return target is null && arguments.SequenceEqual(node.Arguments)
+            ? node
+            : Expression.Call(target, node.Method, arguments!);
     }
+
+    protected override Expression VisitUnary(UnaryExpression node)
+    {
+        var operand = Visit(node.Operand)!;
+        if (operand.Type == node.Operand.Type)
+            return node.Update(operand);
+
+        return node.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked
+            ? Expression.MakeUnary(node.NodeType, operand, node.Type, node.Method)
+            : Expression.MakeUnary(node.NodeType, operand, null!);
+    }
+
+    protected override Expression VisitConditional(ConditionalExpression node)
+    {
+        var test = Visit(node.Test)!;
+        var ifTrue = Visit(node.IfTrue)!;
+        var ifFalse = Visit(node.IfFalse)!;
+        if (test.Type == typeof(bool?))
+            test = Expression.Coalesce(test, Expression.Constant(false));
+
+        if (ifTrue.Type != ifFalse.Type)
+        {
+            if (Nullable.GetUnderlyingType(ifTrue.Type) == ifFalse.Type)
+                ifFalse = Expression.Convert(ifFalse, ifTrue.Type);
+            else if (Nullable.GetUnderlyingType(ifFalse.Type) == ifTrue.Type)
+                ifTrue = Expression.Convert(ifTrue, ifFalse.Type);
+        }
+
+        return Expression.Condition(test, ifTrue, ifFalse, ifTrue.Type);
+    }
+
+    // EF Core's answer for a condition that is unknown (null) is the same as for false: the row is not chosen.
+    private static bool? And3(bool? left, bool? right) =>
+        left == false || right == false ? false : left is null || right is null ? null : true;
+
+    private static bool? Or3(bool? left, bool? right) =>
+        left == true || right == true ? true : left is null || right is null ? null : false;
 
     protected override Expression VisitBinary(BinaryExpression node)
     {
@@ -83,6 +159,17 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
 
         var left = Visit(node.Left)!;
         var right = Visit(node.Right)!;
+        if (node.NodeType is ExpressionType.AndAlso or ExpressionType.OrElse
+            && (left.Type == typeof(bool?) || right.Type == typeof(bool?)))
+        {
+            return Expression.Call(
+                typeof(JsonColdStoreOwnedNullPropagation).GetMethod(
+                    node.NodeType == ExpressionType.AndAlso ? nameof(And3) : nameof(Or3),
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!,
+                Expression.Convert(left, typeof(bool?)),
+                Expression.Convert(right, typeof(bool?)));
+        }
+
         if (left.Type != right.Type)
         {
             if (Nullable.GetUnderlyingType(left.Type) == right.Type)

@@ -140,13 +140,12 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
         entityType.GetNavigations()
             .Where(navigation => !navigation.IsOnDependent
                 && navigation.ForeignKey.IsOwnership
-                && navigation.PropertyInfo is not null
-                && navigation.PropertyInfo.GetIndexParameters().Length == 0)
+                && !navigation.IsShadowProperty())
             .Select(navigation => new JsonColdStoreOwnedNavigationDescriptor(
                 navigation.Name,
                 GetStorageEntityName(navigation.TargetEntityType),
                 navigation.TargetEntityType.ClrType,
-                navigation.PropertyInfo!,
+                navigation,
                 navigation.IsCollection,
                 navigation.ForeignKey.Properties.Select(property => property.Name).ToArray(),
                 navigation.ForeignKey.PrincipalKey.Properties.Select(property => property.Name).ToArray()))
@@ -828,7 +827,12 @@ internal static class JsonColdStoreCollectionAccessor
             propertyInfo.SetValue(entity, collection);
         }
 
-        if (collection is IList list)
+        Fill(collection, name, targetClrType, values);
+    }
+
+    internal static void Fill(object collection, string name, Type targetClrType, IReadOnlyList<object> values)
+    {
+        if (collection is IList list && !list.IsReadOnly && !list.IsFixedSize)
         {
             list.Clear();
             foreach (var value in values)

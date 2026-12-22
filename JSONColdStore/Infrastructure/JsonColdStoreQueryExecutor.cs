@@ -1311,6 +1311,9 @@ internal static class JsonColdStoreQueryExecutor
             ?? throw Unsupported("The LINQ expression body is not supported.");
         body = JsonColdStoreByteArrayComparison.Rewrite(body);
         body = JsonColdStoreOwnedNullPropagation.Rewrite(body, queryContext.Context.Model);
+        if (typeof(TResult) == typeof(bool) && body.Type == typeof(bool?))
+            body = Expression.Coalesce(body, Expression.Constant(false));
+
         if (body.Type != typeof(TResult))
             body = Expression.Convert(body, typeof(TResult));
 

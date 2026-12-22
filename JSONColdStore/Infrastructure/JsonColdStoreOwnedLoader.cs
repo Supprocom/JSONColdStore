@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Metadata.Internal;
 
 namespace JSONColdStore.Infrastructure;
 
@@ -9,10 +10,30 @@ internal sealed record JsonColdStoreOwnedNavigationDescriptor(
     string Name,
     string TargetEntityName,
     Type TargetClrType,
-    System.Reflection.PropertyInfo PropertyInfo,
+    INavigation Metadata,
     bool IsCollection,
     IReadOnlyList<string> ForeignKeyPropertyNames,
-    IReadOnlyList<string> PrincipalKeyPropertyNames);
+    IReadOnlyList<string> PrincipalKeyPropertyNames)
+{
+    // What EF can set, works: a property with a private setter, a get-only property over a field, a field.
+#pragma warning disable EF1001
+    internal void SetReference(object owner, object? value)
+    {
+        if (Metadata.PropertyInfo?.SetMethod is not null)
+            Metadata.PropertyInfo.SetValue(owner, value);
+        else if (Metadata.FieldInfo is not null)
+            Metadata.FieldInfo.SetValue(owner, value);
+        else
+            throw new InvalidOperationException($"The owned navigation '{Name}' has no setter and no field to set.");
+    }
+
+    internal void SetCollection(object owner, IReadOnlyList<object> values)
+    {
+        var collection = Metadata.GetCollectionAccessor()!.GetOrCreate(owner, forMaterialization: true);
+        JsonColdStoreCollectionAccessor.Fill(collection, Name, TargetClrType, values);
+    }
+#pragma warning restore EF1001
+}
 
 // Owned objects (OwnsOne, OwnsMany, nested) are stored in a folder of their own, one record per object, with
 // the owner's key as foreign key. They belong to their owner: every read of an owner loads them, as EF does.
@@ -50,7 +71,7 @@ internal static class JsonColdStoreOwnedLoader
                     if (owned is null)
                         continue;
 
-                    navigation.PropertyInfo.SetValue(owner, owned);
+                    navigation.SetReference(owner, owned);
                     loaded.Add(owned);
                 }
             }
@@ -83,13 +104,12 @@ internal static class JsonColdStoreOwnedLoader
                             : found;
                     if (navigation.IsCollection)
                     {
-                        JsonColdStoreCollectionAccessor.Set(
-                            navigation.PropertyInfo, navigation.Name, navigation.TargetClrType, owner, group);
+                        navigation.SetCollection(owner, group);
                         loaded.AddRange(group);
                     }
                     else if (group.Count > 0)
                     {
-                        navigation.PropertyInfo.SetValue(owner, group[0]);
+                        navigation.SetReference(owner, group[0]);
                         loaded.Add(group[0]);
                     }
                 }

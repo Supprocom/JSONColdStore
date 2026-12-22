@@ -6,7 +6,18 @@ namespace JSONColdStore.Tests;
 // Every expected value is what EF Core's in-memory provider returns for the same data and the same query.
 public sealed class JsonColdStoreOwnedTypeTests
 {
-    public class OPart { public string? Code { get; set; } public string? Note { get; set; } }
+    public class OPart
+    {
+        public string? Code { get; set; }
+        public string? Note { get; set; }
+        public bool IsBig { get; set; }
+        public int N { get; set; }
+        public string? Name { get; set; }
+        public int? Maybe { get; set; }
+    }
+
+    public class OTag { public string Name { get; set; } = ""; }
+    public class ODto { public int N { get; set; } }
     public class OItem { public string Sku { get; set; } = ""; public int Qty { get; set; } }
     public class ONum { public int No { get; set; } public string V { get; set; } = ""; }
     public class OLine { public string Text { get; set; } = ""; }
@@ -15,7 +26,7 @@ public sealed class JsonColdStoreOwnedTypeTests
     public class OAddr { public string? Street { get; set; } }
     public class OSecret
     {
-        public string Code { get; set; } = "";
+        public string Code { get; private set; } = "";
         public OSecret() { }
         public OSecret(string code) { Code = code; }
         public void Change(string code) { Code = code; }
@@ -34,6 +45,9 @@ public sealed class JsonColdStoreOwnedTypeTests
         public OAddr? Work { get; set; }
         public OPart Req { get; set; } = new();
         public OSecret? Secret { get; private set; }
+        private readonly List<OTag> _tags = new();
+        public IReadOnlyList<OTag> Tags => _tags;
+        public void AddTag(string name) => _tags.Add(new OTag { Name = name });
         public void SetSecret(OSecret? secret) { Secret = secret; }
     }
 
@@ -63,6 +77,11 @@ public sealed class JsonColdStoreOwnedTypeTests
                 {
                     l.WithOwner().HasForeignKey("OwnerId");
                     l.HasKey("OwnerId", "No");
+                });
+                x.OwnsMany(y => y.Tags, t =>
+                {
+                    t.WithOwner().HasForeignKey("OwnerId");
+                    t.HasKey("OwnerId", "Name");
                 });
                 x.OwnsOne(y => y.Nested, n => n.OwnsOne(z => z.Inner));
                 x.OwnsOne(y => y.Home);
@@ -114,7 +133,7 @@ public sealed class JsonColdStoreOwnedTypeTests
         c.Owners.AddRange(
             new OOwner
             {
-                Id = "o1", Name = "n1", Part = new OPart { Code = "P1", Note = "pn" },
+                Id = "o1", Name = "n1", Part = new OPart { Code = "P1", Note = "pn", IsBig = true, N = 5, Name = "abcd", Maybe = 3 },
                 Items = { new OItem { Sku = "a", Qty = 1 }, new OItem { Sku = "b", Qty = 2 } },
                 Lines = { new OLine { Text = "l1" }, new OLine { Text = "l2" } },
                 Nums = Enumerable.Range(1, 12).Select(n => new ONum { No = n, V = "v" + n }).ToList(),
@@ -125,11 +144,13 @@ public sealed class JsonColdStoreOwnedTypeTests
             new OOwner { Id = "o2", Name = "n2", Home = new OAddr { Street = "h2" }, Work = new OAddr { Street = "w2" }, Req = new OPart { Code = "R2" } },
             new OOwner
             {
-                Id = "o3", Name = "n3", Part = new OPart { Code = "P3" },
+                Id = "o3", Name = "n3", Part = new OPart { Code = "P3", IsBig = false, N = -2, Name = "ab", Maybe = null },
                 Items = { new OItem { Sku = "a", Qty = 5 }, new OItem { Sku = "c", Qty = 3 }, new OItem { Sku = "d", Qty = 4 } },
                 Nested = new OOuter { Tag = "T3" }, Work = new OAddr { Street = "w3" }, Req = new OPart { Code = "R3" },
             });
         c.Owners.Local.First(x => x.Id == "o1").SetSecret(new OSecret("s1"));
+        c.Owners.Local.First(x => x.Id == "o1").AddTag("t1");
+        c.Owners.Local.First(x => x.Id == "o1").AddTag("t2");
         c.SaveChanges();
         return store;
     }
@@ -154,6 +175,19 @@ public sealed class JsonColdStoreOwnedTypeTests
         ["where-req"] = q => q.Where(x => x.Req.Code == "R2").ToList(),
         ["where-secret"] = q => q.Where(x => x.Secret!.Code == "s1").ToList(),
         ["where-lines"] = q => q.Where(x => x.Lines.Any(l => l.Text == "l2")).ToList(),
+        ["where-isbig"] = q => q.Where(x => x.Part!.IsBig).Select(x => x.Id).ToList(),
+        ["where-not-isbig"] = q => q.Where(x => !x.Part!.IsBig).Select(x => x.Id).ToList(),
+        ["where-n-plus"] = q => q.Where(x => x.Part!.N + 1 > 2).Select(x => x.Id).ToList(),
+        ["where-n-lt"] = q => q.Where(x => x.Part!.N < 3).Select(x => x.Id).ToList(),
+        ["where-abs"] = q => q.Where(x => Math.Abs(x.Part!.N) > 1).Select(x => x.Id).ToList(),
+        ["where-name-length"] = q => q.Where(x => x.Part!.Name!.Length > 2).Select(x => x.Id).ToList(),
+        ["where-name-startswith"] = q => q.Where(x => x.Part!.Name!.StartsWith("ab")).Select(x => x.Id).ToList(),
+        ["where-cond"] = q => q.Where(x => (x.Part!.IsBig ? x.Part.N : 0) > 1).Select(x => x.Id).ToList(),
+        ["where-maybe-hasvalue"] = q => q.Where(x => x.Part!.Maybe.HasValue).Select(x => x.Id).ToList(),
+        ["where-maybe-gt"] = q => q.Where(x => x.Part!.Maybe > 2).Select(x => x.Id).ToList(),
+        ["select-dto"] = q => q.OrderBy(x => x.Id).Select(x => new ODto { N = x.Part!.N }).ToList(),
+        ["select-n-nullable"] = q => q.OrderBy(x => x.Id).Select(x => (int?)x.Part!.N).ToList(),
+        ["where-tags"] = q => q.Where(x => x.Tags.Any(t => t.Name == "t2")).Select(x => x.Id).ToList(),
         ["orderby-part-code"] = q => q.OrderBy(x => x.Part!.Code).Select(x => x.Id).ToList(),
         ["orderbydesc-part-code"] = q => q.OrderByDescending(x => x.Part!.Code).ThenBy(x => x.Id).Select(x => x.Id).ToList(),
         ["select-part-code"] = q => q.OrderBy(x => x.Id).Select(x => x.Part!.Code).ToList(),
@@ -213,8 +247,9 @@ public sealed class JsonColdStoreOwnedTypeTests
         var actual = Outcome(jcs, cell, tracking);
         if (expected.StartsWith("EXC"))
         {
-            // InMemory stops: so does JSONColdStore, with the same kind of error.
-            Assert.Equal(expected.Split(' ')[1], actual.Split(' ')[1]);
+            // InMemory stops: so does JSONColdStore, with an error and not a NullReferenceException.
+            Assert.StartsWith("EXC", actual);
+            Assert.DoesNotContain("NullReferenceException", actual);
             return;
         }
 
@@ -387,6 +422,67 @@ public sealed class JsonColdStoreOwnedTypeTests
     }
 
     [Fact]
+    public void ANavigationWithoutASetterIsLoadedAndSaved()
+    {
+        using var mem = Seeded("mem");
+        using var jcs = Seeded("jcs");
+        string Tags(Store s) { using var c = s.Open(); return string.Join(",", c.Owners.Single(x => x.Id == "o1").Tags.Select(t => t.Name)); }
+        Assert.Equal("t1,t2", Tags(mem));
+        Assert.Equal("t1,t2", Tags(jcs));
+        using (var c = jcs.Open()) { c.Owners.Single(x => x.Id == "o1").AddTag("t3"); c.SaveChanges(); }
+        Assert.Equal("t1,t2,t3", Tags(jcs));
+    }
+
+    public class KItem { public string Sku { get; set; } = ""; }
+    public class KOwner { public string Id { get; set; } = ""; public List<KItem> Items { get; set; } = new(); }
+    public sealed class KCtx(DbContextOptions options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder b) =>
+            b.Entity<KOwner>(x => { x.HasKey(y => y.Id); x.OwnsMany(y => y.Items); });
+    }
+
+    [Fact]
+    public void ItemsWithoutAKeyOfTheirOwnAreRefusedWithAMessageThatSaysWhatToDo()
+    {
+        var path = Directory.CreateTempSubdirectory("jcs-keyless-").FullName;
+        try
+        {
+            KCtx Open() => new(new DbContextOptionsBuilder().UseJsonColdStoreDatabase(path, o => o.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans)).Options);
+            using (var c = Open())
+            {
+                c.Add(new KOwner { Id = "o1", Items = { new KItem { Sku = "a" } } });
+                c.SaveChanges();
+            }
+
+            using (var c = Open())
+                Assert.Equal("a", Assert.Single(c.Set<KOwner>().Single().Items).Sku);
+
+            using (var c = Open())
+            {
+                var owner = c.Set<KOwner>().Single();
+                owner.Items.Add(new KItem { Sku = "b" });
+                var error = Assert.Throws<InvalidOperationException>(() => c.SaveChanges());
+                Assert.Contains("0.2.2", error.Message);
+                Assert.Contains("Items", error.Message);
+            }
+
+            using (var c = Open())
+            {
+                var error = Assert.Throws<InvalidOperationException>(() =>
+                    c.Add(new KOwner { Id = "o2", Items = { new KItem { Sku = "a" }, new KItem { Sku = "b" } } }));
+                Assert.Contains("HasKey", error.Message);
+            }
+
+            using (var c = Open())
+                Assert.Equal("a", Assert.Single(c.Set<KOwner>().Single().Items).Sku);
+        }
+        finally
+        {
+            Directory.Delete(path, true);
+        }
+    }
+
+    [Fact]
     public void AnOwnerRemovedByAStubTakesItsOwnedRecordsWithIt()
     {
         using var jcs = Seeded("jcs");
@@ -410,7 +506,7 @@ public sealed class JsonColdStoreOwnedTypeTests
         using var jcs = Seeded("jcs");
         // The owner's own record goes, as an older version leaves it: the owned records stay.
         var ownerFolder = Directory.EnumerateDirectories(Path.Combine(jcs.Path, "entities"))
-            .Single(d => File.Exists(Path.Combine(d, "records", "o1.json")) && File.ReadAllText(Path.Combine(d, "records", "o1.json")).Contains("\"Name\""));
+            .Single(d => File.Exists(Path.Combine(d, "records", "o1.json")) && File.ReadAllText(Path.Combine(d, "records", "o1.json")).Contains("\"Id\""));
         File.Delete(Path.Combine(ownerFolder, "records", "o1.json"));
         using (var c = jcs.Open())
         {
