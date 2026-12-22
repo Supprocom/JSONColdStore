@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using System.Text.RegularExpressions;
 
 namespace JSONColdStore.Infrastructure;
@@ -74,15 +75,22 @@ internal static partial class JsonColdStoreDateTimeText
             writer.WriteStringValue(value);
 
         // A DateTime as the key of a dictionary: read as System.Text.Json reads it, then as written local time.
+        // The reader stands on a property name, where its own TryGetDateTime cannot be used.
         // Written as System.Text.Json writes it (the text of the default serializer, '+' not escaped).
         public override DateTime ReadAsPropertyName(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         {
-            if (reader.TryGetDateTime(out var value))
-                return value;
-            if (TryReadWrittenLocal(reader.GetString(), out var local))
-                return local;
+            var text = reader.GetString();
+            try
+            {
+                return JsonMetadataServices.DateTimeConverter.ReadAsPropertyName(ref reader, typeToConvert, options);
+            }
+            catch (FormatException)
+            {
+                if (TryReadWrittenLocal(text, out var local))
+                    return local;
 
-            return reader.GetDateTime();
+                throw;
+            }
         }
 
         public override void WriteAsPropertyName(Utf8JsonWriter writer, DateTime value, JsonSerializerOptions options)
