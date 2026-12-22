@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
 using Microsoft.EntityFrameworkCore.Storage;
 
@@ -304,7 +305,7 @@ internal static class JsonColdStoreQueryExecutor
             .ConfigureAwait(false);
         var trackEntityResults = ShouldTrackEntityResults(queryContext, entityDescriptor, plan);
         var loadIncludes = ShouldLoadIncludes(entityDescriptor, plan);
-        if (loadIncludes && plan.Filters.Any(ContainsAnyOperator))
+        if (loadIncludes && plan.NavigationsUsed)
         {
             _ = await LoadIncludesAsync(
                     entityStore,
@@ -368,26 +369,6 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         return new SequenceRead<TEntity>(filtered, includedEntities, entityDescriptor, trackEntityResults);
-    }
-
-    private static bool ContainsAnyOperator(LambdaExpression filter)
-    {
-        var visitor = new AnyMethodVisitor();
-        visitor.Visit(filter.Body);
-        return visitor.Found;
-    }
-
-    private sealed class AnyMethodVisitor : ExpressionVisitor
-    {
-        internal bool Found { get; private set; }
-
-        protected override Expression VisitMethodCall(MethodCallExpression node)
-        {
-            if (string.Equals(node.Method.Name, nameof(Enumerable.Any), StringComparison.Ordinal))
-                Found = true;
-
-            return base.VisitMethodCall(node);
-        }
     }
 
     private static async Task<int> ExecuteUpdateAsync<TEntity>(
@@ -2131,6 +2112,9 @@ internal sealed record JsonColdStoreQueryPlan(
     bool ExplicitScan,
     JsonColdStoreIgnoredFilters IgnoredFilters)
 {
+    // A filter or ordering reads a loaded navigation, so Include runs before the filters.
+    internal bool NavigationsUsed { get; init; }
+
     private static readonly MethodInfo ExplicitScanMethod =
         typeof(JsonColdStoreQueryableExtensions)
             .GetMethod(nameof(JsonColdStoreQueryableExtensions.AsJsonColdStoreExplicitScan))
@@ -2139,8 +2123,22 @@ internal sealed record JsonColdStoreQueryPlan(
     internal static JsonColdStoreQueryPlan Create(Expression query, QueryContext queryContext)
     {
         var builder = Parse(query);
+        var model = queryContext.Context.Model;
+        var navigationsUsed = CheckUserExpressions(builder, model);
         var ignoredFilters = ResolveIgnoredFilters(queryContext, builder);
+        var userFilterCount = builder.Filters.Count;
         AddModelQueryFilters(builder, queryContext, ignoredFilters);
+        var loadedPaths = LoadedPathsBeforeFilters(builder, model);
+        foreach (var modelFilter in builder.Filters.Skip(userFilterCount))
+        {
+            navigationsUsed |= JsonColdStoreQueryGuard.CheckLambda(
+                model,
+                $"The query filter of '{builder.EntityType.Name}'",
+                modelFilter,
+                loadedPaths,
+                JsonColdStoreQueryGuard.ModeFor(model, builder.EntityType));
+        }
+
         return new JsonColdStoreQueryPlan(
             builder.EntityType,
             builder.Filters,
@@ -2155,7 +2153,62 @@ internal sealed record JsonColdStoreQueryPlan(
             builder.TrackingBehavior,
             builder.SplittingBehavior,
             builder.ExplicitScan,
-            ignoredFilters);
+            ignoredFilters)
+        {
+            NavigationsUsed = navigationsUsed,
+        };
+    }
+
+    // The navigation paths that are loaded, unfiltered, before the filters and orderings run: only
+    // for a query that returns the records themselves (ReadSequenceAsync loads Include before the
+    // filter when NavigationsUsed is set). Count, Any, projections and ExecuteUpdate never load them.
+    private static IReadOnlySet<string>? LoadedPathsBeforeFilters(
+        JsonColdStoreQueryPlanBuilder builder,
+        IModel model)
+    {
+        if (builder.Includes.Count == 0
+            || builder.Projection is not null
+            || builder.UpdateAssignments.Count > 0
+            || builder.Terminal is JsonColdStoreQueryTerminal.Count
+                or JsonColdStoreQueryTerminal.LongCount
+                or JsonColdStoreQueryTerminal.Any
+            || model.FindEntityType(builder.EntityType) is not { HasSharedClrType: false })
+        {
+            return null;
+        }
+
+        return JsonColdStoreQueryGuard.PathsOf(builder.Includes);
+    }
+
+    // The one check every query passes before anything is read (see JsonColdStoreQueryGuard).
+    // Returns true when a filter or ordering uses a loaded navigation.
+    private static bool CheckUserExpressions(JsonColdStoreQueryPlanBuilder builder, IModel model)
+    {
+        var loaded = LoadedPathsBeforeFilters(builder, model);
+        var mode = JsonColdStoreQueryGuard.ModeFor(model, builder.EntityType);
+        var used = false;
+        foreach (var filter in builder.Filters)
+            used |= JsonColdStoreQueryGuard.CheckLambda(model, "The filter", filter, loaded, mode);
+        foreach (var ordering in builder.Orderings)
+            used |= JsonColdStoreQueryGuard.CheckLambda(model, "The ordering", ordering.KeySelector, loaded, mode);
+        if (builder.Projection is not null)
+        {
+            JsonColdStoreQueryGuard.CheckLambda(
+                model,
+                "The projection",
+                builder.Projection,
+                null,
+                JsonColdStoreQueryGuard.WalkMode.Projection);
+        }
+        foreach (var assignment in builder.UpdateAssignments)
+        {
+            if (assignment.ValueSelector is not null)
+                JsonColdStoreQueryGuard.CheckLambda(model, "The ExecuteUpdate value", assignment.ValueSelector);
+            else if (assignment.ValueExpression is not null)
+                JsonColdStoreQueryGuard.Check(model, "The ExecuteUpdate value", assignment.ValueExpression, null);
+        }
+
+        return used;
     }
 
     private static JsonColdStoreIgnoredFilters ResolveIgnoredFilters(
@@ -2820,6 +2873,13 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
                      ignoredFilters,
                      typed))
         {
+            _ = JsonColdStoreQueryGuard.Check(
+                queryContext.Context.Model,
+                $"The query filter of '{entityClrType.Name}'",
+                body,
+                typed,
+                null,
+                JsonColdStoreQueryGuard.ModeFor(queryContext.Context.Model, entityClrType));
             combined = combined is null ? body : Expression.AndAlso(combined, body);
         }
 
