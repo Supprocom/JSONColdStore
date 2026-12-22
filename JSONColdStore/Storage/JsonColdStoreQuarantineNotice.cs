@@ -21,10 +21,14 @@ internal static class JsonColdStoreQuarantineNotice
         foreach (var folder in Folders)
         {
             var directory = JsonColdStorePathValidator.GetSafeChildPath(databaseDirectory, "_quarantine", folder);
-            if (!Directory.Exists(directory))
+            // Lenient on purpose: this only counts files for a warning. A folder that can't be looked at is
+            // reported as unsafe, and no data is read, written or hidden because of it.
+            if (!TryDirectoryExists(directory, out var directoryExists, onUnsafePath))
+                continue;
+            if (!directoryExists)
                 continue;
 
-            if (JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
+            if (JsonColdStoreFileSystem.IsReparsePointOrUnreadable(directory))
             {
                 onUnsafePath?.Invoke(directory);
                 continue;
@@ -37,7 +41,7 @@ internal static class JsonColdStoreQuarantineNotice
                     .Concat(Directory.EnumerateDirectories(directory)
                         .Where(sub =>
                         {
-                            if (!JsonColdStoreDirectoryWalker.IsReparsePoint(sub))
+                            if (!JsonColdStoreFileSystem.IsReparsePointOrUnreadable(sub))
                                 return true;
 
                             onUnsafePath?.Invoke(sub);
@@ -46,7 +50,7 @@ internal static class JsonColdStoreQuarantineNotice
                         .SelectMany(sub => Directory.EnumerateFiles(sub)));
                 foreach (var file in files.Where(JsonColdStoreRecordFiles.IsRecordFileName))
                 {
-                    if (JsonColdStoreDirectoryWalker.IsReparsePoint(file))
+                    if (JsonColdStoreFileSystem.IsReparsePointOrUnreadable(file))
                     {
                         onUnsafePath?.Invoke(file);
                         continue;
@@ -84,7 +88,7 @@ internal static class JsonColdStoreQuarantineNotice
     internal static string? Describe(string databaseDirectory)
     {
         var quarantine = Path.Combine(databaseDirectory, "_quarantine");
-        if (!Directory.Exists(quarantine))
+        if (!TryDirectoryExists(quarantine, out var exists, null) || !exists)
             return null;
 
         var summary = Summarize(databaseDirectory);
@@ -96,5 +100,20 @@ internal static class JsonColdStoreQuarantineNotice
             $"The store holds {summary.Count} quarantined {(summary.Count == 1 ? "file" : "files")} "
             + $"({summary.Bytes} bytes), the oldest from {summary.Oldest!.Value.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z, "
             + $"in '{quarantine}'. Look at them, and delete what is not needed.");
+    }
+
+    private static bool TryDirectoryExists(string directory, out bool exists, Action<string>? onUnsafePath)
+    {
+        try
+        {
+            exists = JsonColdStoreFileSystem.DirectoryExists(directory);
+            return true;
+        }
+        catch (IOException)
+        {
+            onUnsafePath?.Invoke(directory);
+            exists = false;
+            return false;
+        }
     }
 }

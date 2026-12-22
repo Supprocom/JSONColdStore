@@ -28,16 +28,18 @@ internal static class JsonColdStoreCommitSequence
             options.DatabaseDirectory,
             "_transactions",
             "commits.json");
+        var stopwatch = Stopwatch.StartNew();
         while (true)
         {
+            // A counter that can't be looked at throws here, naming the file; it is never read as "no commits yet".
+            if (!JsonColdStoreFileSystem.FileExists(path))
+                return 0;
+
+            JsonColdStoreFileGuard.ThrowIfReparsePoint(
+                path,
+                "The JSONColdStore commit counter cannot be a reparse point.");
             try
             {
-                if (!File.Exists(path))
-                    return 0;
-
-                JsonColdStoreFileGuard.ThrowIfReparsePoint(
-                    path,
-                    "The JSONColdStore commit counter cannot be a reparse point.");
                 var counter = JsonSerializer.Deserialize<JsonColdStoreCommitCounter>(
                     JsonColdStoreFileReader.ReadAllBytesShared(path),
                     CounterJsonOptions);
@@ -47,9 +49,10 @@ internal static class JsonColdStoreCommitSequence
             {
                 return 0;
             }
-            catch (IOException)
+            catch (IOException) when (stopwatch.Elapsed < options.WriterLockTimeout)
             {
-                // The counter is replaced by rename; a read that lands in the swap is repeated.
+                // The counter is replaced by rename; a read that lands in the swap is repeated, for as long as
+                // a writer may be waited for. A read that keeps failing is an error naming the file, not a wait forever.
                 Thread.Sleep(1);
             }
         }
@@ -61,7 +64,7 @@ internal static class JsonColdStoreCommitSequence
             options.DatabaseDirectory,
             "_transactions",
             "pending");
-        return Directory.Exists(directory)
+        return JsonColdStoreFileSystem.DirectoryExists(directory)
             && Directory.EnumerateFiles(directory, "*.json").Any();
     }
 

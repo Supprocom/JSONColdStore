@@ -151,7 +151,7 @@ internal static class JsonColdStoreAtomicFileWriter
     {
         try
         {
-            if (File.Exists(tempPath))
+            if (JsonColdStoreFileSystem.FileExists(tempPath))
                 File.Delete(tempPath);
         }
         catch (IOException)

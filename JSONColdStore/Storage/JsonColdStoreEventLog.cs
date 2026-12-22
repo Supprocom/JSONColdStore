@@ -160,7 +160,7 @@ internal sealed class JsonColdStoreEventLog
         {
             try
             {
-                if (JsonColdStoreDirectoryWalker.IsReparsePoint(file))
+                if (JsonColdStoreFileSystem.IsReparsePoint(file))
                     continue;
 
                 if (File.GetLastWriteTimeUtc(file) < cutoff)

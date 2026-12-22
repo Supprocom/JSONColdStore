@@ -40,9 +40,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
     {
         cancellationToken.ThrowIfCancellationRequested();
         var databaseDirectory = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory);
-        if (!Directory.Exists(databaseDirectory))
+        if (!JsonColdStoreFileSystem.DirectoryExists(databaseDirectory))
             return false;
-        if (JsonColdStoreDirectoryWalker.IsReparsePoint(databaseDirectory))
+        if (JsonColdStoreFileSystem.IsReparsePoint(databaseDirectory))
         {
             throw new UnauthorizedAccessException(
                 "Refusing to delete the configured JSONColdStore directory because it is a reparse point.");
@@ -220,9 +220,11 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         return false;
     }
 
+    // A store that is there but can't be looked at or read (no permission, disk error) is an error naming the file,
+    // not "can't connect": false would read as "no store here", and EnsureCreated after it would build a new one.
+    // Content that is not a usable store, and links, still answer false.
     private static bool IsConnectionProbeFailure(Exception exception) =>
-        exception is IOException
-            or UnauthorizedAccessException
+        exception is JsonColdStoreUnsafePathException { InnerException: null }
             or JsonException
             or InvalidDataException
             or NotSupportedException

@@ -55,17 +55,17 @@ internal sealed class JsonColdStoreCatalog
     private bool FilesAreEncrypted()
     {
         var modelFile = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "_model.json");
-        if (File.Exists(modelFile))
+        if (JsonColdStoreFileSystem.FileExists(modelFile))
             return StartsWithEncryptedEnvelope(modelFile);
 
         var entities = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "entities");
-        if (!Directory.Exists(entities))
+        if (!JsonColdStoreFileSystem.DirectoryExists(entities))
             return false;
 
         foreach (var entity in Directory.EnumerateDirectories(entities).Order(StringComparer.Ordinal))
         {
             var records = Path.Combine(entity, "records");
-            if (!Directory.Exists(records))
+            if (!JsonColdStoreFileSystem.DirectoryExists(records))
                 continue;
 
             var first = Directory.EnumerateFiles(records)
@@ -212,7 +212,7 @@ internal sealed class JsonColdStoreCatalog
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             storeFile,
             "The JSONColdStore metadata file cannot be a reparse point.");
-        return File.Exists(storeFile);
+        return JsonColdStoreFileSystem.FileExists(storeFile);
     }
 }
 

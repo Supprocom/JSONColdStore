@@ -20,7 +20,7 @@ internal static class JsonColdStoreDirectoryWalker
     {
         ArgumentNullException.ThrowIfNull(isReparsePoint);
 
-        if (!Directory.Exists(directory))
+        if (!JsonColdStoreFileSystem.DirectoryExists(directory))
             yield break;
 
         foreach (var file in Directory.EnumerateFiles(directory, searchPattern).Order(StringComparer.Ordinal))
@@ -48,19 +48,9 @@ internal static class JsonColdStoreDirectoryWalker
         }
     }
 
-    internal static bool IsReparsePoint(string path)
-    {
-        try
-        {
-            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-        }
-        catch (IOException)
-        {
-            return true;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return true;
-        }
-    }
+    /// <summary>
+    /// Whether the path is a link, which is skipped. A path that can't be looked at is an error naming it,
+    /// never "skip it": a walker that skipped what it can't see would leave records out of a copy, a count or a rebuild.
+    /// </summary>
+    internal static bool IsReparsePoint(string path) => JsonColdStoreFileSystem.IsReparsePoint(path);
 }

@@ -97,8 +97,8 @@ internal static class JsonColdStoreKeyCheck
             return pretended;
 
         var store = Path.Combine(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName);
-        return File.Exists(store)
-            && File.Exists(Path.Combine(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName.ToUpperInvariant()));
+        return JsonColdStoreFileSystem.FileExists(store)
+            && JsonColdStoreFileSystem.FileExists(Path.Combine(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName.ToUpperInvariant()));
     }
 
     // The operations whose key goes through the check: a key that may share its record name, and on a

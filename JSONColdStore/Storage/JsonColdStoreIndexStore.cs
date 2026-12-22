@@ -244,7 +244,7 @@ internal sealed class JsonColdStoreIndexStore
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             path,
             "The JSONColdStore index document cannot be a reparse point.");
-        return File.Exists(path);
+        return JsonColdStoreFileSystem.FileExists(path);
     }
 
     private static string[] GetIndexPathSegments(string entityName, string indexName) =>

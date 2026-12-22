@@ -17,13 +17,11 @@ internal static class JsonColdStoreFileGuard
         {
             return;
         }
-        catch (IOException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            throw new JsonColdStoreUnsafePathException(message);
-        }
-        catch (UnauthorizedAccessException)
-        {
-            throw new JsonColdStoreUnsafePathException(message);
+            throw new JsonColdStoreUnsafePathException(
+                $"{message} JSONColdStore cannot look at '{path}': {exception.Message} Nothing was changed.",
+                exception);
         }
 
         if ((attributes & FileAttributes.ReparsePoint) != 0)

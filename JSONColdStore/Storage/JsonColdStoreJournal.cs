@@ -343,7 +343,7 @@ internal sealed class JsonColdStoreJournal
             JsonColdStoreFileGuard.ThrowIfReparsePoint(look.StagedPath, "The staged payload cannot be a reparse point.");
             JsonColdStoreFileGuard.ThrowIfReparsePoint(look.TargetPath, "The target record cannot be a reparse point.");
             look.Name = string.Join('/', look.Operation.Target);
-            look.StagedExists = File.Exists(look.StagedPath);
+            look.StagedExists = JsonColdStoreFileSystem.FileExists(look.StagedPath);
         }
 
         var withSha = publishes.All(look => look.Operation.Sha256 is not null);
@@ -393,7 +393,7 @@ internal sealed class JsonColdStoreJournal
                 continue;
             }
 
-            look.State = File.Exists(look.TargetPath)
+            look.State = JsonColdStoreFileSystem.FileExists(look.TargetPath)
                 && string.Equals(Sha256Of(look.TargetPath), look.Operation.Sha256, StringComparison.OrdinalIgnoreCase)
                     ? PublishState.Done
                     : PublishState.Missing;
@@ -436,7 +436,7 @@ internal sealed class JsonColdStoreJournal
             var hashesPath = hashesLook?.StagedExists == true ? hashesLook.StagedPath : JsonColdStorePathValidator.GetSafeChildPath(
                 _options.DatabaseDirectory,
                 [.. hashesTarget]);
-            if (hashesLook is null || !File.Exists(hashesPath))
+            if (hashesLook is null || !JsonColdStoreFileSystem.FileExists(hashesPath))
                 continue;
 
             string? expected;
@@ -454,7 +454,7 @@ internal sealed class JsonColdStoreJournal
             }
 
             if (expected is null
-                || !File.Exists(look.TargetPath)
+                || !JsonColdStoreFileSystem.FileExists(look.TargetPath)
                 || !string.Equals(Sha256Of(look.TargetPath), expected, StringComparison.OrdinalIgnoreCase))
             {
                 look.State = PublishState.Missing;
@@ -521,9 +521,9 @@ internal sealed class JsonColdStoreJournal
                 // and then a target that is there counts). With the content gone the save is not in place: the manifest
                 // is damaged and recovery sets it aside. A staged file that can't be looked at throws here instead,
                 // and the manifest stays for the next access.
-                if (!File.Exists(stagedPath))
+                if (!JsonColdStoreFileSystem.FileExists(stagedPath))
                 {
-                    if (!File.Exists(targetPath))
+                    if (!JsonColdStoreFileSystem.FileExists(targetPath))
                     {
                         throw new InvalidDataException(
                             $"The staged file '{stagedPath}' and its target '{targetPath}' are both missing: the content of the save is gone.");
@@ -560,7 +560,7 @@ internal sealed class JsonColdStoreJournal
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             path,
             "The JSONColdStore delete target cannot be a reparse point.");
-        if (File.Exists(path))
+        if (JsonColdStoreFileSystem.FileExists(path))
             File.Delete(path);
     }
 
@@ -573,7 +573,7 @@ internal sealed class JsonColdStoreJournal
                 "_transactions",
                 "staged",
                 journalId.ToString("N"));
-            if (Directory.Exists(directory) && !JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
+            if (JsonColdStoreFileSystem.DirectoryExists(directory) && !JsonColdStoreFileSystem.IsReparsePoint(directory))
                 Directory.Delete(directory, recursive: true);
         }
         catch (IOException)

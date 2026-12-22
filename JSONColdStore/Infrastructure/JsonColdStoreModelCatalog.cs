@@ -122,7 +122,7 @@ internal sealed class JsonColdStoreModelCatalog
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             modelPath,
             "The JSONColdStore model catalog cannot be a reparse point.");
-        return File.Exists(modelPath);
+        return JsonColdStoreFileSystem.FileExists(modelPath);
     }
 
     private async Task WriteAsync(

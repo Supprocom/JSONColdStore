@@ -128,18 +128,18 @@ internal sealed class JsonColdStoreEncryptionConversion
         foreach (var name in new[] { JsonColdStoreCatalog.StoreFileName, "_model.json" })
         {
             var path = Path.Combine(root, name);
-            if (File.Exists(path))
+            if (JsonColdStoreFileSystem.FileExists(path))
                 yield return path;
         }
 
         var entities = Path.Combine(root, "entities");
-        if (!Directory.Exists(entities))
+        if (!JsonColdStoreFileSystem.DirectoryExists(entities))
             yield break;
 
         foreach (var entity in Directory.EnumerateDirectories(entities).Order(StringComparer.Ordinal))
         {
             var records = Path.Combine(entity, RecordsDirectoryName);
-            if (!Directory.Exists(records))
+            if (!JsonColdStoreFileSystem.DirectoryExists(records))
                 continue;
 
             foreach (var file in Directory.EnumerateFiles(records).Where(JsonColdStoreRecordFiles.IsRecordFileName).Order(StringComparer.Ordinal))
@@ -211,7 +211,7 @@ internal sealed class JsonColdStoreEncryptionConversion
     {
         var files = 0;
         var entitiesDirectory = Path.Combine(_root, "entities");
-        if (Exists(entitiesDirectory))
+        if (JsonColdStoreFileSystem.PathExists(entitiesDirectory))
         {
             foreach (var entityDirectory in EnumerateSafeDirectories(entitiesDirectory))
                 files += await ConvertEntityAsync(entityDirectory, cancellationToken).ConfigureAwait(false);
@@ -270,14 +270,14 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         var hashStore = new JsonColdStoreHashStore(_options, protectDocuments: true, _batch);
         var hashesPath = Path.Combine(entityDirectory, "hashes.json");
-        var hashesWerePlain = Exists(hashesPath) && !IsEncrypted(
+        var hashesWerePlain = JsonColdStoreFileSystem.PathExists(hashesPath) && !IsEncrypted(
             await JsonColdStoreFileReader.ReadAllBytesAsync(_options, hashesPath, cancellationToken)
                 .ConfigureAwait(false));
 
         _hashes = null;
         _hashesEntity = entityName;
         _hashesChanged = false;
-        if (Exists(hashesPath))
+        if (JsonColdStoreFileSystem.PathExists(hashesPath))
         {
             try
             {
@@ -291,11 +291,11 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         var files = 0;
         var recordsDirectory = Path.Combine(entityDirectory, RecordsDirectoryName);
-        if (Exists(recordsDirectory))
+        if (JsonColdStoreFileSystem.PathExists(recordsDirectory))
             files += await ConvertRecordsAsync(segment, recordsDirectory, cancellationToken).ConfigureAwait(false);
 
         var indexesDirectory = Path.Combine(entityDirectory, "indexes");
-        if (Exists(indexesDirectory))
+        if (JsonColdStoreFileSystem.PathExists(indexesDirectory))
         {
             JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(indexesDirectory);
             foreach (var indexPath in Directory.EnumerateFiles(indexesDirectory, "*.json").Order(StringComparer.Ordinal))
@@ -371,7 +371,7 @@ internal sealed class JsonColdStoreEncryptionConversion
     private async Task<int> ConvertDocumentAsync(string[] segments, CancellationToken cancellationToken)
     {
         var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, segments);
-        if (!Exists(path))
+        if (!JsonColdStoreFileSystem.PathExists(path))
             return 0;
 
         var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
@@ -422,7 +422,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         Func<byte[], byte[]?> transform,
         CancellationToken cancellationToken)
     {
-        if (!Exists(directory))
+        if (!JsonColdStoreFileSystem.PathExists(directory))
             return 0;
 
         var files = 0;
@@ -576,7 +576,7 @@ internal sealed class JsonColdStoreEncryptionConversion
     private async Task<int> ConvertSnapshotsAsync(CancellationToken cancellationToken)
     {
         var snapshotsDirectory = Path.Combine(_root, "_snapshots");
-        if (!Exists(snapshotsDirectory))
+        if (!JsonColdStoreFileSystem.PathExists(snapshotsDirectory))
             return 0;
 
         var files = 0;
@@ -588,7 +588,7 @@ internal sealed class JsonColdStoreEncryptionConversion
             {
                 // Under the writer lock a leftover belongs to nobody, and it may hold the plain text.
                 JsonColdStoreSnapshotStore.DeleteSnapshotDirectoryIfSafe(snapshot);
-                if (Directory.Exists(snapshot))
+                if (JsonColdStoreFileSystem.DirectoryExists(snapshot))
                     failures.Add($"'{snapshot}' (an incomplete snapshot that could not be deleted)");
 
                 continue;
@@ -661,28 +661,6 @@ internal sealed class JsonColdStoreEncryptionConversion
     }
 
     /// <summary>
-    /// Whether a file or folder exists. Unlike File.Exists and Directory.Exists, a path that cannot be looked
-    /// at (no permission) is an error naming it, never "not there": a conversion that skipped it would end
-    /// with pending cleared and plain text left behind.
-    /// </summary>
-    private static bool Exists(string path)
-    {
-        try
-        {
-            _ = File.GetAttributes(path);
-            return true;
-        }
-        catch (FileNotFoundException)
-        {
-            return false;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return false;
-        }
-    }
-
-    /// <summary>
     /// Whether the path is a link, which the conversion never follows. An error looking at it is an error,
     /// not a "yes". A link that leads to files is named with the folders that were not encrypted.
     /// </summary>
@@ -708,7 +686,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         bool holdsFiles;
         try
         {
-            holdsFiles = !Directory.Exists(path)
+            holdsFiles = !JsonColdStoreFileSystem.DirectoryExists(path)
                 || Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories).Any();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

@@ -131,12 +131,26 @@ internal sealed class JsonColdStoreSnapshotStore
     /// </summary>
     private int PruneSnapshots(string snapshotRoot)
     {
+        // Lenient on purpose: pruning only deletes. A folder that can't be looked at ends the pruning with nothing
+        // deleted, so what can't be seen is kept, and the snapshot that was just made is not reported as failed.
+        try
+        {
+            return PruneSnapshotsCore(snapshotRoot);
+        }
+        catch (IOException)
+        {
+            return 0;
+        }
+    }
+
+    private int PruneSnapshotsCore(string snapshotRoot)
+    {
         var folders = Directory.EnumerateDirectories(snapshotRoot)
             .Where(directory => !Path.GetFileName(directory).StartsWith(IncompletePrefix, StringComparison.Ordinal)
-                && !JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
+                && !JsonColdStoreFileSystem.IsReparsePoint(directory))
             .ToArray();
         var complete = folders
-            .Where(directory => File.Exists(Path.Combine(directory, MetadataFileName)))
+            .Where(directory => JsonColdStoreFileSystem.FileExists(Path.Combine(directory, MetadataFileName)))
             .Select(Path.GetFileName)
             .OrderByDescending(name => name, StringComparer.Ordinal)
             .ToArray();
@@ -167,8 +181,8 @@ internal sealed class JsonColdStoreSnapshotStore
     {
         try
         {
-            if (Directory.Exists(snapshotDirectory)
-                && !JsonColdStoreDirectoryWalker.IsReparsePoint(snapshotDirectory))
+            if (JsonColdStoreFileSystem.DirectoryExists(snapshotDirectory)
+                && !JsonColdStoreFileSystem.IsReparsePoint(snapshotDirectory))
             {
                 JsonColdStoreDirectoryGuard.ThrowIfContainsReparsePoint(snapshotDirectory);
                 Directory.Delete(snapshotDirectory, recursive: true);
@@ -206,17 +220,7 @@ internal sealed class JsonColdStoreSnapshotStore
         }
     }
 
-    private static bool IsReparsePointStrict(string path)
-    {
-        try
-        {
-            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            throw new IOException($"The snapshot cannot look at '{path}': {exception.Message}", exception);
-        }
-    }
+    private static bool IsReparsePointStrict(string path) => JsonColdStoreFileSystem.IsReparsePoint(path);
 
     private static bool IsSkippedSnapshotDirectory(string directory)
     {
