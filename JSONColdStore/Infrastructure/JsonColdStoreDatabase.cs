@@ -105,15 +105,13 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
         var context = entries.Count > 0 ? entries[0].Context : _currentContext.Context;
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(context, model ?? context.Model);
-        if (deleteWithSave is null && _transactionManager.CurrentJsonColdStoreTransaction is not null)
-        {
-            var batch = CreateTransactionalSaveBatch(entries, entries[0].Context.Model, modelDescriptor);
-            await _transactionManager.EnqueueSaveBatchAsync(batch, cancellationToken);
-            return batch.Operations.Count;
-        }
-
+        // Inside a transaction a save does exactly what a save outside one does, into a copy of the transaction's
+        // batch; the copy becomes the batch only when the whole save is accepted, and nothing is committed.
+        var transaction = deleteWithSave is null ? _transactionManager.CurrentJsonColdStoreTransaction : null;
         var legacyFolders = JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor);
-        await using var session = heldWriterLock is null
+        await using var ownedSession = transaction is not null
+            ? null
+            : heldWriterLock is null
             ? await JsonColdStoreDatabaseSession.OpenAsync(
                 _options,
                 acquireWriterLock: true,
@@ -126,8 +124,12 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 cancellationToken,
                 legacyFolders: legacyFolders,
                 onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger));
-        JsonColdStoreWriterOpenLog.Report(session, _logger);
-        var journalBatch = new JsonColdStoreJournalBatch();
+        var session = ownedSession
+            ?? await transaction!.GetSessionAsync(context.Model, modelDescriptor, cancellationToken);
+        if (ownedSession is not null)
+            JsonColdStoreWriterOpenLog.Report(session, _logger);
+
+        var journalBatch = transaction is not null ? transaction.Batch.Clone() : new JsonColdStoreJournalBatch();
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, journalBatch);
         if (deleteWithSave is not null)
         {
@@ -147,7 +149,9 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         // Keys that may share a record name: refused before anything is written.
         var keyedOperations = JsonColdStoreKeyCheck.Collect(entries, modelDescriptor);
         var checkedOperations = JsonColdStoreKeyCheck.Select(keyedOperations, () => entityStore.FolderIgnoresCase).ToList();
-        JsonColdStoreKeyCheck.ThrowIfNameIsShared(checkedOperations);
+        // Inside a transaction, keys of earlier saves count as well: they are named by key alone.
+        var earlierKeyed = transaction?.KeyedOperations ?? [];
+        JsonColdStoreKeyCheck.ThrowIfNameIsShared([.. earlierKeyed, .. checkedOperations], earlierKeyed.Count);
         await JsonColdStoreKeyCheck.EnsureStoredKeysAsync(entityStore, checkedOperations, cancellationToken);
         EnsureInsertedKeysAreNew(pendingChanges, entityStore);
         await ValidatePendingUniqueIndexesAsync(
@@ -193,69 +197,18 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             }
         }
 
+        if (transaction is not null)
+        {
+            transaction.Publish(journalBatch, checkedOperations);
+            return saved;
+        }
+
         if (deleteWithSave is not null)
             journalBatch.Delete(deleteWithSave);
 
         await entityStore.CommitAsync(cancellationToken);
         JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
         return saved;
-    }
-
-    private static JsonColdStoreTransactionalSaveBatch CreateTransactionalSaveBatch(
-        IEnumerable<IUpdateEntry> entries,
-        IModel model,
-        JsonColdStoreModelDescriptor modelDescriptor)
-    {
-        var operations = new List<JsonColdStoreTransactionalOperation>();
-
-        foreach (var entry in entries)
-        {
-            if (entry.EntityState is not (EntityState.Added or EntityState.Modified or EntityState.Deleted))
-                continue;
-
-            var entity = entry.ToEntityEntry().Entity;
-            var descriptor = modelDescriptor.FindEntity(entry.EntityType);
-            var recordId = descriptor.CreateRecordIdFromEntity(entity, entry);
-
-            if (entry.EntityState == EntityState.Deleted)
-            {
-                var deleteKey = JsonColdStoreKeyCheck.Create(descriptor, entity, entry, JsonColdStoreKeyedKind.Delete);
-                operations.Add(new JsonColdStoreTransactionalDelete(descriptor, recordId)
-                {
-                    KeyValues = deleteKey?.KeyValues,
-                    Entry = entry,
-                });
-                continue;
-            }
-
-            var payload = JsonSerializer.SerializeToUtf8Bytes(
-                descriptor.CreateRecordPayload(entity, entry),
-                EntityWriteJsonOptions);
-            var indexValues = descriptor.Indexes
-                .Select(index => new JsonColdStoreTransactionalIndexValue(
-                    index,
-                    index.CreateIndexKeyFromEntity(entity, entry),
-                    index.Properties.Select(property => property.GetValue(entity, entry)).ToArray()))
-                .ToArray();
-
-            var writeKey = JsonColdStoreKeyCheck.Create(
-                descriptor,
-                entity,
-                entry,
-                entry.EntityState == EntityState.Added ? JsonColdStoreKeyedKind.Insert : JsonColdStoreKeyedKind.Update);
-            operations.Add(new JsonColdStoreTransactionalWrite(
-                descriptor,
-                recordId,
-                payload,
-                indexValues,
-                IsInsert: entry.EntityState == EntityState.Added)
-            {
-                KeyValues = writeKey?.KeyValues,
-                Entry = entry,
-            });
-        }
-
-        return new JsonColdStoreTransactionalSaveBatch(model, modelDescriptor, operations);
     }
 
     private static JsonColdStorePendingChanges CreatePendingChanges(
