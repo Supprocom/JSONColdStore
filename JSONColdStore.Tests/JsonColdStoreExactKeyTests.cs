@@ -78,6 +78,24 @@ public sealed class JsonColdStoreExactKeyTests
     }
 
     [Fact]
+    public async Task OnlyAStoreWithAnExactNameGetsTheFormatThatOlderVersionsRefuse()
+    {
+        var options = await Store();
+        var directory = options.Extensions.OfType<JSONColdStore.Infrastructure.JsonColdStoreOptionsExtension>()
+            .Single().Options.DatabaseDirectory;
+        int Format() => System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "_store.json")))
+            .RootElement.GetProperty("formatVersion").GetInt32();
+
+        await using var context = new Db(options);
+        context.Add(new Reading { Id = Whole });
+        await context.SaveChangesAsync();
+        Assert.Equal(1, Format());
+        context.Add(new Reading { Id = Half });
+        await context.SaveChangesAsync();
+        Assert.Equal(2, Format());
+    }
+
+    [Fact]
     public async Task ANameThatBecomesFreeAgainDoesNotHideTheRecordUnderTheExactName()
     {
         var options = await Store();

@@ -274,6 +274,8 @@ internal sealed class JsonColdStoreEntityRecordStore
             descriptor.CreateRecordPayload(entity, updateEntry),
             EntityWriteJsonOptions);
 
+        if (JsonColdStoreNameEncoder.IsExactId(recordId))
+            StageExactNamesFormat();
         var hash = _session.Records.StageRecordWrite(_batch, descriptor.EntityName, recordId, payload);
         await _hashStore.SetAsync(descriptor.EntityName, recordId, hash, cancellationToken);
         await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry, cancellationToken);
@@ -379,6 +381,20 @@ internal sealed class JsonColdStoreEntityRecordStore
             + "(list both with AsNoTracking and no filter by the key, or query each type on its own), then call VerifyJsonColdStoreAsync.");
 
     // Whether the type itself (not a derived one) stores a record of this key, the saves of a transaction included.
+    // In the same journal entry as the first record with such a name. Asked of the batch, not remembered in the
+    // session: a save that is refused takes its batch with it.
+    private void StageExactNamesFormat()
+    {
+        string[] target = [JsonColdStoreCatalog.StoreFileName];
+        if (_session.Metadata.FormatVersion >= JsonColdStoreCatalog.ExactNamesFormatVersion || _batch.TryGet(target, out _))
+            return;
+
+        _batch.Stage(
+            target,
+            new JsonColdStoreCatalog(_session.Options).CreateMetadataBytes(
+                _session.Metadata with { FormatVersion = JsonColdStoreCatalog.ExactNamesFormatVersion }));
+    }
+
     internal async Task<bool> IsStoredAsync(
         JsonColdStoreEntityDescriptor descriptor,
         IReadOnlyList<object?> keyValues,

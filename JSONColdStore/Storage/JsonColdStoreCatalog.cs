@@ -6,6 +6,10 @@ namespace JSONColdStore.Storage;
 internal sealed class JsonColdStoreCatalog
 {
     internal const int CurrentFormatVersion = 1;
+
+    // A store that holds a record under a name made of the key's exact form. Versions up to 0.2.1 build no
+    // such name, so they would answer without the record; this number makes them refuse the store.
+    internal const int ExactNamesFormatVersion = 2;
     internal const string StoreFileName = "_store.json";
 
     private static readonly JsonSerializerOptions StoreJsonOptions = new()
@@ -178,7 +182,7 @@ internal sealed class JsonColdStoreCatalog
         if (metadata.StoreId == Guid.Empty)
             throw new InvalidDataException("The JSONColdStore metadata store id is invalid.");
 
-        if (metadata.FormatVersion != CurrentFormatVersion)
+        if (metadata.FormatVersion is not (CurrentFormatVersion or ExactNamesFormatVersion))
         {
             throw new NotSupportedException(
                 $"JSONColdStore format version {metadata.FormatVersion} is not supported.");
