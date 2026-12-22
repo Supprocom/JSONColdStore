@@ -47,6 +47,27 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
                 $"The entity type '{clrType.FullName ?? clrType.Name}' is not part of the JSONColdStore model.");
     }
 
+    // The one place that lists the types a read of this type looks into: the type itself and every type
+    // derived from it, each read from its own folder as its own type.
+    internal IReadOnlyList<JsonColdStoreEntityDescriptor> TypesToRead(JsonColdStoreEntityDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (descriptor.DerivedEntityNames.Count == 0)
+            return [descriptor];
+
+        return [descriptor, .. descriptor.DerivedEntityNames.Select(FindEntity)];
+    }
+
+    // Every type of the hierarchy the type belongs to: the keys of all of them share one key space.
+    internal IReadOnlyList<JsonColdStoreEntityDescriptor> TypesOfHierarchy(JsonColdStoreEntityDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (descriptor.HierarchyEntityNames.Count <= 1)
+            return [descriptor];
+
+        return descriptor.HierarchyEntityNames.Select(FindEntity).ToArray();
+    }
+
     internal JsonColdStoreEntityDescriptor FindEntity(IEntityType entityType)
     {
         ArgumentNullException.ThrowIfNull(entityType);
@@ -98,7 +119,10 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
                 return new JsonColdStoreIndexDescriptor(
                     index.Properties.Select(property => property.Name).ToArray(),
                     properties,
-                    index.IsUnique);
+                    index.IsUnique)
+                {
+                    DeclaringEntityName = GetStorageEntityName(index.DeclaringEntityType),
+                };
             })
             .OrderBy(index => string.Join("|", index.PropertyNames), StringComparer.Ordinal)
             .ToArray();
@@ -133,7 +157,11 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             indexes,
             referenceNavigations,
             collectionNavigations,
-            skipCollectionNavigations);
+            skipCollectionNavigations)
+        {
+            DerivedEntityNames = entityType.GetDerivedTypes().Select(GetStorageEntityName).ToArray(),
+            HierarchyEntityNames = entityType.GetRootType().GetDerivedTypesInclusive().Select(GetStorageEntityName).ToArray(),
+        };
     }
 
     private static JsonColdStorePropertyDescriptor CreatePropertyDescriptor(
@@ -234,6 +262,12 @@ internal sealed record JsonColdStoreEntityDescriptor(
     IReadOnlyList<JsonColdStoreCollectionNavigationDescriptor> CollectionNavigations,
     IReadOnlyList<JsonColdStoreSkipCollectionNavigationDescriptor> SkipCollectionNavigations)
 {
+    // The storage names of the entity types derived from this one, and of every type of its hierarchy
+    // (the root, and all types derived from the root). A record is stored under the name of its own type.
+    internal IReadOnlyList<string> DerivedEntityNames { get; init; } = [];
+
+    internal IReadOnlyList<string> HierarchyEntityNames { get; init; } = [];
+
     internal IEntityType? EntityType { get; init; }
 
     internal IStructuralTypeMaterializerSource? Materializer { get; init; }
@@ -638,6 +672,9 @@ internal sealed record JsonColdStoreIndexDescriptor(
     bool IsUnique)
 {
     internal string StorageName => string.Join("__", PropertyNames);
+
+    // The entity type that declares the index: a unique index holds over that type and every type derived from it.
+    internal string DeclaringEntityName { get; init; } = string.Empty;
 
     internal string CreateIndexKeyFromEntity(object entity, IUpdateEntry? updateEntry = null)
     {
