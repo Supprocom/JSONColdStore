@@ -20,14 +20,21 @@ internal static class JsonColdStoreQueryGuard
 {
     private const int MaxExpressionText = 160;
 
-    // THE ONE SWITCH for owned and complex types. While false, a member of an owned or complex
-    // object, the object itself (`x.Part == null`) and an owned collection (`x.Items.Any(...)`) are
-    // refused: on 0.2.0 they throw NullReferenceException where EF answers null, or answer wrongly
-    // (`Address == null` was true for no row). Set it to true when the owned types are loaded and
-    // null-safe (fix/0.2.1-owned); the member, null-comparison and collection rules in Walker then
-    // treat them like loaded records (the four uses of OwnedTypesAreLoaded in this file; they are not
-    // exercised by any test while the switch is false).
+    // THE TWO SWITCHES for complex and owned types. While false, a member of such an object, the
+    // object itself (`x.Part == null`) and an owned collection (`x.Items.Any(...)`) are refused: on
+    // 0.2.0 they throw NullReferenceException where EF answers null, or answer wrongly
+    // (`Address == null` was true for no row). Complex types are stored and read since b9ab2ed;
+    // owned types are set to true when fix/0.2.1-owned is merged. The rules in Walker then treat
+    // them like loaded records (the uses of the two switches in this file).
+    internal static bool ComplexTypesAreLoaded => true;
+
     internal static bool OwnedTypesAreLoaded => false;
+
+    private static bool IsLoadedKind(ITypeBase type) =>
+        type is IComplexType ? ComplexTypesAreLoaded : type is IEntityType entity && entity.IsOwned() && OwnedTypesAreLoaded;
+
+    private static bool IsEmbedded(ITypeBase type) =>
+        type is IComplexType || type is IEntityType owned && owned.IsOwned();
 
     // `what` names the part of the query ("The filter", "The ordering", ...). `root` is the node
     // that stands for the entity in `body`; it is null for an expression that may not use the entity
@@ -68,7 +75,6 @@ internal static class JsonColdStoreQueryGuard
         model.FindEntityType(entityClrType) is { } entity
         && !entity.GetNavigations().Any()
         && !entity.GetSkipNavigations().Any()
-        && !entity.GetComplexProperties().Any()
             ? WalkMode.Lenient
             : WalkMode.Strict;
 
@@ -236,7 +242,7 @@ internal static class JsonColdStoreQueryGuard
         private static bool IsNullComparable(Ref? reference) =>
             reference is { } found
             && (found.ViaNavigation
-                || OwnedTypesAreLoaded && (found.Type is IComplexType || found.Type is IEntityType { } entity && entity.IsOwned()));
+                || IsEmbedded(found.Type) && IsLoadedKind(found.Type));
 
         private Expression Seen(Expression node)
         {
@@ -274,8 +280,7 @@ internal static class JsonColdStoreQueryGuard
             }
 
             var name = node.Member.Name;
-            if (!OwnedTypesAreLoaded
-                && (owner.Type is IComplexType || owner.Type is IEntityType { } ownedType && ownedType.IsOwned()))
+            if (IsEmbedded(owner.Type) && !IsLoadedKind(owner.Type))
             {
                 // Run on 0.2.0 against InMemory: a member of an owned object throws
                 // NullReferenceException where EF answers null, and `owned == null` is never true.
@@ -290,7 +295,7 @@ internal static class JsonColdStoreQueryGuard
             if (owner.Type.FindProperty(name) is { } property && !property.IsShadowProperty())
                 return node;
 
-            if ((OwnedTarget(owner.Type, name) is not null && !OwnedTypesAreLoaded)
+            if ((OwnedTarget(owner.Type, name) is { } embedded && !IsLoadedKind(embedded))
                 || (Resolve(node) is { ViaNavigation: true }))
             {
                 // A record part or a related record is not a value: only its members are asked.
@@ -316,7 +321,7 @@ internal static class JsonColdStoreQueryGuard
                 var navigation = entity.FindNavigation(name);
                 if (navigation is { IsCollection: true }
                     && (navigation.TargetEntityType.IsOwned()
-                        ? OwnedTypesAreLoaded
+                        ? IsLoadedKind(navigation.TargetEntityType)
                         : IsLoaded(owner.Path, name)))
                 {
                     return Seen(node);
@@ -341,7 +346,8 @@ internal static class JsonColdStoreQueryGuard
             throw Refuse(
                 what,
                 $"uses '{owner.Type.DisplayName()}.{name}', which is not a mapped property of the model "
-                + "(ignored, [NotMapped], computed, or a shadow or indexer property).",
+                + "(ignored, [NotMapped], computed, or a shadow or indexer property). A property that is "
+                + "computed from mapped properties works after AsEnumerable() or ToList(): filter there.",
                 whole);
         }
 
@@ -495,7 +501,7 @@ internal static class JsonColdStoreQueryGuard
                 && Resolve(inner) is { Type: IEntityType entityType } owner
                 && entityType.FindNavigation(member.Member.Name) is { IsCollection: true } navigation
                 && (navigation.TargetEntityType.IsOwned()
-                    ? OwnedTypesAreLoaded
+                    ? IsLoadedKind(navigation.TargetEntityType)
                     : IsLoaded(owner.Path, member.Member.Name)))
             {
                 return (
