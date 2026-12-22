@@ -74,20 +74,17 @@ public sealed class JsonColdStoreOwnMemberTests
         public Point Point { get; set; }
     }
 
-    private sealed class ThingContext(string? directory, string name) : DbContext
+    private sealed class ThingContext(string directory) : DbContext
     {
         public DbSet<Thing> Things => Set<Thing>();
 
         protected override void OnConfiguring(DbContextOptionsBuilder options)
         {
-            if (directory is null)
-                options.UseInMemoryDatabase(name);
-            else
-                options.UseJsonColdStoreDatabase(directory, store =>
-                {
-                    store.UseFsyncOnWrite(false);
-                    store.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
-                });
+            options.UseJsonColdStoreDatabase(directory, store =>
+            {
+                store.UseFsyncOnWrite(false);
+                store.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
+            });
         }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder) =>
@@ -109,26 +106,19 @@ public sealed class JsonColdStoreOwnMemberTests
     private static string NewDirectory() => Directory.CreateTempSubdirectory("jsoncoldstore-own-member-").FullName;
 
     [Fact]
-    public void MembersWithoutAPublicSetterAreReadAsInMemoryHoldsThem()
+    public void MembersWithoutAPublicSetterAreReadAsTheyWereSaved()
     {
         var directory = NewDirectory();
-        var inMemory = Guid.NewGuid().ToString();
         try
         {
-            var results = new List<string>();
-            foreach (var path in new[] { directory, null })
+            using (var context = new ThingContext(directory))
             {
-                using (var context = new ThingContext(path, inMemory))
-                {
-                    context.Things.Add(Filled());
-                    context.SaveChanges();
-                }
-
-                using var reader = new ThingContext(path, inMemory);
-                results.Add(Dump(reader.Things.Single()));
+                context.Things.Add(Filled());
+                context.SaveChanges();
             }
 
-            Assert.Equal(results[1], results[0]);
+            using var reader = new ThingContext(directory);
+            Assert.Equal(Dump(Filled()), Dump(reader.Things.Single()));
         }
         finally
         {
@@ -142,19 +132,19 @@ public sealed class JsonColdStoreOwnMemberTests
         var directory = NewDirectory();
         try
         {
-            using (var context = new ThingContext(directory, ""))
+            using (var context = new ThingContext(directory))
             {
                 context.Things.Add(Filled());
                 context.SaveChanges();
             }
 
-            using (var context = new ThingContext(directory, ""))
+            using (var context = new ThingContext(directory))
             {
                 context.Things.Single().Parts[0].Rename("renamed");
                 Assert.Equal(1, context.SaveChanges());
             }
 
-            using var reader = new ThingContext(directory, "");
+            using var reader = new ThingContext(directory);
             Assert.Equal("renamed", reader.Things.Single().Parts[0].Private);
         }
         finally
@@ -170,7 +160,7 @@ public sealed class JsonColdStoreOwnMemberTests
         try
         {
             string entity;
-            await using (var context = new ThingContext(directory, ""))
+            await using (var context = new ThingContext(directory))
             {
                 context.Things.Add(new Thing { Id = 1 });
                 await context.SaveChangesAsync();
@@ -183,7 +173,7 @@ public sealed class JsonColdStoreOwnMemberTests
             await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(options))
                 await session.Records.WriteRecordAsync(entity, "1", record);
 
-            await using (var context = new ThingContext(directory, ""))
+            await using (var context = new ThingContext(directory))
             {
                 var thing = await context.Things.SingleAsync();
                 Assert.Equal(Dump(Filled()), Dump(thing));

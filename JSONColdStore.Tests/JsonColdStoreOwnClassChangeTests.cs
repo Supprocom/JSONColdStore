@@ -42,8 +42,21 @@ public sealed class JsonColdStoreOwnClassChangeTests
                 });
         }
 
-        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
-            modelBuilder.Entity<Thing>().Property(thing => thing.Id).ValueGeneratedNever();
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            var thing = modelBuilder.Entity<Thing>();
+            thing.Property(item => item.Id).ValueGeneratedNever();
+            if (directory is not null)
+                return;
+
+            // InMemory can't build a model with objects of one's own, so it gets the plain members only.
+            thing.Ignore(item => item.Main);
+            thing.Ignore(item => item.Parts);
+            thing.Ignore(item => item.Spares);
+            thing.Ignore(item => item.Named);
+            thing.Ignore(item => item.Mark);
+            thing.Ignore(item => item.Marks);
+        }
     }
 
     private static readonly Dictionary<string, Action<Thing>> Changes = new()
