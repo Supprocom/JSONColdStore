@@ -788,6 +788,7 @@ internal sealed class JsonColdStoreRecordStore
 
         var completed = 0;
         var failed = 0;
+        var namedTooLong = 0;
         var failedDetails = new List<string>();
         foreach (var manifestPath in Directory.GetFiles(pendingDirectory, "*.json"))
         {
@@ -858,6 +859,7 @@ internal sealed class JsonColdStoreRecordStore
                 {
                     await SetAsideTooLongAsync(manifestPath, journal, failedDetails, cancellationToken);
                     failed++;
+                    namedTooLong++;
                     continue;
                 }
 
@@ -910,13 +912,18 @@ internal sealed class JsonColdStoreRecordStore
                 await SetAsideAsync(manifestPath, cancellationToken);
                 await LogNameTooLongAsync(manifest.ManifestId, cancellationToken);
                 failed++;
+                namedTooLong++;
                 continue;
             }
 
             // Nothing a manifest names is moved, written or deleted through a link.
             JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.TargetPathSegments);
             if (manifest.StagedPathSegments is not null)
+            {
+                // The recovery folders first: their own check says that it is one of them.
+                _ = RecoveryDirectoryExistsAndIsSafe(manifest.StagedPathSegments[..^1]);
                 JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.StagedPathSegments);
+            }
 
             var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
                 _options.DatabaseDirectory,
@@ -1006,8 +1013,11 @@ internal sealed class JsonColdStoreRecordStore
         var deletedOrphanedStagedWrites = DeleteOrphanedStagedWrites(ReadPendingManifestIds());
         if (failed > 0)
         {
+            var why = namedTooLong == 0 ? "their description is damaged"
+                : namedTooLong == failed ? "they name a file the file system can't hold"
+                : "their description is damaged or names a file the file system can't hold";
             throw new InvalidDataException(
-                $"{failed} save(s) that already counted can't be finished, because their description is damaged. "
+                $"{failed} save(s) that already counted can't be finished, because {why}. "
                 + $"Their files were kept in '{Path.Combine(_options.DatabaseDirectory, "_transactions", "failed")}'. "
                 + (failedDetails.Count > 0 ? string.Join(" ", failedDetails) + " " : string.Empty)
                 + "Records of such a save can be old or new. The next start works again; "

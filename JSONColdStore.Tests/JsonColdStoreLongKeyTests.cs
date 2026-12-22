@@ -150,6 +150,13 @@ public sealed class JsonColdStoreLongKeyTests
         // What 0.2.0 leaves behind after Update() with a long key: staged files and a manifest without hashes.
         var (id, staged) = await WritePendingAsync(root, ["entities", "n_a", "records", new string('k', 400) + ".json"]);
 
+        // The first opening says once that a save was set aside; then the store works.
+        var error = await Assert.ThrowsAsync<InvalidDataException>(async () =>
+        {
+            await using var context = new LongContext(root, eventLog: eventLog);
+            await context.Database.EnsureCreatedAsync();
+        });
+        Assert.Contains("name a file the file system can't hold", error.Message, StringComparison.Ordinal);
         await AssertReadableAndWritableAsync(root, ["other"], eventLog);
 
         Assert.Empty(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
