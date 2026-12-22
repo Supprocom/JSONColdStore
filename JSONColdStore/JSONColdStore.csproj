@@ -9,7 +9,7 @@
     <Authors>mkn8rn</Authors>
     <PackageLicenseFile>PACKAGE-LICENSE.txt</PackageLicenseFile>
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
-    <PackageReleaseNotes>0.2.1 is a security update. Please update, and make a copy of your store first.
+    <PackageReleaseNotes>0.2.1 is a security update. Please update. Make a copy of your store first: there's no way back to 0.1.x.
 If you use complex properties, don't go back to 0.2.0: it deletes their values the next time it saves such a record.
 Security: == on a byte[] property, or on a value type of your own without ToString, matched every record. Now the values are compared.
 Security: EF Core value converters (HasConversion) are not applied and were silently ignored. A model that has one now stops at first use; allow a property with the annotation JSONColdStore:StoreWithoutConverter.
