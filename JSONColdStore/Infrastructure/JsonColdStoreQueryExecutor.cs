@@ -1227,6 +1227,7 @@ internal static class JsonColdStoreQueryExecutor
 
         var body = new QueryParameterBindingVisitor(queryContext).Visit(expression.Body)
             ?? throw Unsupported("The LINQ expression body is not supported.");
+        body = JsonColdStoreByteArrayComparison.Rewrite(body);
         if (body.Type != typeof(TResult))
             body = Expression.Convert(body, typeof(TResult));
 
@@ -1577,15 +1578,6 @@ internal static class JsonColdStoreQueryExecutor
         LambdaExpression filter)
         where TEntity : class
     {
-        var seek = TryCreateSeek(queryContext, filter);
-        if (seek is not null)
-        {
-            var property = typeof(TEntity).GetProperty(seek.PropertyName)
-                ?? throw Unsupported($"The LINQ query property '{seek.PropertyName}' is not mapped to a CLR property.");
-
-            return entity => ValuesEqual(property.GetValue(entity), seek.Value);
-        }
-
         return CompileLambda<TEntity, bool>(queryContext, filter);
     }
 
@@ -1662,7 +1654,7 @@ internal static class JsonColdStoreQueryExecutor
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreQuerySeek? seek)
     {
-        if (seek is null || seek.Value is null)
+        if (seek is null || seek.Value is null || seek.Value is byte[])
             return false;
 
         if (IsSinglePropertyKeySeek(descriptor, seek))
@@ -1677,7 +1669,7 @@ internal static class JsonColdStoreQueryExecutor
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreQueryContains? contains)
     {
-        if (contains is null)
+        if (contains is null || contains.Values.Any(value => value is byte[]))
             return false;
 
         if (IsSinglePropertyKeyContains(descriptor, contains))
