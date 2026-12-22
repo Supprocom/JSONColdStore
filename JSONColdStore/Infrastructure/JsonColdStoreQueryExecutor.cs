@@ -571,14 +571,18 @@ internal static class JsonColdStoreQueryExecutor
             cancellationToken.ThrowIfCancellationRequested();
             foreach (var apply in assignmentAppliers)
                 apply(entity);
-
-            // As a database does it: a changed row has a new row version.
-            foreach (var property in entityDescriptor.Properties)
-            {
-                if (property.Metadata is { } metadata && JsonColdStoreConcurrencyTokens.IsGenerated(metadata))
-                    property.SetValue(entity, JsonColdStoreConcurrencyTokens.NextVersion(property.ClrType, property.GetValue(entity)));
-            }
         }
+
+        await JsonColdStoreConcurrencyTokens.RenewAsync(
+                options,
+                matched
+                    .Select(entity => (
+                        (object)entity,
+                        // A record of a derived type has the row versions of its own type.
+                        modelDescriptor.FindEntity(entity.GetType())))
+                    .ToList(),
+                cancellationToken)
+            .ConfigureAwait(false);
 
         // A record is named, checked and written under its own type, which may be derived from the queried one.
         var updates = matched

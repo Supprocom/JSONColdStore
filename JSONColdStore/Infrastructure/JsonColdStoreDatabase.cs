@@ -147,7 +147,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
         ThrowIfKeyTooLong(entries, modelDescriptor);
         // A transaction holds the writer lock from its start to its commit, so comparing here is enough there.
-        await JsonColdStoreConcurrencyTokens.ApplyAsync(entries, modelDescriptor, entityStore, cancellationToken);
+        await JsonColdStoreConcurrencyTokens.ApplyAsync(_options, entries, modelDescriptor, entityStore, cancellationToken);
         ThrowIfRequiredValueMissing(entries);
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
         entityStore.PendingDeletedRecordIds = pendingChanges.DeletedRecordIdsByEntity;

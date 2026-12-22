@@ -17,6 +17,7 @@ internal static class JsonColdStoreConcurrencyTokens
     // Runs under the writer lock before anything is staged: every entry is compared first, so that a
     // conflict leaves the store (and a transaction) as it was. Then the row versions get their new values.
     internal static async Task ApplyAsync(
+        JsonColdStoreOptions options,
         IList<IUpdateEntry> entries,
         JsonColdStoreModelDescriptor modelDescriptor,
         JsonColdStoreEntityRecordStore entityStore,
@@ -68,42 +69,97 @@ internal static class JsonColdStoreConcurrencyTokens
                 conflicts);
         }
 
-        foreach (var entry in entries)
+        // The stored row versions of the records this save changes or deletes: the new number is above them,
+        // and above the number of every record that was deleted before.
+        var seen = 0UL;
+        var numbered = false;
+        foreach (var (entry, record) in records)
         {
-            if (entry.EntityState is not (EntityState.Added or EntityState.Modified))
-                continue;
-
-            foreach (var property in entry.EntityType.GetProperties().Where(IsGenerated))
+            var type = entry.EntityType;
+            foreach (var property in type.GetProperties().Where(IsGenerated))
             {
-                var current = records.TryGetValue(entry, out var record)
-                    ? ReadStored(modelDescriptor.FindEntity(entry.EntityType), record, property)
-                    : null;
-                entry.SetStoreGeneratedValue(property, NextVersion(property.ClrType, current));
+                var number = NumberOf(ReadStored(modelDescriptor.FindEntity(type), record, property));
+                seen = Math.Max(seen, number);
+                numbered |= number > 0;
             }
         }
+
+        var generated = entries
+            .Where(entry => entry.EntityState is EntityState.Added or EntityState.Modified)
+            .SelectMany(entry => entry.EntityType.GetProperties().Where(IsGenerated).Select(property => (entry, property)))
+            .ToList();
+        foreach (var (_, property) in generated)
+        {
+            ThrowIfNotSupported(property.ClrType);
+            numbered |= (Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType) != typeof(Guid);
+        }
+
+        var next = numbered
+            ? await JsonColdStoreRowVersions.IssueAsync(options, seen, cancellationToken).ConfigureAwait(false)
+            : 0UL;
+        foreach (var (entry, property) in generated)
+            entry.SetStoreGeneratedValue(property, Version(property.ClrType, next));
     }
 
-    // byte[8] (big endian), ulong and long count up from the stored number; a Guid is a new one.
-    internal static object NextVersion(Type clrType, object? current)
+    // The number a stored row version stands for; 0 for none, and for a Guid.
+    internal static ulong NumberOf(object? version) =>
+        version switch
+        {
+            ulong number => number,
+            long number and > 0 => (ulong)number,
+            byte[] { Length: 8 } bytes => BinaryPrimitives.ReadUInt64BigEndian(bytes),
+            _ => 0UL,
+        };
+
+    // byte[8] (big endian), ulong and long hold the number; a Guid is a new one.
+    internal static object Version(Type clrType, ulong number)
     {
+        ThrowIfNotSupported(clrType);
         var type = Nullable.GetUnderlyingType(clrType) ?? clrType;
         if (type == typeof(Guid))
             return Guid.NewGuid();
         if (type == typeof(ulong))
-            return unchecked((current is ulong number ? number : 0UL) + 1);
+            return number;
         if (type == typeof(long))
-            return unchecked((current is long number ? number : 0L) + 1);
-        if (type == typeof(byte[]))
-        {
-            var next = new byte[8];
-            var number = current is byte[] { Length: 8 } bytes ? BinaryPrimitives.ReadUInt64BigEndian(bytes) : 0UL;
-            BinaryPrimitives.WriteUInt64BigEndian(next, unchecked(number + 1));
-            return next;
-        }
+            return checked((long)number);
 
-        throw new NotSupportedException(
-            $"JSONColdStore EF provider support is incomplete: a row version of type {type.Name} is not supported. "
-            + "Use byte[], ulong, long or Guid, or a concurrency token that the application sets itself.");
+        var bytes = new byte[8];
+        BinaryPrimitives.WriteUInt64BigEndian(bytes, number);
+        return bytes;
+    }
+
+    private static void ThrowIfNotSupported(Type clrType)
+    {
+        var type = Nullable.GetUnderlyingType(clrType) ?? clrType;
+        if (type != typeof(Guid) && type != typeof(ulong) && type != typeof(long) && type != typeof(byte[]))
+        {
+            throw new NotSupportedException(
+                $"JSONColdStore EF provider support is incomplete: a row version of type {type.Name} is not supported. "
+                + "Use byte[], ulong, long or Guid, or a concurrency token that the application sets itself.");
+        }
+    }
+
+    // ExecuteUpdate: as a database does it, a changed row has a new row version.
+    internal static async Task RenewAsync(
+        JsonColdStoreOptions options,
+        IReadOnlyList<(object Entity, JsonColdStoreEntityDescriptor Descriptor)> rows,
+        CancellationToken cancellationToken)
+    {
+        var versions = rows
+            .SelectMany(row => row.Descriptor.Properties
+                .Where(property => property.Metadata is { } metadata && IsGenerated(metadata))
+                .Select(property => (row.Entity, property)))
+            .ToList();
+        if (versions.Count == 0)
+            return;
+
+        foreach (var (_, property) in versions)
+            ThrowIfNotSupported(property.ClrType);
+
+        var seen = versions.Max(version => NumberOf(version.property.GetValue(version.Entity)));
+        var next = await JsonColdStoreRowVersions.IssueAsync(options, seen, cancellationToken).ConfigureAwait(false);
+        foreach (var (entity, property) in versions)
+            property.SetValue(entity, Version(property.ClrType, next));
     }
 
     private static object? ReadStored(JsonColdStoreEntityDescriptor descriptor, object record, IProperty property) =>

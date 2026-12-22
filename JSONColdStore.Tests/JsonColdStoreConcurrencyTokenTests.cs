@@ -155,18 +155,20 @@ public sealed class JsonColdStoreConcurrencyTokenTests
         var row = new Versioned { Id = 10, Text = "new" };
         first.Add(row);
         first.SaveChanges();
-        Assert.Equal([0, 0, 0, 0, 0, 0, 0, 1], row.Bytes);
-        Assert.Equal(1UL, row.Unsigned);
-        Assert.Equal(1L, row.Signed);
+        var first1 = row.Unsigned;
+        Assert.True(first1 > 0);
+        Assert.Equal(BigEndian(first1), row.Bytes);
+        Assert.Equal((long)first1, row.Signed);
         var guid = row.Mark;
         Assert.NotEqual(Guid.Empty, guid);
         var theirs = second.Set<Versioned>().Find(10)!;
 
         row.Text = "changed";
         first.SaveChanges();
-        Assert.Equal([0, 0, 0, 0, 0, 0, 0, 2], row.Bytes);
-        Assert.Equal(2UL, row.Unsigned);
-        Assert.Equal(2L, row.Signed);
+        var second2 = row.Unsigned;
+        Assert.True(second2 > first1);
+        Assert.Equal(BigEndian(second2), row.Bytes);
+        Assert.Equal((long)second2, row.Signed);
         Assert.NotEqual(guid, row.Mark);
         row.Text = "again";
         first.SaveChanges();
@@ -177,10 +179,94 @@ public sealed class JsonColdStoreConcurrencyTokenTests
         var entry = Assert.Single(error.Entries);
         entry.Reload();
         Assert.Equal("again", theirs.Text);
-        Assert.Equal(3UL, theirs.Unsigned);
+        var reloaded = theirs.Unsigned;
+        Assert.True(reloaded > second2);
         theirs.Text = "after the reload";
         second.SaveChanges();
-        Assert.Equal(4UL, theirs.Unsigned);
+        Assert.True(theirs.Unsigned > reloaded);
+    }
+
+    [Theory]
+    [InlineData(typeof(BytesVersioned), false)]
+    [InlineData(typeof(UnsignedVersioned), false)]
+    [InlineData(typeof(SignedVersioned), false)]
+    [InlineData(typeof(GuidVersioned), false)]
+    [InlineData(typeof(BytesVersioned), true)]
+    [InlineData(typeof(UnsignedVersioned), true)]
+    [InlineData(typeof(SignedVersioned), true)]
+    [InlineData(typeof(GuidVersioned), true)]
+    public void ARecordDeletedAndAddedAgainNeverHasAVersionItHadBefore(Type type, bool restart)
+    {
+        var directory = NewDirectory();
+        // With restart, every context has services of its own: nothing is remembered but what is on disk.
+        TokenTestContext Store() => new(directory, inMemory: false, restart);
+        Row Create() => (Row)Activator.CreateInstance(type)!;
+
+        using (var seed = Store())
+        {
+            var row = Create();
+            row.Id = 1;
+            seed.Add(row);
+            seed.SaveChanges();
+        }
+
+        using var reader = Store();
+        var read = (Row)reader.Find(type, 1)!;
+        using (var other = Store())
+        {
+            other.Remove(other.Find(type, 1)!);
+            other.SaveChanges();
+        }
+
+        using (var other = Store())
+        {
+            var again = Create();
+            again.Id = 1;
+            again.Text = "added again";
+            other.Add(again);
+            other.SaveChanges();
+        }
+
+        read.Text = "stale";
+        Assert.Throws<DbUpdateConcurrencyException>(() => reader.SaveChanges());
+        using var check = Store();
+        Assert.Equal("added again", ((Row)check.Find(type, 1)!).Text);
+    }
+
+    [Fact]
+    public async Task ARecordDeletedAndAddedAgainByAnotherProcessHasANewVersion()
+    {
+        var directory = NewDirectory();
+        await using (var seed = new TokenContext(directory))
+        {
+            seed.Add(new TokenNote { Id = 1, Text = "one" });
+            await seed.SaveChangesAsync();
+        }
+
+        await using var reader = new TokenContext(directory);
+        var read = (await reader.Notes.FindAsync(1))!;
+        var info = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
+        info.ArgumentList.Add("exec");
+        info.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "JSONColdStore.CrashApp.dll"));
+        info.ArgumentList.Add("readd");
+        info.ArgumentList.Add(directory);
+        info.ArgumentList.Add("1");
+        using (var child = Process.Start(info)!)
+        {
+            using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            Assert.Equal("done", await child.StandardOutput.ReadLineAsync(limit.Token));
+            await child.WaitForExitAsync(limit.Token);
+        }
+
+        read.Text = "stale";
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => reader.SaveChangesAsync());
+    }
+
+    private static byte[] BigEndian(ulong number)
+    {
+        var bytes = new byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(bytes, number);
+        return bytes;
     }
 
     [Fact]
@@ -316,6 +402,33 @@ public sealed class JsonColdStoreConcurrencyTokenTests
         public Guid Mark { get; set; }
     }
 
+    public abstract class Row
+    {
+        public int Id { get; set; }
+
+        public string Text { get; set; } = "";
+    }
+
+    public sealed class BytesVersioned : Row
+    {
+        public byte[] Version { get; set; } = [];
+    }
+
+    public sealed class UnsignedVersioned : Row
+    {
+        public ulong Version { get; set; }
+    }
+
+    public sealed class SignedVersioned : Row
+    {
+        public long Version { get; set; }
+    }
+
+    public sealed class GuidVersioned : Row
+    {
+        public Guid Version { get; set; }
+    }
+
     private sealed class Shadowed
     {
         public int Id { get; set; }
@@ -323,12 +436,14 @@ public sealed class JsonColdStoreConcurrencyTokenTests
         public string Text { get; set; } = "";
     }
 
-    private sealed class TokenTestContext(string directory, bool inMemory) : DbContext
+    private sealed class TokenTestContext(string directory, bool inMemory, bool ownServices = false) : DbContext
     {
         public DbSet<Note> Notes => Set<Note>();
 
         protected override void OnConfiguring(DbContextOptionsBuilder options)
         {
+            if (ownServices)
+                options.EnableServiceProviderCaching(false);
             if (inMemory)
                 options.UseInMemoryDatabase(directory);
             else
@@ -344,6 +459,17 @@ public sealed class JsonColdStoreConcurrencyTokenTests
             modelBuilder.Entity<Shadowed>().Property<byte[]>("Version").IsRowVersion();
             if (inMemory)
                 return;
+
+            // Each on its own, not as one hierarchy.
+            modelBuilder.Ignore<Row>();
+            modelBuilder.Entity<BytesVersioned>().Property(row => row.Version).IsRowVersion();
+            modelBuilder.Entity<UnsignedVersioned>().Property(row => row.Version).IsRowVersion();
+            modelBuilder.Entity<SignedVersioned>().Property(row => row.Version).IsRowVersion();
+            modelBuilder.Entity<GuidVersioned>().Property(row => row.Version).IsRowVersion();
+            modelBuilder.Entity<BytesVersioned>().Property(row => row.Id).ValueGeneratedNever();
+            modelBuilder.Entity<UnsignedVersioned>().Property(row => row.Id).ValueGeneratedNever();
+            modelBuilder.Entity<SignedVersioned>().Property(row => row.Id).ValueGeneratedNever();
+            modelBuilder.Entity<GuidVersioned>().Property(row => row.Id).ValueGeneratedNever();
 
             var versioned = modelBuilder.Entity<Versioned>();
             versioned.Property(row => row.Id).ValueGeneratedNever();

@@ -15,6 +15,19 @@ const int AddedBase = 1000;
 if (args.Length == 3 && args[0] == "token")
     return await TokenAsync(args[1], int.Parse(args[2]));
 
+// readd <folder> <id>  deletes the note and adds it again
+if (args.Length == 3 && args[0] == "readd")
+{
+    var id = int.Parse(args[2]);
+    await using var db = new JSONColdStore.CrashApp.TokenContext(args[1]);
+    db.Notes.Remove(await db.Notes.FindAsync(id) ?? throw new InvalidOperationException("the note is missing"));
+    await db.SaveChangesAsync();
+    db.Notes.Add(new JSONColdStore.CrashApp.TokenNote { Id = id, Text = "added again" });
+    await db.SaveChangesAsync();
+    Console.WriteLine("done");
+    return 0;
+}
+
 if (args.Length < 2)
     return Fail("usage: loop <folder> [set] | check <folder> [set..]");
 

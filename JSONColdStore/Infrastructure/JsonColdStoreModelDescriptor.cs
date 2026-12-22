@@ -493,7 +493,7 @@ internal static class JsonColdStoreShadowPropertyStore
 
     // A shadow property in a projection, as EntityEntry.GetDatabaseValues and Reload ask for it.
     internal static T Read<T>(object entity, string propertyName) =>
-        TryGet(entity, propertyName, out var value) && value is T typed ? typed : default!;
+        TryGet(entity, propertyName, out var value) && value is not null ? (T)value : default!;
 
     internal static void ApplyTo(
         DbContext context,
