@@ -126,6 +126,11 @@ public sealed class JsonColdStoreFilterDetailTests
             modelBuilder.Entity<Child>().HasQueryFilter(row => row.Parent == null || row.Parent.TenantId == Tenant);
             modelBuilder.Entity<OwnedFile>().HasQueryFilter(row => row.Owner == Owner);
             modelBuilder.Entity<HiddenFile>().HasQueryFilter(row => row.Owner != Owner);
+            // A relationship is configured, not left to convention.
+            modelBuilder.Entity<Folder>().HasMany(row => row.Files).WithOne().HasForeignKey(row => row.FolderId);
+            modelBuilder.Entity<Folder>().HasMany(row => row.Hidden).WithOne().HasForeignKey(row => row.FolderId);
+            modelBuilder.Entity<Holder>().HasMany(row => row.Children).WithOne().HasForeignKey(row => row.HolderId);
+            modelBuilder.Entity<Child>().HasOne(row => row.Parent).WithMany().HasForeignKey(row => row.ParentId);
             foreach (var type in modelBuilder.Model.GetEntityTypes())
                 type.FindProperty("Id")!.ValueGenerated = ValueGenerated.Never;
         }
