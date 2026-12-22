@@ -49,10 +49,27 @@ internal static class JsonColdStoreDirectoryGuard
         }
     }
 
-    internal static string CreateDatabaseRoot(string databaseDirectory)
+    /// <summary>
+    /// Creates the store's folder where it is missing. On Linux and macOS the new folder of a store with an
+    /// encryption key is for its owner only, and with it all it holds. An existing folder keeps its permissions.
+    /// </summary>
+    internal static string CreateDatabaseRoot(JsonColdStoreOptions options) =>
+        CreateDatabaseRoot(options.DatabaseDirectory, ownerOnly: options.Encryption is not null);
+
+    private static string CreateDatabaseRoot(string databaseDirectory, bool ownerOnly = false)
     {
         var root = JsonColdStorePathValidator.NormalizeDatabaseDirectory(databaseDirectory);
-        Directory.CreateDirectory(root);
+        if (ownerOnly && !OperatingSystem.IsWindows() && !Directory.Exists(root))
+        {
+            // The folders above it are created as usual.
+            if (Path.GetDirectoryName(root) is { } parent)
+                Directory.CreateDirectory(parent);
+            Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        else
+        {
+            Directory.CreateDirectory(root);
+        }
         ThrowIfDatabaseRootIsReparsePoint(root);
         return root;
     }
