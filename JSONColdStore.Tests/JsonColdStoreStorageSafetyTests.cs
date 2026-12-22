@@ -139,6 +139,40 @@ public sealed class JsonColdStoreStorageSafetyTests
         Assert.Contains("name-too-long", string.Concat(Files(store, "_events").Select(path => File.ReadAllText(path))));
     }
 
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("null")]
+    [InlineData("{\"targetPathSegments\":[]}")]
+    [InlineData("{\"targetPathSegments\":[null]}")]
+    [InlineData("{\"targetPathSegments\":[\"..\",\"x.jcs\"]}")]
+    [InlineData("{\"targetPathSegments\":[\"entities/x\"]}")]
+    [InlineData("{\"targetPathSegments\":[\"a\"],\"stagedPathSegments\":[]}")]
+    public async Task ADamagedPendingSaveIsSetAsideWithItsPayload(string json)
+    {
+        var store = NewStore();
+        await AddAsync(store, new Account { Id = "a", Email = "first" });
+        var id = Guid.NewGuid();
+        await JsonColdStoreAtomicFileWriter.WriteAsync(
+            store.Directory,
+            JsonColdStoreRecordStore.GetStagedWritePathSegments(id),
+            "{}"u8.ToArray(),
+            fsync: false);
+        await JsonColdStoreAtomicFileWriter.WriteAsync(
+            store.Directory,
+            JsonColdStoreRecordStore.GetPendingManifestPathSegments(id),
+            Encoding.UTF8.GetBytes(json),
+            fsync: false);
+
+        await AddAsync(store, new Account { Id = "b", Email = "after" });
+
+        Assert.Equal(["a:first", "b:after"], await ReadAccountsAsync(store));
+        Assert.Empty(Files(store, "_transactions/pending"));
+        Assert.Equal(
+            [id.ToString("N") + ".jcs", id.ToString("N") + ".json"],
+            Files(store, "_transactions/failed").Select(path => Path.GetFileName(path)));
+        Assert.Contains("damaged", string.Concat(Files(store, "_events").Select(path => File.ReadAllText(path))));
+    }
+
     // ----- links ---------------------------------------------------------------------------------
 
     [Theory]

@@ -732,7 +732,8 @@ internal sealed class JsonColdStoreRecordStore
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            JsonColdStoreWriteManifest? manifest = null;
+            // Set for every save that isn't one of the journal.
+            JsonColdStoreWriteManifest manifest = null!;
             JsonColdStoreJournalManifest? journal = null;
             try
             {
@@ -744,9 +745,14 @@ internal sealed class JsonColdStoreRecordStore
                 if (_options.Encryption is not null || _options.Integrity.Key is not null)
                     journal = JsonColdStoreJournal.TryReadManifest(json);
                 if (journal is null)
-                    manifest = JsonSerializer.Deserialize<JsonColdStoreWriteManifest>(json, ManifestJsonOptions);
+                {
+                    manifest = JsonSerializer.Deserialize<JsonColdStoreWriteManifest>(json, ManifestJsonOptions)!;
+                    ThrowIfIncomplete(manifest);
+                }
                 else
+                {
                     ThrowIfIncomplete(manifestPath, journal);
+                }
             }
             catch (CryptographicException)
             {
@@ -763,6 +769,13 @@ internal sealed class JsonColdStoreRecordStore
             catch
             {
                 await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                // Written also with the event log off: nothing else tells that a save was set aside.
+                await _eventLog.AppendAsync(
+                    "manifest.failed",
+                    manifestId: Guid.TryParseExact(Path.GetFileNameWithoutExtension(manifestPath), "N", out var id) ? id : null,
+                    detail: "damaged",
+                    cancellationToken: cancellationToken,
+                    evenIfDisabled: true);
                 failed++;
                 continue;
             }
@@ -773,13 +786,6 @@ internal sealed class JsonColdStoreRecordStore
                     completed++;
                 else
                     failed++;
-                continue;
-            }
-
-            if (manifest is null)
-            {
-                await MoveManifestToFailedAsync(manifestPath, cancellationToken);
-                failed++;
                 continue;
             }
 
@@ -887,19 +893,30 @@ internal sealed class JsonColdStoreRecordStore
         return new JsonColdStoreRecoveryResult(completed, failed, deletedOrphanedStagedWrites);
     }
 
-    // A manifest that parses but lacks what a replay needs is as damaged as one that doesn't parse.
+    // A manifest that parses but lacks what a replay needs, or names no place in the store, is as damaged as one
+    // that doesn't parse: kept pending, it would stop every later opening.
+    private static void ThrowIfIncomplete(JsonColdStoreWriteManifest? manifest)
+    {
+        if (manifest is null
+            || !IsPath(manifest.TargetPathSegments)
+            || (manifest.StagedPathSegments is not null && !IsPath(manifest.StagedPathSegments)))
+        {
+            throw new InvalidDataException("The manifest lacks what a replay needs, or names no place in the store.");
+        }
+    }
+
+    private static bool IsPath(string[]? segments) =>
+        segments is { Length: > 0 } && segments.All(JsonColdStorePathValidator.IsChildName);
+
     private static void ThrowIfIncomplete(string manifestPath, JsonColdStoreJournalManifest journal)
     {
-        static bool IsPath(string[]? segments) =>
-            segments is { Length: > 0 } && segments.All(segment => !string.IsNullOrEmpty(segment));
-
         if (journal.Operations is null
             || !string.Equals(journal.JournalId.ToString("N"), Path.GetFileNameWithoutExtension(manifestPath), StringComparison.OrdinalIgnoreCase)
             || journal.Operations.Any(operation => operation is null
                 || !IsPath(operation.Target)
                 || (operation.Action == JsonColdStoreJournal.PublishAction && !IsPath(operation.Staged))))
         {
-            throw new InvalidDataException("The manifest lacks a field a replay needs.");
+            throw new InvalidDataException("The manifest lacks what a replay needs, or names no place in the store.");
         }
     }
 
@@ -1303,7 +1320,25 @@ internal sealed class JsonColdStoreRecordStore
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             failedPath,
             "The failed manifest target cannot be a reparse point.");
+        KeepStagedPayload(manifestPath, failedDirectory);
         File.Move(manifestPath, failedPath, overwrite: true);
+    }
+
+    // The staged payload has the manifest's name. Left in staged/ without its manifest, the cleanup would delete it,
+    // and with it the record that was being saved.
+    private void KeepStagedPayload(string manifestPath, string failedDirectory)
+    {
+        if (!RecoveryDirectoryExistsAndIsSafe("_transactions", "staged"))
+            return;
+
+        var name = Path.GetFileNameWithoutExtension(manifestPath) + ".jcs";
+        var stagedPath = JsonColdStorePathValidator.GetSafeChildPath(
+            _options.DatabaseDirectory,
+            "_transactions",
+            "staged",
+            name);
+        if (File.Exists(stagedPath) && !JsonColdStoreDirectoryWalker.IsReparsePoint(stagedPath))
+            File.Move(stagedPath, Path.Combine(failedDirectory, name), overwrite: true);
     }
 
     private void QuarantineRecordPath(string recordPath, bool keepOriginal = false)
