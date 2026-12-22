@@ -97,9 +97,9 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             _options,
             acquireWriterLock: true,
             cancellationToken,
-            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor));
-        JsonColdStoreEncryptionLog.Report(session, _logger);
-        JsonColdStoreRecoveryLog.ReportFailedSaves(session, _logger);
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor),
+            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger));
+        JsonColdStoreWriterOpenLog.Report(session, _logger);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             modelDescriptor,

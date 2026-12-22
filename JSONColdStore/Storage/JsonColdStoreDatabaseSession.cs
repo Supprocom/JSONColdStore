@@ -42,7 +42,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
 
     /// <summary>
     /// What this open did to encrypt a plain store, or null when it did nothing. A caller that has
-    /// EF's logger reports it through JsonColdStoreEncryptionLog.
+    /// EF's logger reports it through JsonColdStoreWriterOpenLog.
     /// </summary>
     internal JsonColdStoreEncryptionConversionResult? EncryptionConversion { get; }
 
@@ -51,7 +51,8 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         bool acquireWriterLock = true,
         CancellationToken cancellationToken = default,
         JsonColdStoreEncryptionConversionSettings? conversionSettings = null,
-        IReadOnlyCollection<string>? legacyFolders = null)
+        IReadOnlyCollection<string>? legacyFolders = null,
+        Action<string>? onEncrypting = null)
     {
         return await OpenCoreAsync(
             options,
@@ -60,6 +61,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             ownsWriterLock: acquireWriterLock,
             conversionSettings,
             legacyFolders,
+            onEncrypting,
             cancellationToken);
     }
 
@@ -68,7 +70,8 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         JsonColdStoreDatabaseLock writerLock,
         CancellationToken cancellationToken = default,
         JsonColdStoreEncryptionConversionSettings? conversionSettings = null,
-        IReadOnlyCollection<string>? legacyFolders = null)
+        IReadOnlyCollection<string>? legacyFolders = null,
+        Action<string>? onEncrypting = null)
     {
         ArgumentNullException.ThrowIfNull(writerLock);
 
@@ -79,6 +82,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             ownsWriterLock: false,
             conversionSettings,
             legacyFolders,
+            onEncrypting,
             cancellationToken);
     }
 
@@ -89,6 +93,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         bool ownsWriterLock,
         JsonColdStoreEncryptionConversionSettings? conversionSettings,
         IReadOnlyCollection<string>? legacyFolders,
+        Action<string>? onEncrypting,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -115,6 +120,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
                     records,
                     conversionSettings,
                     legacyFolders,
+                    onEncrypting,
                     cancellationToken);
                 metadata = encrypted.Metadata;
                 records = encrypted.Records;

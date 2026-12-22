@@ -139,8 +139,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context.Model)));
-        JsonColdStoreEncryptionLog.Report(session, database);
+                JsonColdStoreModelDescriptor.Create(context.Model)),
+            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
+        JsonColdStoreWriterOpenLog.Report(session, database);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context.Model));
@@ -167,8 +168,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context.Model)));
-        JsonColdStoreEncryptionLog.Report(session, database);
+                JsonColdStoreModelDescriptor.Create(context.Model)),
+            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
+        JsonColdStoreWriterOpenLog.Report(session, database);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context.Model));
@@ -247,8 +249,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context.Model)));
-        JsonColdStoreEncryptionLog.Report(session, database);
+                JsonColdStoreModelDescriptor.Create(context.Model)),
+            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
+        JsonColdStoreWriterOpenLog.Report(session, database);
 
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
@@ -285,8 +288,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context.Model)));
-        JsonColdStoreEncryptionLog.Report(session, database);
+                JsonColdStoreModelDescriptor.Create(context.Model)),
+            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
+        JsonColdStoreWriterOpenLog.Report(session, database);
         var snapshots = new JsonColdStoreSnapshotStore(session.Options);
         return await snapshots.CreateSnapshotAsync(cancellationToken);
     }

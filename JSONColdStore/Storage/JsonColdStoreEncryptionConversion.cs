@@ -81,6 +81,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         JsonColdStoreRecordStore records,
         JsonColdStoreEncryptionConversionSettings? settings,
         IReadOnlyCollection<string>? legacyFolders,
+        Action<string>? onEncrypting,
         CancellationToken cancellationToken)
     {
         settings ??= new JsonColdStoreEncryptionConversionSettings();
@@ -106,6 +107,8 @@ internal sealed class JsonColdStoreEncryptionConversion
         if (!metadata.EncryptionPending)
             return new JsonColdStoreEncryptionOutcome(metadata, records, null);
 
+        // The files aren't counted before the walk, and the folder isn't walked twice for a number.
+        onEncrypting?.Invoke(options.DatabaseDirectory);
         var conversion = new JsonColdStoreEncryptionConversion(options, records, settings, legacyFolders);
         var files = await conversion.ConvertAsync(cancellationToken).ConfigureAwait(false);
         metadata = metadata with

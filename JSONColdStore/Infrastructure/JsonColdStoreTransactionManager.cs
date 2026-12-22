@@ -221,10 +221,10 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                         _options,
                         _writerLock,
                         cancellationToken,
-                        legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(_modelDescriptor))
+                        legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(_modelDescriptor),
+                        onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger))
                     .ConfigureAwait(false);
-                JsonColdStoreEncryptionLog.Report(session, _logger);
-                JsonColdStoreRecoveryLog.ReportFailedSaves(session, _logger);
+                JsonColdStoreWriterOpenLog.Report(session, _logger);
                 var entityStore = new JsonColdStoreEntityRecordStore(
                     session,
                     _modelDescriptor,

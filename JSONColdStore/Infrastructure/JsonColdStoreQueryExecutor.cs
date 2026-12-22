@@ -388,10 +388,10 @@ internal static class JsonColdStoreQueryExecutor
                 options,
                 acquireWriterLock: true,
                 cancellationToken,
-                legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor))
+                legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor),
+                onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(queryContext.Context))
             .ConfigureAwait(false);
-        JsonColdStoreEncryptionLog.Report(session, queryContext.Context);
-        JsonColdStoreRecoveryLog.ReportFailedSaves(session, queryContext.Context);
+        JsonColdStoreWriterOpenLog.Report(session, queryContext.Context);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             modelDescriptor,
