@@ -33,58 +33,53 @@ internal static class JsonColdStoreRecordFiles
         string.Equals(Path.GetExtension(path), PlainExtension, StringComparison.Ordinal);
 
     /// <summary>
-    /// Lists record files in name order. When one record id exists under several names (readable or
+    /// Lists record files in name order. When one record id exists under several names (sealed, readable or
     /// encoded, .json or .jcs) only the first in read order is listed.
     /// </summary>
-    internal static IEnumerable<string> Enumerate(string directory) =>
-        Enumerate(Directory.EnumerateFiles(directory));
+    internal static IEnumerable<string> Enumerate(string directory, JsonColdStoreRecordNames names) =>
+        Enumerate(Directory.EnumerateFiles(directory), names);
 
-    /// <summary>The same order and the same choice between spellings for any list of files.</summary>
-    internal static IEnumerable<string> Enumerate(IEnumerable<string> allFiles)
+    /// <summary>The same order and the same choice between spellings for any list of files of one folder.</summary>
+    internal static IEnumerable<string> Enumerate(IEnumerable<string> allFiles, JsonColdStoreRecordNames names)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var files = allFiles
             .Where(IsRecordFileName)
             .OrderBy(ReadPriority)
             .ThenBy(path => path, StringComparer.Ordinal)
-            .Where(path => seen.Add(TryGetRecordId(path) ?? path))
+            .Where(path => seen.Add(names.TryId(Path.GetFileNameWithoutExtension(path)) ?? path))
             .OrderBy(path => path, StringComparer.Ordinal);
         foreach (var file in files)
             yield return file;
     }
 
-    /// <summary>Read order: readable before encoded, .json before .jcs.</summary>
-    private static int ReadPriority(string path) =>
-        (Path.GetFileNameWithoutExtension(path).Contains('_') ? 2 : 0) + (IsPlainPath(path) ? 0 : 1);
-
-    private static string? TryGetRecordId(string path)
+    /// <summary>Read order: sealed, then readable, then encoded; .json before .jcs.</summary>
+    private static int ReadPriority(string path)
     {
-        try
-        {
-            return JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(path));
-        }
-        catch (InvalidDataException)
-        {
-            return null;
-        }
+        var name = Path.GetFileNameWithoutExtension(path);
+        var kind = JsonColdStoreSealedNames.IsSealed(name) || JsonColdStoreSealedNames.IsLong(name) ? 0
+            : name.Contains('_') ? 4
+            : 2;
+        return kind + (IsPlainPath(path) ? 0 : 1);
     }
 
-    /// <summary>Other paths in the same directory that can hold the same record.</summary>
-    internal static IEnumerable<string> GetSiblingPaths(string recordPath)
+    /// <summary>
+    /// Other paths in the same directory that can hold the same record. Without a record id the path's own name
+    /// has to give it.
+    /// </summary>
+    internal static IEnumerable<string> GetSiblingPaths(
+        string recordPath,
+        JsonColdStoreRecordNames names,
+        string? recordId = null)
     {
         var directory = Path.GetDirectoryName(recordPath)!;
         var stem = Path.GetFileNameWithoutExtension(recordPath);
-        var names = new List<string> { stem };
-        var recordId = TryGetRecordId(recordPath);
-        if (recordId is not null && !JsonColdStoreNameEncoder.IsExactId(recordId))
-        {
-            if (JsonColdStoreNameEncoder.TryGetReadableRecordName(recordId) is { } readable)
-                names.Add(readable);
+        var stems = new List<string> { stem };
+        recordId ??= names.TryId(stem);
+        if (recordId is not null)
+            stems.AddRange(names.AllNames(recordId));
 
-            names.Add(JsonColdStoreNameEncoder.EncodePathSegment(recordId));
-        }
-
-        foreach (var name in names.Distinct(StringComparer.Ordinal))
+        foreach (var name in stems.Distinct(StringComparer.Ordinal))
         {
             foreach (var extension in new[] { PlainExtension, EnvelopeExtension })
             {

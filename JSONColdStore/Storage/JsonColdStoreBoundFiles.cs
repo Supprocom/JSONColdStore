@@ -31,6 +31,9 @@ internal sealed class JsonColdStoreFileBinding
 
     internal bool Pending { get; set; }
 
+    /// <summary>Whether the store is an encrypted one, whose record file names don't show the key.</summary>
+    internal bool Encrypted { get; set; }
+
     /// <summary>Whether every file carries a keyed checksum.</summary>
     internal bool Keyed { get; set; }
 
@@ -46,6 +49,7 @@ internal sealed class JsonColdStoreFileBinding
         Format = Math.Max(1, metadata.FileFormat);
         Pending = metadata.FileFormatPending || metadata.EncryptionPending;
         Keyed = metadata.KeyedChecksums;
+        Encrypted = metadata.Policy.EncryptionEnabled;
     }
 }
 
@@ -190,21 +194,30 @@ internal static class JsonColdStoreHeads
 
     /// <summary>
     /// Writes <c>hashes.json</c> and the heads from the files as they are, in one save: at the end of a
-    /// conversion and in a repair that was asked to take the files as they are.
+    /// conversion and in a repair that was asked to take the files as they are. A record whose long name neither
+    /// <c>hashes.json</c> nor <paramref name="findIds"/> names stops it: it would drop out of the list.
     /// </summary>
     internal static async Task RebuildAsync(
         JsonColdStoreOptions options,
         bool protectManifests,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<string, byte[], IEnumerable<string>>? findIds = null)
     {
         var batch = new JsonColdStoreJournalBatch();
         var heads = new HeadsDocument();
+        var unnamed = new List<string>();
         foreach (var entity in EntityDirectories(options))
         {
             var segment = Path.GetFileName(entity);
             var hashes = new SortedDictionary<string, string>(StringComparer.Ordinal);
-            foreach (var (recordId, file) in RecordFiles(entity))
-                hashes[recordId] = Hash(ReadIfExists(file))!;
+            var names = JsonColdStoreRecordNames.For(options, segment);
+            foreach (var (recordId, file) in RecordFiles(options, entity, names, findIds))
+            {
+                if (recordId is not null)
+                    hashes[recordId] = Hash(ReadIfExists(file))!;
+                else if (names.Sealed && JsonColdStoreSealedNames.IsLong(Path.GetFileNameWithoutExtension(file)))
+                    unnamed.Add(file);
+            }
 
             string[] hashesPath = ["entities", segment, "hashes.json"];
             var content = JsonColdStorePayloadCodec.Encode(
@@ -217,6 +230,9 @@ internal static class JsonColdStoreHeads
             foreach (var index in IndexFiles(entity))
                 Set(heads, ["entities", segment, "indexes", Path.GetFileName(index)], ReadIfExists(index));
         }
+
+        if (unnamed.Count > 0)
+            throw CantBeTaken(unnamed);
 
         Set(heads, ["_model.json"], ReadIfExists(ModelPath(options)));
         Set(heads, JsonColdStoreCounters.Segments, ReadIfExists(CountersPath(options)));
@@ -231,45 +247,85 @@ internal static class JsonColdStoreHeads
     internal static async Task<JsonColdStoreTakenFiles> TakeAsTheyAreAsync(
         JsonColdStoreOptions options,
         bool protectManifests,
+        Func<string, byte[], IEnumerable<string>> findIds,
         CancellationToken cancellationToken)
     {
         var verify = options with
         {
             Integrity = options.Integrity with { VerifyOnRead = options.Integrity.EnableChecksums },
         };
-        var files = EntityDirectories(options)
-            .SelectMany(entity =>
-            {
-                var records = Path.Combine(entity, "records");
-                return JsonColdStoreFileSystem.DirectoryExists(records)
-                    ? Directory.EnumerateFiles(records).Where(JsonColdStoreRecordFiles.IsRecordFileName)
-                    : [];
-            })
-            .Append(ModelPath(options))
-            .Where(JsonColdStoreFileSystem.FileExists);
-        var unreadable = files.Where(file => !CanBeRead(verify, file)).Order(StringComparer.Ordinal).ToArray();
-        if (unreadable.Length > 0)
+        var unreadable = new List<string>();
+        foreach (var entity in EntityDirectories(options))
         {
-            throw new InvalidOperationException(
-                "These files can't be read with the store's keys at their own place, so nothing was changed: "
-                + string.Join(", ", unreadable.Select(path => $"'{path}'"))
-                + ". Restore them from a backup or move them out of the store, then repair again.");
+            var records = Path.Combine(entity, "records");
+            if (!JsonColdStoreFileSystem.DirectoryExists(records))
+                continue;
+
+            var names = JsonColdStoreRecordNames.ForDirectory(options, records);
+            unreadable.AddRange(Directory.EnumerateFiles(records)
+                .Where(JsonColdStoreRecordFiles.IsRecordFileName)
+                .Where(file => !CanBeRead(verify, file) || RecordId(verify, names, file, findIds) is null));
         }
 
-        var taken = Compare(options);
-        await RebuildAsync(options, protectManifests, cancellationToken).ConfigureAwait(false);
+        var model = ModelPath(options);
+        if (JsonColdStoreFileSystem.FileExists(model) && !CanBeRead(verify, model))
+            unreadable.Add(model);
+        if (unreadable.Count > 0)
+            throw CantBeTaken(unreadable);
+
+        var taken = Compare(options, findIds);
+        await RebuildAsync(options, protectManifests, cancellationToken, findIds).ConfigureAwait(false);
         return taken;
     }
 
     internal static string? Hash(byte[]? bytes) => bytes is null ? null : JsonColdStoreHashStore.ComputeHash(bytes);
 
+    private static InvalidOperationException CantBeTaken(IEnumerable<string> files) => new(
+        "These files can't be read and named with the store's keys at their own place, so nothing was changed: "
+        + string.Join(", ", files.Order(StringComparer.Ordinal).Select(path => $"'{path}'"))
+        + ". Restore them from a backup or move them out of the store, then repair again.");
+
+    /// <summary>
+    /// The record id of a file, or null when its name gives none. A long sealed name that <c>hashes.json</c>
+    /// doesn't list is named from the record's own key: <paramref name="findIds"/> gives the ids that key can have,
+    /// and the one whose name is the file's is taken.
+    /// </summary>
+    private static string? RecordId(
+        JsonColdStoreOptions options,
+        JsonColdStoreRecordNames names,
+        string file,
+        Func<string, byte[], IEnumerable<string>>? findIds)
+    {
+        var name = Path.GetFileNameWithoutExtension(file);
+        if (names.TryId(name) is { } known)
+            return known;
+
+        if (findIds is null || !names.Sealed || !JsonColdStoreSealedNames.IsLong(name))
+            return null;
+
+        byte[] record;
+        try
+        {
+            record = JsonColdStorePayloadCodec.Decode(
+                ReadIfExists(file),
+                options,
+                JsonColdStoreFilePath.In(options.DatabaseDirectory, file));
+        }
+        catch (Exception exception) when (exception is InvalidDataException or CryptographicException)
+        {
+            return null;
+        }
+
+        foreach (var recordId in findIds(names.Folder, record))
+            names.Learn(recordId);
+
+        return names.TryId(name);
+    }
+
     private static bool CanBeRead(JsonColdStoreOptions options, string path)
     {
         try
         {
-            if (!path.EndsWith("_model.json", StringComparison.Ordinal))
-                _ = JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(path));
-
             _ = JsonColdStorePayloadCodec.Decode(
                 ReadIfExists(path),
                 options,
@@ -284,7 +340,9 @@ internal static class JsonColdStoreHeads
 
     // What differs between the files and what was last saved. Where the record of that is itself damaged or gone,
     // it is named and what it listed can't be compared.
-    private static JsonColdStoreTakenFiles Compare(JsonColdStoreOptions options)
+    private static JsonColdStoreTakenFiles Compare(
+        JsonColdStoreOptions options,
+        Func<string, byte[], IEnumerable<string>> findIds)
     {
         var taken = new JsonColdStoreTakenFiles([], [], []);
         var root = options.DatabaseDirectory;
@@ -330,8 +388,12 @@ internal static class JsonColdStoreHeads
                 continue;
             }
 
-            foreach (var (recordId, file) in RecordFiles(entity))
+            var names = JsonColdStoreRecordNames.For(options, segment);
+            foreach (var (recordId, file) in RecordFiles(options, entity, names, findIds))
             {
+                if (recordId is null)
+                    continue;
+
                 if (!saved.Remove(recordId, out var expected))
                     taken.Added.Add(file);
                 else if (!string.Equals(Hash(ReadIfExists(file)), expected, StringComparison.OrdinalIgnoreCase))
@@ -341,7 +403,7 @@ internal static class JsonColdStoreHeads
             taken.Missing.AddRange(saved.Keys.Order(StringComparer.Ordinal).Select(recordId => Path.Combine(
                 entity,
                 "records",
-                JsonColdStoreNameEncoder.EncodeRecordName(recordId) + JsonColdStoreRecordFiles.EnvelopeExtension)));
+                names.Name(recordId) + JsonColdStoreRecordFiles.EnvelopeExtension)));
         }
 
         if (JsonColdStoreFileSystem.FileExists(ModelPath(options)))
@@ -385,27 +447,19 @@ internal static class JsonColdStoreHeads
             : [];
     }
 
-    // The record files a read would take, each with its record id. A file whose name is no record name is left out.
-    private static IEnumerable<(string RecordId, string Path)> RecordFiles(string entityDirectory)
+    // The record files a read would take, each with its record id, or null where the name gives none.
+    private static IEnumerable<(string? RecordId, string Path)> RecordFiles(
+        JsonColdStoreOptions options,
+        string entityDirectory,
+        JsonColdStoreRecordNames names,
+        Func<string, byte[], IEnumerable<string>>? findIds)
     {
         var records = Path.Combine(entityDirectory, "records");
         if (!JsonColdStoreFileSystem.DirectoryExists(records))
             yield break;
 
-        foreach (var file in JsonColdStoreRecordFiles.Enumerate(records))
-        {
-            string recordId;
-            try
-            {
-                recordId = JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(file));
-            }
-            catch (InvalidDataException)
-            {
-                continue;
-            }
-
-            yield return (recordId, file);
-        }
+        foreach (var file in JsonColdStoreRecordFiles.Enumerate(records, names))
+            yield return (RecordId(options, names, file, findIds), file);
     }
 
     private static IEnumerable<string> IndexFiles(string entityDirectory)

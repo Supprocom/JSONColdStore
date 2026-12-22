@@ -336,6 +336,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             ? await JsonColdStoreHeads.TakeAsTheyAreAsync(
                 session.Options,
                 session.Metadata.Policy.EncryptionEnabled,
+                entityStore.RecordIdsOfDocument,
                 cancellationToken)
             : null;
         await JsonColdStoreKeyGeneration.CreateMissingCountersAsync(

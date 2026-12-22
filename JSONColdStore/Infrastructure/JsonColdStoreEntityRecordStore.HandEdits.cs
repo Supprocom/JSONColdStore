@@ -130,7 +130,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
 
             var unnamed = new List<string>();
             var found = new Dictionary<string, string?>(StringComparer.Ordinal);
-            foreach (var file in JsonColdStoreRecordFiles.Enumerate(files))
+            foreach (var file in JsonColdStoreRecordFiles.Enumerate(
+                files,
+                JsonColdStoreRecordNames.ForDirectory(_session.Options, directory)))
             {
                 try
                 {
@@ -616,7 +618,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     private void StampAll(JsonColdStoreEntityDescriptor descriptor, JsonColdStoreStampStore target)
     {
         var stamps = NoStamps.ToBuilder();
-        foreach (var file in JsonColdStoreRecordFiles.Enumerate(_session.Records.ListStoredRecordFiles(descriptor.EntityName)))
+        foreach (var file in JsonColdStoreRecordFiles.Enumerate(
+            _session.Records.ListStoredRecordFiles(descriptor.EntityName),
+            JsonColdStoreRecordNames.ForEntity(_session.Options, descriptor.EntityName)))
         {
             try
             {

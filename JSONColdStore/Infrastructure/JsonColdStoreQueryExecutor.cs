@@ -473,6 +473,7 @@ internal static class JsonColdStoreQueryExecutor
                 if (holding.Count >= 2)
                 {
                     throw JsonColdStoreEntityRecordStore.KeyInTwoTypes(
+                        entityStore.Options,
                         descriptor.Key.DescribeKey(descriptor.Key.GetKeyValues(entity)),
                         (holding[0].Type.EntityName, holding[0].RecordId),
                         (holding[1].Type.EntityName, holding[1].RecordId));
