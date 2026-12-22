@@ -437,10 +437,14 @@ internal static class JsonColdStoreHeads
             try
             {
                 var bytes = ReadIfExists(options, PathOf(string.Join('/', hashesPath)));
-                if (bytes is null)
+                // Listed and not there is reported as missing below. A folder that no save has listed has nothing
+                // saved, so every record file in it is added.
+                if (bytes is null && heads?.Files.ContainsKey(string.Join('/', hashesPath)) == true)
                     continue;
 
-                saved = DecodeHashes(options, hashesPath, bytes);
+                saved = bytes is null
+                    ? new Dictionary<string, string>(StringComparer.Ordinal)
+                    : DecodeHashes(options, hashesPath, bytes);
             }
             catch (Exception exception) when (IsDamage(exception))
             {
