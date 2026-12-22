@@ -22,8 +22,11 @@ public sealed class JsonColdStorePlainDocumentTests
 
         if (!required)
         {
-            await AddAsync(directory, key, required, "b");
-            Assert.Equal(["a", "b"], await ReadIdsAsync(directory, key, required));
+            // It isn't the file that was last saved either, so it is not used without the requirement.
+            var changed = await Assert.ThrowsAnyAsync<Exception>(() => AddAsync(directory, key, required, "b"));
+            Assert.Contains("is not what was last saved", changed.ToString(), StringComparison.Ordinal);
+            await Assert.ThrowsAnyAsync<Exception>(() => ReadIdsAsync(directory, key, required));
+            Assert.Equal(before, Snapshot(directory));
             return;
         }
 
@@ -53,7 +56,7 @@ public sealed class JsonColdStorePlainDocumentTests
     {
         var bytes = File.ReadAllBytes(path);
         Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes));
-        File.WriteAllBytes(path, JsonColdStorePayloadCodec.Decode(bytes, options));
+        File.WriteAllBytes(path, JsonColdStorePayloadCodec.Decode(bytes, options, JsonColdStoreFilePath.Of("_model.json")));
     }
 
     private static void AssertRefusal(InvalidOperationException exception, string path)
