@@ -1,0 +1,85 @@
+using System.Security.Cryptography;
+using Microsoft.EntityFrameworkCore;
+
+namespace JSONColdStore.Tests;
+
+/// <summary>Old-layout folders and files that a conversion or a read must not pass over.</summary>
+public sealed class JsonColdStoreOldLayoutGapsTests
+{
+    [Fact]
+    public async Task AddingAKeyEncryptsTheFolderOfATypeWhoseNameStartsWithAnUnderscore()
+    {
+        var directory = NewDirectory();
+        var record = Write(directory, ["_Invoice", "a.json"], """{"Id":"a","Tag":"plainTag"}""");
+        var toolFile = Write(directory, ["_obj", "b.json"], """{"tool":"file"}""");
+        using var key = JsonColdStoreEncryptionKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+
+        await using (var context = new GapsContext(directory, key))
+        {
+            context.Items.Add(new Item { Id = "new", Tag = "t" });
+            await context.SaveChangesAsync();
+        }
+
+        var files = Directory.GetFiles(Path.GetDirectoryName(record)!, "*.json")
+            .Where(file => !Path.GetFileName(file).StartsWith('_'))
+            .ToArray();
+        var converted = Assert.Single(files);
+        Assert.DoesNotContain("plainTag", await File.ReadAllTextAsync(converted), StringComparison.Ordinal);
+        Assert.Equal("""{"tool":"file"}""", await File.ReadAllTextAsync(toolFile));
+
+        await using var reader = new GapsContext(directory, key);
+        Assert.Equal("plainTag", (await reader.Database.ReadJsonColdStoreAsync<_Invoice>("a"))?.Tag);
+    }
+
+    // ----- fixtures ----------------------------------------------------------------------------
+
+    private static string NewDirectory() =>
+        Path.Combine(Path.GetTempPath(), "jsoncoldstore-old-layout-gaps-tests", Guid.NewGuid().ToString("N"));
+
+    private static string Write(string directory, string[] segments, string content)
+    {
+        var path = Path.Combine([directory, .. segments]);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, content);
+        return path;
+    }
+
+    public sealed class Item
+    {
+        public string Id { get; set; } = "";
+
+        public string Tag { get; set; } = "";
+    }
+
+    public sealed class _Invoice
+    {
+        public string Id { get; set; } = "";
+
+        public string Tag { get; set; } = "";
+    }
+
+    private sealed class GapsContext(string directory, JsonColdStoreEncryptionKey? key = null) : DbContext
+    {
+        public DbSet<Item> Items => Set<Item>();
+
+        public DbSet<_Invoice> Invoices => Set<_Invoice>();
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(directory, store =>
+            {
+                store.UseFsyncOnWrite(false);
+                if (key is not null)
+                    store.UseEncryptionKey(key);
+            });
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Item>(entity =>
+            {
+                entity.HasKey(item => item.Id);
+                entity.HasIndex(item => item.Tag);
+            });
+            modelBuilder.Entity<_Invoice>().HasKey(invoice => invoice.Id);
+        }
+    }
+}

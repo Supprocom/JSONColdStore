@@ -520,13 +520,23 @@ internal sealed class JsonColdStoreEncryptionConversion
 
     // ----- the old layout: <Type>/<id>.json -----------------------------------------------------
 
+    /// <summary>A folder the store makes for itself in its root, never one of the old layout, whatever a type is named.
+    /// </summary>
+    private static bool IsStoreFolder(string name) =>
+        name is "entities" or "_events" or JsonColdStoreDatabaseLock.LockDirectoryName or "_quarantine" or "_snapshots"
+            or "_transactions";
+
     private async Task<int> ConvertOldLayoutAsync(CancellationToken cancellationToken)
     {
         var files = 0;
         foreach (var directory in Directory.EnumerateDirectories(_root).Order(StringComparer.Ordinal).ToArray())
         {
             var name = Path.GetFileName(directory);
-            if (name.StartsWith('_') || name.StartsWith('.') || string.Equals(name, "entities", StringComparison.Ordinal))
+            if (IsStoreFolder(name))
+                continue;
+
+            // A folder of such a name is a tool's (.git, .vs), unless it is the folder of a type of the model.
+            if (!_legacyFolders.Contains(name) && (name.StartsWith('_') || name.StartsWith('.')))
                 continue;
 
             if (IsLink(directory))
