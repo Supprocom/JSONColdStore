@@ -286,6 +286,36 @@ internal static class JsonColdStorePayloadCodec
         return payload;
     }
 
+    /// <summary>
+    /// Whether the store's key decrypts the bytes, but they name another key id than the configured one: a setting,
+    /// not damage.
+    /// </summary>
+    internal static bool IsOfAnotherKeyId(
+        ReadOnlySpan<byte> encoded,
+        JsonColdStoreOptions options,
+        JsonColdStoreFilePath file)
+    {
+        if (options.Encryption is not { KeyId.Length: > 0 } encryption || !IsEncryptedEnvelope(encoded))
+            return false;
+
+        Envelope envelope;
+        try
+        {
+            envelope = ReadEnvelope(encoded);
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+
+        return envelope.KeyId.Length > 0
+            && !string.Equals(envelope.KeyId, encryption.KeyId, StringComparison.Ordinal)
+            && Decrypts(
+                envelope,
+                options with { Encryption = encryption with { KeyId = null } },
+                envelope.Version == BoundVersion ? Context(envelope, file) : []);
+    }
+
     private static string NotConverted(JsonColdStoreFilePath file) =>
         $"The file couldn't be decrypted with the store's key and wasn't converted. File: {file.Value}";
 
@@ -335,7 +365,15 @@ internal static class JsonColdStorePayloadCodec
         using var source = new MemoryStream(input.ToArray());
         using var brotli = new BrotliStream(source, CompressionMode.Decompress);
         using var output = new MemoryStream();
-        brotli.CopyTo(output);
+        try
+        {
+            brotli.CopyTo(output);
+        }
+        catch (InvalidOperationException exception)
+        {
+            throw new InvalidDataException("The payload's compressed content is damaged.", exception);
+        }
+
         return output.ToArray();
     }
 

@@ -792,6 +792,7 @@ internal sealed class JsonColdStoreRecordStore
         var keyedChecksumFailures = new List<string>();
         var keyedChecksumPasses = 0;
         var tagFailures = new List<string>();
+        var otherKeyIds = new List<string>();
         var anyRecordDecrypted = false;
         var withoutChecksum = new List<string>();
 
@@ -818,6 +819,20 @@ internal sealed class JsonColdStoreRecordStore
             }
 
             var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
+            var place = JsonColdStoreFilePath.In(_options.DatabaseDirectory, recordPath);
+            if (_options.Files is { Strict: true, Encrypted: true } && !JsonColdStorePayloadCodec.IsEncryptedEnvelope(payload))
+            {
+                // Not written by this store, but readable: nothing deletes it.
+                toKept.Add(recordPath);
+                continue;
+            }
+
+            if (JsonColdStorePayloadCodec.IsOfAnotherKeyId(payload, _options, place))
+            {
+                otherKeyIds.Add(recordPath);
+                continue;
+            }
+
             var isEnvelope = JsonColdStorePayloadCodec.IsEnvelope(payload);
             var noChecksum = isEnvelope
                 && repairOptions.Integrity.VerifyOnRead
@@ -828,7 +843,7 @@ internal sealed class JsonColdStoreRecordStore
                     ? JsonColdStorePayloadCodec.Decode(
                         payload,
                         noChecksum ? withoutChecksumOptions : repairOptions,
-                        JsonColdStoreFilePath.In(_options.DatabaseDirectory, recordPath))
+                        place)
                     : DecodeRecordFile(string.Empty, recordPath, payload, repairOptions).Payload;
                 verifiedRecords++;
                 if (noChecksum)
@@ -846,14 +861,27 @@ internal sealed class JsonColdStoreRecordStore
                 // With a keyed checksum, damage and "another key" look the same until all records are seen.
                 keyedChecksumFailures.Add(recordPath);
             }
-            catch (System.Security.Cryptography.AuthenticationTagMismatchException)
+            catch (CryptographicException)
             {
                 tagFailures.Add(recordPath);
+            }
+            catch (InvalidOperationException ex) when (isEnvelope)
+            {
+                // A key that isn't configured: the settings decide, not the file.
+                throw new InvalidOperationException($"Record file '{recordPath}': {ex.Message} Nothing was changed.", ex);
             }
             catch (InvalidDataException)
             {
                 (isEnvelope || !JsonColdStoreRecordFiles.IsPlainPath(recordPath) ? toRecords : toKept).Add(recordPath);
             }
+        }
+
+        if (otherKeyIds.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"{otherKeyIds.Count} records were written with this encryption key under another key id. Nothing was changed. "
+                + "Configure that key id, or none. First files: "
+                + string.Join(", ", otherKeyIds.Take(5).Select(path => $"'{path}'")) + ".");
         }
 
         // A save with the wrong key succeeds and leaves records that pass, so "none passes" is not enough:
@@ -1194,10 +1222,29 @@ internal sealed class JsonColdStoreRecordStore
                     + "or the store was written with another integrity key. Nothing was changed.",
                     ex);
             }
+            catch (InvalidDataException ex)
+            {
+                throw new InvalidDataException($"Record file '{recordPath}': {ex.Message} Nothing was changed.", ex);
+            }
+            catch (AuthenticationTagMismatchException ex)
+            {
+                throw new AuthenticationTagMismatchException(
+                    $"Record file '{recordPath}' can't be decrypted with the store's key: it is damaged, or was written "
+                    + "with another key or for another place. Nothing was changed.",
+                    ex);
+            }
+            catch (CryptographicException ex)
+            {
+                throw new CryptographicException($"Record file '{recordPath}': {ex.Message} Nothing was changed.", ex);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new InvalidOperationException($"Record file '{recordPath}': {ex.Message} Nothing was changed.", ex);
+            }
         }
 
         if (options.Encryption?.RequireEncryptedStore == true)
-            throw new InvalidOperationException("The store requires encrypted payloads.");
+            throw new InvalidOperationException($"Record file '{recordPath}' is not encrypted. The store requires encrypted payloads.");
 
         if (options.Files is { Strict: true })
             throw new InvalidDataException($"Record file '{recordPath}' is plain, and the store's files are not.");
