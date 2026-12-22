@@ -28,6 +28,24 @@ internal static class JsonColdStorePayloadCodec
     internal static bool IsEnvelope(ReadOnlySpan<byte> encoded) =>
         encoded.Length >= 4 && encoded[..4].SequenceEqual(Magic);
 
+    /// <summary>
+    /// With RequireEncryptedStore a file that is not encrypted is not one the store wrote: it is refused before it
+    /// is used.
+    /// </summary>
+    internal static void ThrowIfNotEncryptedWhereRequired(
+        ReadOnlySpan<byte> bytes,
+        JsonColdStoreOptions options,
+        string fileKind,
+        string path)
+    {
+        if (options.Encryption?.RequireEncryptedStore == true && !IsEncryptedEnvelope(bytes))
+        {
+            throw new InvalidOperationException(
+                $"The JSONColdStore {fileKind} file '{path}' is not encrypted, and the store requires encrypted "
+                + "payloads. It was not used and nothing was changed. Restore it from a backup.");
+        }
+    }
+
     internal static bool HasChecksum(ReadOnlySpan<byte> encoded) =>
         encoded.Length >= HeaderLength
         && IsEnvelope(encoded)
