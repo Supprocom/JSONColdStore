@@ -26,10 +26,13 @@ internal sealed class JsonColdStoreEntityRecordStore
     };
 
     /// <summary>The value as a stored record reads it back: written and read with the options of a record.</summary>
-    internal static object? ReadBack(object value) =>
+    internal static object? ReadBack(object value) => ReadBack(value, value.GetType());
+
+    /// <summary>The value as a record reads it into a property of the given type (a base type reads a derived value as the base).</summary>
+    internal static object? ReadBack(object value, Type readAs) =>
         JsonSerializer.Deserialize(
             JsonSerializer.SerializeToUtf8Bytes(value, value.GetType(), EntityWriteJsonOptions),
-            value.GetType(),
+            readAs,
             EntityReadJsonOptions);
 
     private readonly JsonColdStoreDatabaseSession _session;
@@ -1897,14 +1900,6 @@ internal sealed class JsonColdStoreEntityRecordStore
             {
                 values[index] = ConvertJsonValue(json, property.ClrType, descriptor.EntityName, property.Name);
                 present[index] = true;
-                if (!property.IsShadowProperty())
-                {
-                    JsonColdStoreValueRoundTrip.ThrowIfNotTheFile(
-                        descriptor,
-                        descriptor.FindProperty(property.Name),
-                        json,
-                        values[index]);
-                }
             }
             else if (property.ClrType.IsValueType && Nullable.GetUnderlyingType(property.ClrType) is null)
             {

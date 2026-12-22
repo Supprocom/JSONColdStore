@@ -48,7 +48,24 @@ internal static class JsonColdStoreValueRoundTrip
         return false;
     }
 
-    // At save: a value that does not read back equal, or a string with half of a two-part character.
+    // At save: a string with half of a two-part character is stored as another character.
+    internal static void ThrowIfHalfCharacter(
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlyDictionary<string, object?> payload,
+        IUpdateEntry? entry)
+    {
+        foreach (var property in descriptor.Properties)
+        {
+            if (payload.TryGetValue(property.Name, out var value)
+                && value is string text
+                && HasLoneSurrogate(text))
+            {
+                throw Lost(descriptor, property, entry, "has half of a two-part character, which is stored as another character");
+            }
+        }
+    }
+
+    // Not called yet (the comparison of values is step 2): a value that does not read back equal.
     internal static void ThrowIfLost(
         JsonColdStoreEntityDescriptor descriptor,
         IReadOnlyDictionary<string, object?> payload,
@@ -72,12 +89,8 @@ internal static class JsonColdStoreValueRoundTrip
             string? reason = null;
             try
             {
-                var json = JsonSerializer.SerializeToElement(value, value.GetType(), WriteOptions);
-                var back = JsonColdStoreEntityRecordStore.ConvertJsonValue(
-                    json,
-                    property.ClrType,
-                    descriptor.EntityName,
-                    property.Name);
+                // The same read-back as a filter on a value of this type uses.
+                var back = JsonColdStoreEntityRecordStore.ReadBack(value, property.ClrType);
                 var comparer = property.Metadata?.GetValueComparer();
                 var equal = comparer is not null
                     ? comparer.Equals(value, back)
