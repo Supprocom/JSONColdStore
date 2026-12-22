@@ -142,7 +142,7 @@ public sealed class JsonColdStoreTransactionDocumentTests
             db.ChangeTracker.Clear();
 
             var tagged = await db.Database.ReadJsonColdStoreIndexAsync<Entry>(nameof(Entry.Tag), "a");
-            Assert.Equal([2, 5], tagged.Select(x => x.Id).Order());
+            Assert.Equal(new[] { 2, 5 }, tagged.Select(x => x.Id).Order());
             db.Entries.Add(new Entry { Id = 6, Tag = "a", Code = "c1" });
             await Assert.ThrowsAnyAsync<Exception>(() => db.SaveChangesAsync());
             await transaction.RollbackAsync();
