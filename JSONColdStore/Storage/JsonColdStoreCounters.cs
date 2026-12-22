@@ -40,11 +40,11 @@ internal static class JsonColdStoreCounters
         try
         {
             counters = JsonSerializer.Deserialize<Dictionary<string, ulong>>(JsonColdStoreFileReader.ReadAllBytesShared(path))
-                ?? throw Unreadable(path, null);
+                ?? throw Unreadable(options, path, null);
         }
         catch (JsonException exception)
         {
-            throw Unreadable(path, exception);
+            throw Unreadable(options, path, exception);
         }
 
         ThrowIfNotAsSaved(options);
@@ -68,11 +68,12 @@ internal static class JsonColdStoreCounters
         }
     }
 
-    private static InvalidDataException Unreadable(string path, Exception? inner) =>
+    private static InvalidDataException Unreadable(JsonColdStoreOptions options, string path, Exception? inner) =>
         new(
             $"The JSONColdStore counter file '{path}' can't be read: it is cut off, empty or not the JSON that was written. "
-            + "Run RepairJsonColdStoreAsync, or delete the file: row versions then go on from the present time and "
-            + "generated keys from the highest stored number.",
+            // With the heads, a file that is gone is refused like a changed one.
+            + (JsonColdStoreHeads.Applies(options) ? "Run RepairJsonColdStoreAsync" : "Run RepairJsonColdStoreAsync, or delete the file")
+            + ": row versions then go on from the present time and generated keys from the highest stored number.",
             inner);
 
     /// <summary>Replaces the file, so <paramref name="counters"/> must be all of them, as read and then raised.</summary>
