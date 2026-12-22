@@ -409,11 +409,11 @@ internal sealed class JsonColdStoreCatalog
         if (metadata is null)
             throw new InvalidDataException("The JSONColdStore metadata file is empty.");
 
-        var withoutItsStoreFile = metadata.FileFormat < JsonColdStoreFileBinding.BoundFormat
+        // Only for a store opened with a key: the check protects nothing else, and every open would pay for it.
+        var withoutItsStoreFile = (_options.Encryption is not null || _options.Integrity.Key is not null)
+            && metadata.FileFormat < JsonColdStoreFileBinding.BoundFormat
             && HoldsSavedFiles(every: _options.TakesFilesAsTheyAre);
-        if (withoutItsStoreFile
-            && _options.TakesFilesAsTheyAre
-            && (_options.Encryption is not null || _options.Integrity.Key is not null))
+        if (withoutItsStoreFile && _options.TakesFilesAsTheyAre)
         {
             return TakeSavedFiles(metadata);
         }

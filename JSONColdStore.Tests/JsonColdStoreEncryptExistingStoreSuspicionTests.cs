@@ -311,7 +311,8 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         {
             var options = T.Configure(T.Variant.Plain, key).Build(cut);
             var after = Shape(cut)
-                .Where(name => !name.EndsWith("/_old-hashes.json", StringComparison.Ordinal))
+                // The conversion adds these two.
+                .Where(name => name != "_heads.json" && !name.EndsWith("/_old-hashes.json", StringComparison.Ordinal))
                 .Select(name => T.KeyNamePath(options, name));
             Assert.Equal(shapes[cut].Order(), after.Order());
         }
