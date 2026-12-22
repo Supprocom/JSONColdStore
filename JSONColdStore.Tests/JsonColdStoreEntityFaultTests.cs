@@ -69,6 +69,42 @@ public sealed class JsonColdStoreEntityFaultTests
             options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
     }
 
+    public sealed class Grouped
+    {
+        public string Id { get; set; } = "";
+        public string Text { get; set; } = "";
+        public string Group { get; set; } = "common";
+    }
+
+    // Before: no Group yet, and the values of Text are stored as they are.
+    private sealed class BeforeContext(string directory) : DbContext
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            var entity = modelBuilder.Entity<Grouped>();
+            entity.Ignore(value => value.Group);
+            var text = entity.Property(value => value.Text);
+            text.HasConversion(value => "<" + value, stored => stored.Substring(1));
+            text.HasAnnotation("JSONColdStore:StoreWithoutConverter", true);
+        }
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+    }
+
+    private sealed class AfterContext(string directory) : DbContext
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            var entity = modelBuilder.Entity<Grouped>();
+            entity.Property(value => value.Text).HasConversion(value => "<" + value, stored => stored.Substring(1));
+            entity.HasIndex(value => value.Group);
+        }
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+    }
+
     private static string NewDirectory() =>
         Path.Combine(Path.GetTempPath(), "jsoncoldstore-entity-fault-tests", Guid.NewGuid().ToString("N"));
 
@@ -180,5 +216,27 @@ public sealed class JsonColdStoreEntityFaultTests
         db.Add(new Price { Id = 1.5m, Name = "new" });
 
         await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
+    }
+
+    [Fact]
+    public async Task AConversionIndexesAPropertyThatTheFileDoesNotHoldByWhatTheClassGivesIt()
+    {
+        var directory = NewDirectory();
+        await using (var db = new BeforeContext(directory))
+        {
+            db.Add(new Grouped { Id = "a", Text = "one" });
+            db.Add(new Grouped { Id = "b", Text = "two" });
+            await db.SaveChangesAsync();
+        }
+
+        await using (var db = new AfterContext(directory))
+        {
+            db.Add(new Grouped { Id = "c", Text = "three", Group = "other" });
+            await db.SaveChangesAsync();
+        }
+
+        await using var read = new AfterContext(directory);
+        var found = await read.Database.ReadJsonColdStoreIndexAsync<Grouped>("Group", "common");
+        Assert.Equal("a,b", string.Join(",", found.Select(value => value.Id).Order(StringComparer.Ordinal)));
     }
 }
