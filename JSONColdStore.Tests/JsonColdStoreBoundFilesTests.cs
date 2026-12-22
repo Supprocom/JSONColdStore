@@ -664,6 +664,47 @@ public sealed class JsonColdStoreBoundFilesTests
             await File.ReadAllBytesAsync(Directory.GetFiles(Records(directory)).First())));
     }
 
+    [Fact]
+    public async Task AStoreInTheFirstFormatIsNotConvertedUnderAnotherKeyId()
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        await RewriteInTheFirstFormatAsync(directory, key, storeFileEncrypted: true);
+        var options = Options(directory, key);
+        var first = options with { Encryption = options.Encryption! with { KeyId = "first" } };
+        foreach (var file in Directory.GetFiles(Records(directory)).Append(Path.Combine(directory, "_model.json")))
+        {
+            var json = JsonColdStorePayloadCodec.Decode(await File.ReadAllBytesAsync(file), options, default);
+            await File.WriteAllBytesAsync(file, JsonColdStorePayloadCodec.Encode(json, first, default));
+        }
+
+        StoreContext OpenAs(string? keyId) => new(directory, builder =>
+        {
+            Configure(Plain, key).Apply(builder);
+            builder.UseEncryption(new JsonColdStoreEncryptionOptions { Key = key, KeyId = keyId });
+        });
+        var before = Snapshot(directory);
+
+        await using (var context = OpenAs("second"))
+        {
+            context.Customers.Add(NewCustomer(20));
+            var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+            Assert.Contains("another key id", exception.ToString());
+        }
+
+        Assert.Equal(before, Snapshot(directory));
+
+        await using (var context = OpenAs("first"))
+        {
+            context.Customers.Add(NewCustomer(20));
+            await context.SaveChangesAsync();
+        }
+
+        await using var reopened = OpenAs(null);
+        Assert.Equal(4, (await reopened.Customers.ToListAsync()).Count);
+        await reopened.Database.VerifyJsonColdStoreAsync();
+    }
+
     private static StoreContext Open(string directory, JsonColdStoreEncryptionKey key) =>
         new(directory, Configure(Plain, key));
 
