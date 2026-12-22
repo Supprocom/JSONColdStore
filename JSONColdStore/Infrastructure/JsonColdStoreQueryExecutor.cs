@@ -2445,8 +2445,28 @@ internal static class JsonColdStoreQueryExecutor
                 && string.Equals(property.Name, name, StringComparison.Ordinal);
         }
 
-        return IsMember(binary.Left, filter.Parameters[0], propertyName)
-            || IsMember(binary.Right, filter.Parameters[0], propertyName);
+        var parameter = filter.Parameters[0];
+        return IsMember(binary.Left, parameter, propertyName) && !Reads(binary.Right, parameter)
+            || IsMember(binary.Right, parameter, propertyName) && !Reads(binary.Left, parameter);
+    }
+
+    // A value that reads the record itself can't be looked up: the filter answers.
+    private static bool Reads(Expression expression, ParameterExpression parameter)
+    {
+        var search = new ParameterSearch(parameter);
+        search.Visit(expression);
+        return search.Found;
+    }
+
+    private sealed class ParameterSearch(ParameterExpression parameter) : ExpressionVisitor
+    {
+        internal bool Found { get; private set; }
+
+        protected override Expression VisitParameter(ParameterExpression node)
+        {
+            Found |= node == parameter;
+            return node;
+        }
     }
 
     private static async Task<List<TEntity>> ReadIndexLookupAsync<TEntity>(
@@ -2643,7 +2663,8 @@ internal static class JsonColdStoreQueryExecutor
         var unwrappedMember = UnwrapLosslessConvert(memberExpression);
         if (unwrappedMember is not MemberExpression member
             || member.Expression != parameter
-            || member.Member is not PropertyInfo property)
+            || member.Member is not PropertyInfo property
+            || Reads(valueExpression, parameter))
         {
             return null;
         }
@@ -2680,7 +2701,7 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         var propertyName = TryGetFilterPropertyName(filter.Parameters[0], valueExpression);
-        if (propertyName is null)
+        if (propertyName is null || Reads(collectionExpression, filter.Parameters[0]))
             return null;
 
         // EF Core asks a collection's own Contains through AsQueryable: what is searched is the collection itself.
@@ -2791,7 +2812,8 @@ internal static class JsonColdStoreQueryExecutor
         var unwrappedMember = UnwrapLosslessConvert(memberExpression);
         if (unwrappedMember is not MemberExpression member
             || member.Expression != parameter
-            || member.Member is not PropertyInfo property)
+            || member.Member is not PropertyInfo property
+            || Reads(valueExpression, parameter))
         {
             return null;
         }

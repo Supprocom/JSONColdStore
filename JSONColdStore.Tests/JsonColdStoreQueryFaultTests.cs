@@ -286,3 +286,49 @@ public sealed class JsonColdStoreFieldNavigationTests
         public string Name { get; set; } = "";
     }
 }
+
+// A comparison of two members of the record is answered by the filter.
+public sealed class JsonColdStoreTwoMemberFilterTests
+{
+    [Fact]
+    public void TwoMembersOfARecordAreCompared()
+    {
+        var directory = QueryFaultContext.NewDirectory();
+        using (var seed = new PairContext(directory))
+        {
+            seed.Add(new Pair { Id = 1, A = 1, B = 1, Values = [1] });
+            seed.Add(new Pair { Id = 2, A = 3, B = 4, Values = [9] });
+            seed.SaveChanges();
+        }
+
+        using var db = new PairContext(directory);
+        int[] Ids(IQueryable<Pair> query) => query.AsEnumerable().Select(pair => pair.Id).ToArray();
+
+        Assert.Equal([1], Ids(db.Pairs.Where(pair => pair.A == pair.B)));
+        Assert.Equal([1], Ids(db.Pairs.Where(pair => pair.Id == pair.A)));
+        Assert.Equal([2], Ids(db.Pairs.Where(pair => pair.A < pair.B)));
+        Assert.Equal([1], Ids(db.Pairs.Where(pair => pair.Values.Contains(pair.A))));
+    }
+
+    private sealed class PairContext(string path) : QueryFaultContext(path)
+    {
+        public DbSet<Pair> Pairs => Set<Pair>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Pair>().Property(pair => pair.Id).ValueGeneratedNever();
+            modelBuilder.Entity<Pair>().HasIndex(pair => pair.A);
+        }
+    }
+
+    private sealed class Pair
+    {
+        public int Id { get; set; }
+
+        public int A { get; set; }
+
+        public int B { get; set; }
+
+        public List<int> Values { get; set; } = [];
+    }
+}
