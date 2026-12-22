@@ -72,6 +72,8 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
 
     private static JsonColdStoreEntityDescriptor CreateEntityDescriptor(IEntityType entityType)
     {
+        JsonColdStoreComplexValues.ThrowIfUnsupported(entityType);
+
         var primaryKey = entityType.FindPrimaryKey()
             ?? throw new NotSupportedException(
                 $"JSONColdStore entity '{entityType.Name}' must define a primary key.");
@@ -263,10 +265,14 @@ internal sealed record JsonColdStoreEntityDescriptor(
                 $"The entity instance is not assignable to '{ClrType.FullName ?? ClrType.Name}'.");
         }
 
-        return Properties.ToDictionary(
+        var payload = Properties.ToDictionary(
             property => property.Name,
             property => property.GetValue(entity, updateEntry),
             StringComparer.Ordinal);
+        if (EntityType is not null)
+            JsonColdStoreComplexValues.AddTo(EntityType, entity, payload);
+
+        return payload;
     }
 
     internal JsonColdStoreIndexDescriptor FindSinglePropertyIndex(string propertyName)
