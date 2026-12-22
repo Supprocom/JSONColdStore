@@ -298,6 +298,15 @@ internal sealed class JsonColdStoreJournal
                 _unfinished);
         }
 
+        // Another journal of the session can have left one, as for a counter: replayed after this save, it would
+        // put its older _heads.json over this save's.
+        if (JsonColdStoreCommitSequence.HasPendingManifest(_options))
+        {
+            throw new IOException(
+                "An earlier save counted but isn't finished yet. This save was not made. "
+                + "The next access to the store finishes the earlier one.");
+        }
+
         var entry = await StageAsync(batch, cancellationToken).ConfigureAwait(false);
         batch.Clear();
 
