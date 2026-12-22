@@ -30,7 +30,7 @@ internal sealed class JsonColdStoreCatalog
     internal async Task<JsonColdStoreStoreMetadata> EnsureInitializedAsync(
         CancellationToken cancellationToken = default)
     {
-        JsonColdStoreDirectoryGuard.CreateDatabaseRoot(_options.DatabaseDirectory);
+        JsonColdStoreDirectoryGuard.CreateDatabaseRoot(_options);
 
         var storeFile = GetStoreFilePath();
         if (StoreFileExists(storeFile))

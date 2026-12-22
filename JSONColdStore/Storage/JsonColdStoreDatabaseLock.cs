@@ -36,6 +36,7 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
     {
         ArgumentNullException.ThrowIfNull(options);
 
+        JsonColdStoreDirectoryGuard.CreateDatabaseRoot(options);
         JsonColdStoreDirectoryGuard.CreateDirectory(
             options.DatabaseDirectory,
             LockDirectoryName);
