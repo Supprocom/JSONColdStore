@@ -510,6 +510,46 @@ internal sealed class JsonColdStoreEntityRecordStore
             yield return (TEntity)entity;
     }
 
+    // Only the records whose name starts with one of the given key texts (the first `parts` parts of the key) are
+    // opened; the names are read from the folder. Legacy records have no such names and are all read.
+    internal async IAsyncEnumerable<object> ScanEntitiesByKeyPrefixAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlySet<string> keyTexts,
+        int parts,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+        var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var recordId in _session.Records.ListRecordIds(descriptor.EntityName).ToArray())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var end = -1;
+            for (var part = 0; part < parts && end < recordId.Length; part++)
+                end = recordId.IndexOf('\u001F', end + 1) is var next and >= 0 ? next : recordId.Length;
+
+            if (!keyTexts.Contains(recordId[..Math.Min(end, recordId.Length)]))
+                continue;
+
+            var record = await _session.Records.ReadNamedRecordAsync(descriptor.EntityName, recordId, cancellationToken);
+            var entity = DeserializeEntity(record, descriptor);
+            if (entity is not null)
+            {
+                seenRecordIds.Add(descriptor.CreateRecordIdFromEntity(entity));
+                yield return entity;
+            }
+        }
+
+        await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(descriptor, cancellationToken))
+        {
+            if (seenRecordIds.Contains(legacyRecord.RecordId))
+                continue;
+
+            var entity = DeserializeEntity(legacyRecord.Payload, descriptor);
+            if (entity is not null)
+                yield return entity;
+        }
+    }
+
     internal async IAsyncEnumerable<object> ScanEntitiesAsync(
         JsonColdStoreEntityDescriptor descriptor,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)

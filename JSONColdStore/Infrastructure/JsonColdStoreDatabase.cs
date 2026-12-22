@@ -273,15 +273,22 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         JsonColdStorePendingChanges pendingChanges,
         CancellationToken cancellationToken)
     {
+        var owners = new Dictionary<JsonColdStoreEntityDescriptor, List<object?[]>>();
         foreach (var entry in entries)
         {
             var descriptor = modelDescriptor.FindEntity(entry.EntityType);
             if (!JsonColdStoreOwnedCleanup.NeedsCleanup(descriptor, entry))
                 continue;
 
-            var owner = entry.ToEntityEntry().Entity;
-            var records = await JsonColdStoreOwnedCleanup.FindAsync(
-                entityStore, modelDescriptor, descriptor, descriptor.Key.GetKeyValues(owner, entry), cancellationToken);
+            if (!owners.TryGetValue(descriptor, out var keys))
+                owners[descriptor] = keys = [];
+            keys.Add(descriptor.Key.GetKeyValues(entry.ToEntityEntry().Entity, entry));
+        }
+
+        foreach (var (descriptor, keys) in owners)
+        {
+            var records = await JsonColdStoreOwnedCleanup.FindManyAsync(
+                entityStore, modelDescriptor, descriptor, keys, cancellationToken);
             foreach (var record in records)
             {
                 if (!pendingChanges.DeletedRecordIdsByEntity.TryGetValue(record.Descriptor.EntityName, out var deleted))

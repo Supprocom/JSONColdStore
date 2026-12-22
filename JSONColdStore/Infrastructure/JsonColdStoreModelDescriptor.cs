@@ -570,6 +570,12 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
 
     internal string CreateRecordIdFromValues(IReadOnlyList<object?> keyValues) => CreateRecordIdCore(keyValues);
 
+    // The record name starts with these key parts: the text of the first values of the key.
+    internal string CreateRecordIdPrefix(IReadOnlyList<object?> firstKeyValues) =>
+        string.Join(
+            "\u001F",
+            firstKeyValues.Select((value, index) => CreateRecordIdPart(Properties[index].Name, value)));
+
     // The same key means what EF Core's key comparer says, not equal text.
     internal bool KeysEqual(IReadOnlyList<object?> left, IReadOnlyList<object?> right)
     {

@@ -240,6 +240,22 @@ internal sealed class JsonColdStoreRecordStore
         return false;
     }
 
+    // The record names of an entity, without opening a file.
+    internal IEnumerable<string> ListRecordIds(string entityName)
+    {
+        var recordsDirectory = JsonColdStorePathValidator.GetSafeChildPath(
+            _options.DatabaseDirectory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(entityName),
+            "records");
+
+        if (!CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory))
+            yield break;
+
+        foreach (var recordPath in JsonColdStoreRecordFiles.Enumerate(recordsDirectory))
+            yield return DecodeCurrentRecordId(recordPath);
+    }
+
     internal bool EntityHasRecords(string entityName)
     {
         var recordsDirectory = JsonColdStorePathValidator.GetSafeChildPath(

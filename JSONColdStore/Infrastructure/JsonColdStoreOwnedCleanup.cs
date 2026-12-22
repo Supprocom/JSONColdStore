@@ -18,60 +18,45 @@ internal static class JsonColdStoreOwnedCleanup
         descriptor.OwnedNavigations.Count > 0
         && (entry.EntityState is EntityState.Deleted or EntityState.Added);
 
-    internal static async Task<List<JsonColdStoreOwnedRecord>> FindAsync(
+    internal static Task<List<JsonColdStoreOwnedRecord>> FindAsync(
         JsonColdStoreEntityRecordStore store,
         JsonColdStoreModelDescriptor model,
         JsonColdStoreEntityDescriptor ownerDescriptor,
         IReadOnlyList<object?> ownerKeyValues,
+        CancellationToken cancellationToken) =>
+        FindManyAsync(store, model, ownerDescriptor, [ownerKeyValues.ToArray()], cancellationToken);
+
+    // One pass over each owned type for all the owners of a save.
+    internal static async Task<List<JsonColdStoreOwnedRecord>> FindManyAsync(
+        JsonColdStoreEntityRecordStore store,
+        JsonColdStoreModelDescriptor model,
+        JsonColdStoreEntityDescriptor ownerDescriptor,
+        IReadOnlyList<object?[]> ownerKeys,
         CancellationToken cancellationToken)
     {
         var found = new List<JsonColdStoreOwnedRecord>();
-        if (ownerKeyValues.Any(value => value is null))
-            return found;
-
         foreach (var navigation in ownerDescriptor.OwnedNavigations)
         {
             var target = model.FindEntity(navigation.TargetEntityName) with { IsSharedType = false };
-            var keyValues = navigation.PrincipalKeyPropertyNames
-                .Select(name => ownerKeyValues[IndexOf(ownerDescriptor.Key.PropertyNames, name)])
-                .ToArray();
-            var owned = new List<object>();
-            if (!navigation.IsCollection && target.Key.PropertyNames.SequenceEqual(navigation.ForeignKeyPropertyNames))
-            {
-                if (store.RecordExists(target, target.Key.CreateRecordIdFromValues(keyValues)))
-                {
-                    var one = await store.ReadEntityAsync(
-                            target,
-                            keyValues.Length == 1 ? keyValues[0]! : keyValues,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    if (one is not null)
-                        owned.Add(one);
-                }
-            }
-            else
-            {
-                await foreach (var record in store.ScanEntitiesAsync(target, cancellationToken).ConfigureAwait(false))
-                {
-                    var foreignKey = navigation.ForeignKeyPropertyNames
-                        .Select(name => target.FindProperty(name).GetValue(record))
-                        .ToArray();
-                    if (foreignKey.Length == keyValues.Length
-                        && foreignKey.Zip(keyValues).All(pair => JsonColdStoreValueComparer.ValuesEqual(pair.First, pair.Second)))
-                    {
-                        owned.Add(record);
-                    }
-                }
-            }
-
+            var foreignKeys = ownerKeys
+                .Select(key => navigation.PrincipalKeyPropertyNames
+                    .Select(name => key[IndexOf(ownerDescriptor.Key.PropertyNames, name)])
+                    .ToArray())
+                .ToList();
+            var groups = await JsonColdStoreOwnedLoader.ReadByOwnerAsync(
+                    store, target, navigation, foreignKeys, cancellationToken)
+                .ConfigureAwait(false);
+            var owned = groups.Values.SelectMany(group => group).ToList();
             foreach (var instance in owned)
-            {
                 found.Add(new JsonColdStoreOwnedRecord(target, target.CreateRecordIdFromEntity(instance), instance));
-                found.AddRange(await FindAsync(
+
+            if (owned.Count > 0)
+            {
+                found.AddRange(await FindManyAsync(
                         store,
                         model,
                         target,
-                        target.Key.GetKeyValues(instance),
+                        owned.Select(instance => target.Key.GetKeyValues(instance)).ToList(),
                         cancellationToken)
                     .ConfigureAwait(false));
             }

@@ -57,64 +57,29 @@ internal static class JsonColdStoreOwnedLoader
         {
             // An owned type used twice has a shared CLR type, but its instances are of that CLR type.
             var target = model.FindEntity(navigation.TargetEntityName) with { IsSharedType = false };
+            var groups = await ReadByOwnerAsync(
+                    store,
+                    target,
+                    navigation,
+                    owners.Select(owner => OwnerKey(descriptor, navigation, owner)).ToList(),
+                    cancellationToken)
+                .ConfigureAwait(false);
             var loaded = new List<object>();
-            var keyIsForeignKey = target.Key.PropertyNames.SequenceEqual(navigation.ForeignKeyPropertyNames);
-            if (!navigation.IsCollection && keyIsForeignKey)
+            foreach (var owner in owners)
             {
-                foreach (var owner in owners)
+                var values = OwnerKey(descriptor, navigation, owner);
+                if (values.Any(value => value is null) || !groups.TryGetValue(values, out var group))
+                    group = [];
+
+                if (navigation.IsCollection)
                 {
-                    var values = OwnerKey(descriptor, navigation, owner);
-                    if (values.Any(value => value is null))
-                        continue;
-
-                    var owned = await store.ReadEntityAsync(
-                            target,
-                            values.Length == 1 ? values[0]! : values,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    if (owned is null)
-                        continue;
-
-                    navigation.SetReference(owner, owned);
-                    loaded.Add(owned);
+                    navigation.SetCollection(owner, group);
+                    loaded.AddRange(group);
                 }
-            }
-            else
-            {
-                var groups = new Dictionary<object?[], List<object>>(new KeyValuesComparer());
-                await foreach (var owned in store.ScanEntitiesAsync(target, cancellationToken).ConfigureAwait(false))
+                else if (group.Count > 0)
                 {
-                    var values = navigation.ForeignKeyPropertyNames
-                        .Select(name => target.FindProperty(name).GetValue(owned))
-                        .ToArray();
-                    if (values.Any(value => value is null))
-                        continue;
-
-                    if (!groups.TryGetValue(values, out var group))
-                        groups[values] = group = [];
-                    group.Add(owned);
-                }
-
-                foreach (var list in groups.Values)
-                    list.Sort((left, right) => CompareKeys(target.Key.GetKeyValues(left), target.Key.GetKeyValues(right)));
-
-                foreach (var owner in owners)
-                {
-                    var values = OwnerKey(descriptor, navigation, owner);
-                    var group = values.Any(value => value is null)
-                        || !groups.TryGetValue(values, out var found)
-                            ? []
-                            : found;
-                    if (navigation.IsCollection)
-                    {
-                        navigation.SetCollection(owner, group);
-                        loaded.AddRange(group);
-                    }
-                    else if (group.Count > 0)
-                    {
-                        navigation.SetReference(owner, group[0]);
-                        loaded.Add(group[0]);
-                    }
+                    navigation.SetReference(owner, group[0]);
+                    loaded.Add(group[0]);
                 }
             }
 
@@ -123,6 +88,67 @@ internal static class JsonColdStoreOwnedLoader
 
             await LoadAsync(store, model, target, loaded, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    // The owned records of many owners in one pass, in the order of their key, grouped by owner key. Ways, in order:
+    // an OwnsOne whose key is the foreign key is read by that key; an item whose key starts with the foreign key is
+    // found by the record names, and only those files are opened; any other is read from all records of the type.
+    // A declared index on the foreign key is not used (EF's key of an owned item starts with it).
+    internal static async Task<Dictionary<object?[], List<object>>> ReadByOwnerAsync(
+        JsonColdStoreEntityRecordStore store,
+        JsonColdStoreEntityDescriptor target,
+        JsonColdStoreOwnedNavigationDescriptor navigation,
+        IReadOnlyList<object?[]> ownerKeys,
+        CancellationToken cancellationToken)
+    {
+        var comparer = new KeyValuesComparer();
+        var groups = new Dictionary<object?[], List<object>>(comparer);
+        var keys = ownerKeys.Where(key => key.All(value => value is not null)).Distinct(comparer).ToList();
+        if (keys.Count == 0)
+            return groups;
+
+        if (!navigation.IsCollection && target.Key.PropertyNames.SequenceEqual(navigation.ForeignKeyPropertyNames))
+        {
+            foreach (var key in keys)
+            {
+                var owned = await store.ReadEntityAsync(
+                        target,
+                        key.Length == 1 ? key[0]! : key,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (owned is not null)
+                    groups[key] = [owned];
+            }
+
+            return groups;
+        }
+
+        var wanted = new HashSet<object?[]>(keys, comparer);
+        var startsWithForeignKey = target.Key.PropertyNames.Take(navigation.ForeignKeyPropertyNames.Count)
+            .SequenceEqual(navigation.ForeignKeyPropertyNames);
+        var texts = startsWithForeignKey
+            ? keys.Select(key => target.Key.CreateRecordIdPrefix(key)).ToHashSet(StringComparer.Ordinal)
+            : null;
+        var source = texts is not null && texts.All(text => !text.Contains('\u001F'))
+            ? store.ScanEntitiesByKeyPrefixAsync(target, texts, navigation.ForeignKeyPropertyNames.Count, cancellationToken)
+            : store.ScanEntitiesAsync(target, cancellationToken);
+        await foreach (var owned in source.ConfigureAwait(false))
+        {
+            var values = navigation.ForeignKeyPropertyNames
+                .Select(name => target.FindProperty(name).GetValue(owned))
+                .ToArray();
+            if (values.Any(value => value is null) || !wanted.Contains(values))
+                continue;
+
+            if (!groups.TryGetValue(values, out var group))
+                groups[values] = group = [];
+            group.Add(owned);
+        }
+
+        foreach (var list in groups.Values)
+            list.Sort((left, right) => CompareKeys(target.Key.GetKeyValues(left), target.Key.GetKeyValues(right)));
+
+        return groups;
     }
 
     // Tracks the owned objects of a newly tracked owner, with their shadow keys, so that a change, a
@@ -184,7 +210,7 @@ internal static class JsonColdStoreOwnedLoader
             .ToArray();
 
     // Values are the same by what EF Core's key comparison says, not by their text (a DateTime's text has no milliseconds).
-    private sealed class KeyValuesComparer : IEqualityComparer<object?[]>
+    internal sealed class KeyValuesComparer : IEqualityComparer<object?[]>
     {
         public bool Equals(object?[]? left, object?[]? right) =>
             left is not null && right is not null && left.Length == right.Length
