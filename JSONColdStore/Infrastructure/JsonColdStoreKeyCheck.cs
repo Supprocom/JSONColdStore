@@ -152,21 +152,6 @@ internal static class JsonColdStoreKeyCheck
         return "the file " + path;
     }
 
-    internal static JsonColdStoreKeyedOperation? FromOperation(JsonColdStoreTransactionalOperation operation) =>
-        operation.KeyValues is null
-            ? null
-            : new JsonColdStoreKeyedOperation(
-                operation.Descriptor,
-                operation.RecordId,
-                operation.KeyValues,
-                operation switch
-                {
-                    JsonColdStoreTransactionalWrite { IsInsert: true } => JsonColdStoreKeyedKind.Insert,
-                    JsonColdStoreTransactionalWrite => JsonColdStoreKeyedKind.Update,
-                    _ => JsonColdStoreKeyedKind.Delete,
-                },
-                operation.Entry);
-
     // Different keys with one record name in the same save, or the same transaction: no I/O.
     // Only the operations from firstOfThisSave on belong to the save being made; the others are named
     // by key alone, because their entries are from earlier saves.
