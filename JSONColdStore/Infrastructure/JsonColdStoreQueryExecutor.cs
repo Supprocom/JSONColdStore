@@ -1991,8 +1991,16 @@ internal sealed record JsonColdStoreQueryPlan(
 
     private static JsonColdStoreQueryPlanBuilder Parse(Expression expression)
     {
-        if (expression is EntityQueryRootExpression root)
+        // FromSql, table functions and temporal queries derive from the root; only the plain root is a table read.
+        if (expression is EntityQueryRootExpression root && root.GetType() == typeof(EntityQueryRootExpression))
             return new JsonColdStoreQueryPlanBuilder(root.EntityType.ClrType);
+
+        if (expression is EntityQueryRootExpression)
+        {
+            throw Unsupported(
+                "SQL queries, table functions and temporal queries are not supported; "
+                + "use LINQ over the DbSet.");
+        }
 
         if (expression is not MethodCallExpression call)
             throw Unsupported("The LINQ query expression is not supported.");
