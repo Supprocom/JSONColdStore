@@ -4,7 +4,10 @@ using System.Linq.Expressions;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using JSONColdStore.Storage;
+using System.Reflection;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
@@ -23,10 +26,13 @@ internal sealed class JsonColdStoreEntityRecordStore
     };
 
     /// <summary>The value as a stored record reads it back: written and read with the options of a record.</summary>
-    internal static object? ReadBack(object value) =>
+    internal static object? ReadBack(object value) => ReadBack(value, value.GetType());
+
+    /// <summary>The value as a record reads it into a property of the given type (a base type reads a derived value as the base).</summary>
+    internal static object? ReadBack(object value, Type readAs) =>
         JsonSerializer.Deserialize(
             JsonSerializer.SerializeToUtf8Bytes(value, value.GetType(), EntityWriteJsonOptions),
-            value.GetType(),
+            readAs,
             EntityReadJsonOptions);
 
     private readonly JsonColdStoreDatabaseSession _session;
@@ -994,21 +1000,46 @@ internal sealed class JsonColdStoreEntityRecordStore
             return false;
 
         var propertyType = index.Properties[0].ClrType;
-        if (!TryConvertRangeOperand(bucketKey, propertyType, out var bucketValue))
+        if (!TryConvertRangeOperand(bucketKey, propertyType, out var bucketValue, exact: false))
             return true;
 
+        var targetType = Nullable.GetUnderlyingType(propertyType) ?? propertyType;
         foreach (var constraint in constraints)
         {
-            if (!TryConvertRangeOperand(constraint.IndexValue, propertyType, out var comparisonValue))
+            if (!TryConvertRangeOperand(constraint.IndexValue, propertyType, out var comparisonValue, exact: true))
                 return true;
 
+            var operatorType = constraint.OperatorType;
+            if (targetType == typeof(DateTime) || targetType == typeof(DateTimeOffset))
+            {
+                // The index text of these types stops at whole seconds, so the bound is cut to them too and
+                // is inclusive; the filter that runs over what is read decides the fractions.
+                comparisonValue = TruncateToSeconds(comparisonValue);
+                operatorType = operatorType switch
+                {
+                    ExpressionType.GreaterThan => ExpressionType.GreaterThanOrEqual,
+                    ExpressionType.LessThan => ExpressionType.LessThanOrEqual,
+                    _ => operatorType,
+                };
+            }
+
             var comparison = bucketValue.CompareTo(comparisonValue);
-            if (!SatisfiesRangeConstraint(comparison, constraint.OperatorType))
+            if (!SatisfiesRangeConstraint(comparison, operatorType))
                 return false;
         }
 
         return true;
     }
+
+    private static IComparable TruncateToSeconds(IComparable value) =>
+        value switch
+        {
+            DateTime dateTime => new DateTime(dateTime.Ticks - dateTime.Ticks % TimeSpan.TicksPerSecond),
+            DateTimeOffset dateTimeOffset => new DateTimeOffset(
+                dateTimeOffset.Ticks - dateTimeOffset.Ticks % TimeSpan.TicksPerSecond,
+                dateTimeOffset.Offset),
+            _ => value,
+        };
 
     private static bool SatisfiesRangeConstraint(int comparison, ExpressionType operatorType) =>
         operatorType switch
@@ -1023,7 +1054,8 @@ internal sealed class JsonColdStoreEntityRecordStore
     private static bool TryConvertRangeOperand(
         object? value,
         Type propertyType,
-        out IComparable comparable)
+        out IComparable comparable,
+        bool exact)
     {
         comparable = default!;
         if (value is null)
@@ -1066,6 +1098,11 @@ internal sealed class JsonColdStoreEntityRecordStore
                 converted = value.GetType() == targetType
                     ? value
                     : Convert.ChangeType(value, targetType, CultureInfo.InvariantCulture);
+
+                // A searched number that the property's type can't hold as it is (2.5 for an int) is not
+                // rounded into a bound: that would drop rows. The caller then reads every bucket.
+                if (exact && value is not string && !JsonColdStoreIndexLookup.RoundTrips(converted, value))
+                    return false;
             }
 
             if (converted is not IComparable convertedComparable)
@@ -1871,36 +1908,80 @@ internal sealed class JsonColdStoreEntityRecordStore
     {
         using var document = JsonDocument.Parse(payload);
         if (document.RootElement.ValueKind != JsonValueKind.Object)
-            return JsonSerializer.Deserialize(payload, descriptor.ClrType, EntityReadJsonOptions);
+        {
+            throw new InvalidDataException(
+                $"The JSONColdStore record for '{descriptor.EntityName}' must be a JSON object.");
+        }
 
         return BuildMappedEntity(document.RootElement, descriptor);
+    }
+
+    // EF makes the instance (constructor binding, init and private setters, backing fields), as it does for
+    // any provider; the JSON only carries single property values. A property that is not in the file keeps
+    // what the class gives it.
+    private static object? BuildEntityThroughEf(
+        JsonElement root,
+        JsonColdStoreEntityDescriptor descriptor)
+    {
+        var entityType = descriptor.EntityType!;
+        var properties = entityType.GetProperties().OrderBy(property => property.GetIndex()).ToArray();
+        var values = new object?[properties.Length];
+        var present = new bool[properties.Length];
+        for (var index = 0; index < properties.Length; index++)
+        {
+            var property = properties[index];
+            if (TryGetJsonProperty(root, property.Name, out var json))
+            {
+                values[index] = ConvertJsonValue(json, property.ClrType, descriptor.EntityName, property.Name);
+                present[index] = true;
+            }
+            else if (property.ClrType.IsValueType && Nullable.GetUnderlyingType(property.ClrType) is null)
+            {
+                values[index] = Activator.CreateInstance(property.ClrType);
+            }
+        }
+
+        var materializationContext = new MaterializationContext(new ValueBuffer(values), descriptor.Context!);
+        if (entityType.ConstructorBinding?.ParameterBindings.Count > 0)
+            return descriptor.Materializer!.GetMaterializer(entityType)(materializationContext);
+
+        var entity = descriptor.Materializer!.GetEmptyMaterializer(entityType)(materializationContext);
+        for (var index = 0; index < properties.Length; index++)
+        {
+            var property = properties[index];
+            if (!present[index] || property.IsShadowProperty())
+                continue;
+
+            switch (property.GetMemberInfo(forMaterialization: true, forSet: true))
+            {
+                case FieldInfo field:
+                    field.SetValue(entity, values[index]);
+                    break;
+                case PropertyInfo clrProperty:
+                    clrProperty.SetValue(entity, values[index]);
+                    break;
+            }
+        }
+
+        return entity;
     }
 
     private static object? BuildMappedEntity(
         JsonElement root,
         JsonColdStoreEntityDescriptor descriptor)
     {
-        var filtered = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(filtered))
+        if (descriptor.Materializer is null || descriptor.EntityType is null || descriptor.Context is null)
         {
-            writer.WriteStartObject();
-            foreach (var property in descriptor.Properties)
-            {
-                if (!TryGetJsonProperty(root, property.Name, out var value))
-                    continue;
-
-                writer.WritePropertyName(property.Name);
-                value.WriteTo(writer);
-            }
-
-            writer.WriteEndObject();
+            throw new InvalidOperationException(
+                $"The JSONColdStore entity '{descriptor.EntityName}' cannot be read: its descriptor was made without a context, "
+                + "and EF makes the instance.");
         }
 
-        var entity = JsonSerializer.Deserialize(filtered.WrittenSpan, descriptor.ClrType, EntityReadJsonOptions);
-        if (entity is not null)
-            CaptureShadowPropertyValues(root, descriptor, entity);
+        var built = BuildEntityThroughEf(root, descriptor);
+        if (built is not null)
+            CaptureShadowPropertyValues(root, descriptor, built);
 
-        return entity;
+        return built;
     }
 
     private static void CaptureShadowPropertyValues(
@@ -1941,7 +2022,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         return false;
     }
 
-    private static object? ConvertJsonValue(
+    internal static object? ConvertJsonValue(
         JsonElement value,
         Type propertyType,
         string entityName,

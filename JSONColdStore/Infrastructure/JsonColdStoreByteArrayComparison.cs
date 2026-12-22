@@ -64,6 +64,20 @@ internal static class JsonColdStoreByteArrayComparison
                     source = node.Object;
                     item = node.Arguments[0];
                 }
+                else if (node.Object is null
+                    && node.Arguments.Count == 3
+                    && node.Method.DeclaringType == typeof(MemoryExtensions)
+                    && node.Arguments[2] is ConstantExpression { Value: null })
+                {
+                    // C# 14 binds array.Contains(x) to the span overload with no comparer when nothing normalized it.
+                    source = node.Arguments[0];
+                    item = node.Arguments[1];
+                    while (source is UnaryExpression { NodeType: ExpressionType.Convert } wrapped
+                        && typeof(IEnumerable<byte[]>).IsAssignableFrom(wrapped.Operand.Type))
+                    {
+                        source = wrapped.Operand;
+                    }
+                }
 
                 if (source is not null
                     && item is not null
