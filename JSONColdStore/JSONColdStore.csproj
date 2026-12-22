@@ -23,6 +23,7 @@ Security: on Linux and macOS, the new folder of a store with an encryption key i
 Fixed: adding a record with a key that is already stored replaced the stored record. Now it fails.
 Fixed: a text key that was too long, or a local date at the edge of its range, could block saving or reading.
 Fixed: opening a store for writing deleted a record of the old layout whose key contains ".tmp-".
+Fixed: EnsureDeleted holds the writer lock until the store's files are gone, and can be done again when it was stopped.
 Fixed: a repair sets aside one damaged record however it is damaged, and moves none when the configured keys don't fit the records. A damaged interrupted save is set aside and no longer stops the store.
 Changed: only one process writes at a time, on Linux and macOS as well. A save that counted but couldn't be put in place yet is logged as a warning.
 Updating: update all programs that share a store together, because earlier versions can't read a converted store. 0.2.2 opens it without another conversion; once 0.2.2 has saved to it, 0.1.3.2 no longer opens it.
