@@ -68,7 +68,7 @@ internal static class JsonColdStoreConverterCheck
             + "in the store's records, indexes, snapshots, backups and quarantine. ");
         text.Append("To protect the values, give the store its own encryption key. "
             + "Use UseEncryptionKey on JsonColdStoreOptionsBuilder. ");
-        text.Append("If the converter protects nothing, allow it on the property with this line:\n  ")
+        text.Append("Once the store has a key, or if the converter protects nothing, allow the converter on the property with this line:\n  ")
             .Append(".HasAnnotation(\"" + AnnotationName + "\", true)");
         return text.ToString();
     }

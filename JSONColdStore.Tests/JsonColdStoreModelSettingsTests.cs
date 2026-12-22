@@ -92,7 +92,7 @@ public sealed class JsonColdStoreModelSettingsTests
             + "in the store's records, indexes, snapshots, backups and quarantine. "
             + "To protect the values, give the store its own encryption key. "
             + "Use UseEncryptionKey on JsonColdStoreOptionsBuilder. "
-            + "If the converter protects nothing, allow it on the property with this line:\n"
+            + "Once the store has a key, or if the converter protects nothing, allow the converter on the property with this line:\n"
             + "  .HasAnnotation(\"JSONColdStore:StoreWithoutConverter\", true)",
             exception.Message);
         Assert.DoesNotContain('\u2014', exception.Message);
