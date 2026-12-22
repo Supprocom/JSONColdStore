@@ -50,7 +50,8 @@ internal sealed class JsonColdStoreEncryptionConversion
     }
 
     /// <summary>
-    /// Before anything is written to a plain store that a key is added to: when an integrity key is configured and
+    /// Before anything is written to a plain store that a key is added to: a store with keyed checksums and no
+    /// integrity key configured is refused, because encrypting it has to check them. When an integrity key is configured and
     /// the store's keyed checksums (in _store.json, _model.json and the records, up to the first one that matches) all
     /// fail to match it, refuse. Otherwise the whole store would end up under two keys that neither opens with a check on read.
     /// </summary>
@@ -58,7 +59,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         JsonColdStoreOptions options,
         CancellationToken cancellationToken)
     {
-        if (options.Encryption is null || options.Integrity.Key is null)
+        if (options.Encryption is null)
             return;
 
         var metadata = await new JsonColdStoreCatalog(options)
@@ -73,13 +74,24 @@ internal sealed class JsonColdStoreEncryptionConversion
         var root = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory);
         foreach (var path in EnumerateCheckedFiles(root))
         {
-            // Only the start of a file that may be a plain record: the magic says whether it is worth reading.
+            // Only the start of a file that may be a plain record: the header says whether it is worth reading.
             await using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
-                var magic = new byte[4];
-                if (await stream.ReadAsync(magic, cancellationToken).ConfigureAwait(false) < 4
-                    || !JsonColdStorePayloadCodec.IsEnvelope(magic))
+                var header = new byte[64];
+                var read = await stream.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!JsonColdStorePayloadCodec.IsEnvelope(header.AsSpan(0, read)))
+                    continue;
+
+                if (options.Integrity.Key is null)
                 {
+                    if (JsonColdStorePayloadCodec.HasKeyedChecksum(header.AsSpan(0, read)))
+                    {
+                        throw new InvalidOperationException(
+                            "This store was written with an integrity key, and none is configured. Nothing was changed. "
+                            + "Configure the store's integrity key, then add the encryption key.");
+                    }
+
                     continue;
                 }
             }

@@ -112,6 +112,40 @@ public sealed class JsonColdStoreAddedKeyTests
     }
 
     [Fact]
+    public async Task AStoreWithKeyedChecksumsIsNotEncryptedWithoutItsIntegrityKey()
+    {
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: true);
+        await BuildPlainStoreAsync(store);
+        var before = ReadAllFiles(store);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => AddAsync(store with { Integrity = null }, withKey: true, 4));
+
+        Assert.Equal(before, ReadAllFiles(store));
+    }
+
+    [Fact]
+    public async Task ARecordWhoseChecksumDoesNotMatchStillReadsAfterTheStoreIsEncrypted()
+    {
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
+        await BuildPlainStoreAsync(store);
+        var record = Directory.GetFiles(Path.Combine(store.Directory, "entities"), "*.jcs", SearchOption.AllDirectories)
+            .Order()
+            .First();
+        var bytes = await File.ReadAllBytesAsync(record);
+        Assert.True(JsonColdStorePayloadCodec.HasChecksum(bytes));
+        // The checksum follows the 20 bytes of the header in an envelope without encryption.
+        bytes[20] ^= 1;
+        await File.WriteAllBytesAsync(record, bytes);
+        Assert.Equal(["MARKER-1", "MARKER-2", "MARKER-3"], await ReadNamesAsync(store, withKey: false));
+
+        await AddAsync(store, withKey: true, 4);
+
+        Assert.Equal(["MARKER-1", "MARKER-2", "MARKER-3", "MARKER-4"], await ReadNamesAsync(store, withKey: true));
+        Assert.Empty(FilesHoldingTheMarker(store));
+    }
+
+    [Fact]
     public async Task WhileAStoreIsBeingEncryptedThereIsNoSecondWriter()
     {
         var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
