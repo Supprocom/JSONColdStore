@@ -5,14 +5,22 @@ namespace JSONColdStore.Infrastructure;
 
 // EF Core answers null for `x.Part.Code` when the owned object `Part` is missing, where compiled C# throws.
 // A member of an owned reference navigation is read as null (a lifted value for a value type) when the
-// object is missing, so that a comparison with it is false, as in EF Core.
+// object is missing, so that a comparison with it is false, as in EF Core. The same holds for a member of a
+// derived type read through a cast of a record that is not of that type.
 internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
 {
     private readonly HashSet<(Type Owner, string Name)> _ownedReferences;
     private readonly HashSet<Expression> _guarded = new(ReferenceEqualityComparer.Instance);
 
-    private JsonColdStoreOwnedNullPropagation(HashSet<(Type Owner, string Name)> ownedReferences) =>
+    private readonly HashSet<Type> _derivedTypes;
+
+    private JsonColdStoreOwnedNullPropagation(
+        HashSet<(Type Owner, string Name)> ownedReferences,
+        HashSet<Type> derivedTypes)
+    {
         _ownedReferences = ownedReferences;
+        _derivedTypes = derivedTypes;
+    }
 
     internal static Expression Rewrite(Expression body, IModel model)
     {
@@ -26,8 +34,24 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
             }
         }
 
-        return references.Count == 0 ? body : new JsonColdStoreOwnedNullPropagation(references).Visit(body);
+        var derived = model.GetEntityTypes()
+            .Where(entityType => entityType.BaseType is not null && !entityType.IsOwned())
+            .Select(entityType => entityType.ClrType)
+            .ToHashSet();
+
+        return references.Count == 0 && derived.Count == 0
+            ? body
+            : new JsonColdStoreOwnedNullPropagation(references, derived).Visit(body);
     }
+
+    private bool IsDowncast(UnaryExpression cast) =>
+        cast.NodeType is ExpressionType.Convert or ExpressionType.TypeAs
+        && _derivedTypes.Contains(cast.Type)
+        && cast.Type.IsSubclassOf(cast.Operand.Type);
+
+    // A value that may be missing, handed to something that needs a value: as in EF Core, that stops the query.
+    private static Expression Restore(Expression value, Type type) =>
+        value.Type != type && Nullable.GetUnderlyingType(value.Type) == type ? Expression.Convert(value, type) : value;
 
     private bool IsOwnedReference(Expression? expression) =>
         expression is MemberExpression { Expression: { } owner } member
@@ -62,6 +86,18 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
 
     protected override Expression VisitMember(MemberExpression node)
     {
+        if (node.Expression is UnaryExpression cast && IsDowncast(cast))
+        {
+            var operand = Visit(cast.Operand)!;
+            // A member the uncast type has too is the record's own value, whatever the record's type.
+            if (node.Member.DeclaringType!.IsAssignableFrom(cast.Operand.Type))
+                return node.Update(operand);
+
+            var typed = Expression.TypeAs(operand, cast.Type);
+            _guarded.Add(typed);
+            return Guard(typed, variable => Expression.MakeMemberAccess(variable, node.Member));
+        }
+
         if (IsOwnedReference(node.Expression))
         {
             var owner = Visit(node.Expression)!;
@@ -107,6 +143,9 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
             }
         }
 
+        if (target is not null)
+            target = Restore(target, node.Object!.Type);
+
         if (target is not null && !target.Type.IsValueType && MayBeMissing(target))
             return Guard(target, variable => Expression.Call(variable, node.Method, arguments!));
 
@@ -115,9 +154,22 @@ internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
             : Expression.Call(target, node.Method, arguments!);
     }
 
+    protected override Expression VisitNew(NewExpression node) =>
+        node.Update(node.Arguments.Select(argument => Restore(Visit(argument)!, argument.Type)).ToArray());
+
+    protected override MemberAssignment VisitMemberAssignment(MemberAssignment node) =>
+        node.Update(Restore(Visit(node.Expression)!, node.Expression.Type));
+
     protected override Expression VisitUnary(UnaryExpression node)
     {
         var operand = Visit(node.Operand)!;
+        if (node.NodeType == ExpressionType.TypeAs && IsDowncast(node))
+        {
+            var typed = Expression.TypeAs(operand, node.Type);
+            _guarded.Add(typed);
+            return typed;
+        }
+
         if (operand.Type == node.Operand.Type)
             return node.Update(operand);
 

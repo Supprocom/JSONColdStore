@@ -490,14 +490,6 @@ internal static class JsonColdStoreQueryExecutor
         var updateBatch = transaction is not null ? transaction.Batch.Clone() : new JsonColdStoreJournalBatch();
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, updateBatch);
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
-        if (entityDescriptor.DerivedEntityNames.Count > 0)
-        {
-            throw Unsupported(
-                $"ExecuteUpdate on '{typeof(TEntity).Name}', a type that has derived types, is not supported yet: "
-                + "it would not reach the records of the derived types. Run it on each derived type, "
-                + "or update the entities and call SaveChanges.");
-        }
-
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         var candidates = await ReadCandidatesAsync<TEntity>(
                 options,
@@ -532,24 +524,36 @@ internal static class JsonColdStoreQueryExecutor
                 apply(entity);
         }
 
-        var updatedRecordIds = matched
-            .Select(entity => entityDescriptor.CreateRecordIdFromEntity(entity))
-            .ToHashSet(StringComparer.Ordinal);
+        // A record is named, checked and written under its own type, which may be derived from the queried one.
+        var updates = matched
+            .Select(entity =>
+            {
+                var descriptor = modelDescriptor.FindEntity(entity.GetType());
+                return (Entity: entity, Descriptor: descriptor, RecordId: descriptor.CreateRecordIdFromEntity(entity));
+            })
+            .ToList();
+        var updatedRecordIds = updates
+            .GroupBy(update => update.Descriptor.EntityName, StringComparer.Ordinal)
+            .ToDictionary(
+                group => group.Key,
+                group => group.Select(update => update.RecordId).ToHashSet(StringComparer.Ordinal),
+                StringComparer.Ordinal);
+        // The values the updated records hold now do not count, in whichever type of the hierarchy they are.
+        entityStore.PendingDeletedRecordIds = updatedRecordIds;
         await ValidateExecuteUpdateUniqueIndexesAsync(
                 entityStore,
-                entityDescriptor,
-                matched,
+                updates,
                 updatedRecordIds,
                 cancellationToken)
             .ConfigureAwait(false);
 
-        foreach (var entity in matched)
+        foreach (var update in updates)
         {
             cancellationToken.ThrowIfCancellationRequested();
             await entityStore.WriteEntityAsync(
-                    entity,
-                    entityDescriptor,
-                    updatedRecordIds,
+                    update.Entity,
+                    update.Descriptor,
+                    updatedRecordIds[update.Descriptor.EntityName],
                     cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -1468,43 +1472,42 @@ internal static class JsonColdStoreQueryExecutor
 
     private static async Task ValidateExecuteUpdateUniqueIndexesAsync<TEntity>(
         JsonColdStoreEntityRecordStore entityStore,
-        JsonColdStoreEntityDescriptor descriptor,
-        IReadOnlyList<TEntity> entities,
-        IReadOnlySet<string> updatedRecordIds,
+        IReadOnlyList<(TEntity Entity, JsonColdStoreEntityDescriptor Descriptor, string RecordId)> updates,
+        IReadOnlyDictionary<string, HashSet<string>> updatedRecordIds,
         CancellationToken cancellationToken)
         where TEntity : class
     {
-        var pendingUniqueKeys = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var entity in entities)
+        var pendingUniqueKeys = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
+        foreach (var (entity, descriptor, recordId) in updates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var recordId = descriptor.CreateRecordIdFromEntity(entity);
             foreach (var index in descriptor.Indexes.Where(index => index.IsUnique))
             {
+                // As in SaveChanges: an index declared on a base type holds over the types below it.
                 var pendingKey = string.Join(
                     '\u001F',
-                    descriptor.EntityName,
+                    index.DeclaringEntityName,
                     index.StorageName,
                     index.CreateIndexKeyFromEntity(entity));
-                if (pendingUniqueKeys.TryGetValue(pendingKey, out var existingRecordId)
-                    && !string.Equals(existingRecordId, recordId, StringComparison.Ordinal))
+                var record = (descriptor.EntityName, recordId);
+                if (pendingUniqueKeys.TryGetValue(pendingKey, out var existing) && existing != record)
                 {
                     throw new InvalidOperationException(
                         $"The JSONColdStore unique index '{index.StorageName}' for entity "
                         + $"'{descriptor.EntityName}' contains a duplicate value inside the current ExecuteUpdate batch.");
                 }
 
-                pendingUniqueKeys[pendingKey] = recordId;
+                pendingUniqueKeys[pendingKey] = record;
             }
         }
 
-        foreach (var entity in entities)
+        foreach (var (entity, descriptor, _) in updates)
         {
             cancellationToken.ThrowIfCancellationRequested();
             await entityStore.ValidateUniqueIndexesAsync(
                     entity,
                     descriptor,
-                    updatedRecordIds,
+                    updatedRecordIds[descriptor.EntityName],
                     cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -2536,6 +2539,22 @@ internal sealed record JsonColdStoreQueryPlan(
                 throw Unsupported(
                     "AsSingleQuery is not supported for JSONColdStore Include materialization; use AsSplitQuery.");
 
+            case nameof(Queryable.OfType):
+            {
+                var builder = Parse(call.Arguments[0]);
+                var type = call.Method.GetGenericArguments()[0];
+                if (builder.Projection is not null || builder.Skip is not null || builder.Take is not null)
+                    throw Unsupported("OfType after projection or paging is not supported.");
+                if (type.IsAssignableFrom(builder.EntityType))
+                    return builder;
+                if (!builder.EntityType.IsAssignableFrom(type))
+                    throw Unsupported("OfType is only supported with a type derived from the queried one.");
+
+                // From here on the query is one over that type: only its folder and those below it are read.
+                builder.NarrowTo(type);
+                return builder;
+            }
+
             case nameof(Queryable.Where):
             {
                 var builder = Parse(call.Arguments[0]);
@@ -2960,7 +2979,28 @@ internal sealed record JsonColdStoreQueryPlan(
 
 internal sealed class JsonColdStoreQueryPlanBuilder(Type entityType)
 {
-    internal Type EntityType { get; } = entityType;
+    internal Type EntityType { get; private set; } = entityType;
+
+    // OfType: the filters and orderings written before it now run over the derived type.
+    internal void NarrowTo(Type derivedType)
+    {
+        EntityType = derivedType;
+        for (var index = 0; index < Filters.Count; index++)
+            Filters[index] = Rebind(Filters[index], derivedType);
+        for (var index = 0; index < Orderings.Count; index++)
+            Orderings[index] = Orderings[index] with { KeySelector = Rebind(Orderings[index].KeySelector, derivedType) };
+    }
+
+    private static LambdaExpression Rebind(LambdaExpression lambda, Type type)
+    {
+        var parameter = Expression.Parameter(type, lambda.Parameters[0].Name);
+        return Expression.Lambda(new Replacer(lambda.Parameters[0], parameter).Visit(lambda.Body), parameter);
+    }
+
+    private sealed class Replacer(ParameterExpression from, ParameterExpression to) : ExpressionVisitor
+    {
+        protected override Expression VisitParameter(ParameterExpression node) => node == from ? to : node;
+    }
 
     internal List<LambdaExpression> Filters { get; } = [];
 

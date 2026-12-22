@@ -213,14 +213,33 @@ public sealed class JsonColdStoreInheritanceTests
     }
 
     [Theory, MemberData(nameof(Modes))]
-    public void ExecuteUpdateOnATypeWithDerivedTypesStopsAndOnALeafWorks(bool encrypted)
+    public void ExecuteUpdateOnABaseTypeWritesEveryRecordAsItsOwnType(bool encrypted)
     {
         using var context = Seeded(encrypted);
-        var exception = Assert.Throws<NotSupportedException>(
-            () => context.Animals.Where(a => a.Name == "tom").ExecuteUpdate(s => s.SetProperty(a => a.Name, "tim")));
-        Assert.Contains("derived types", exception.Message);
-        Assert.Equal(1, context.Set<Cat>().Where(a => a.Name == "tom").ExecuteUpdate(s => s.SetProperty(a => a.Name, "tim")));
-        Assert.Equal("tim", context.Set<Cat>().AsNoTracking().Single().Name);
+        var directory = context.Directory;
+        Assert.Equal(1, context.Animals.Where(a => a.Name == "tom").ExecuteUpdate(s => s.SetProperty(a => a.Name, "tim")));
+        Assert.Equal(3, context.Animals.Where(a => a.Name != "").ExecuteUpdate(s => s.SetProperty(a => a.Name, a => a.Name + "!")));
+
+        using var after = Open(directory, encrypted);
+        Assert.Equal(["c:Cat=tim!", "d:Dog=rex!", "p:Puppy=bit!"], after.Animals.OrderBy(a => a.Id).ToList().Select(a => Describe(a) + "=" + a.Name).ToArray());
+        Assert.Equal(9, after.Set<Cat>().Single().Lives);
+        Assert.Equal("ball", after.Set<Puppy>().Single().Toy);
+        Assert.Equal(3, after.Animals.Count());
+    }
+
+    [Theory, MemberData(nameof(Modes))]
+    public void ExecuteUpdateKeepsAUniqueValueUniqueOverAllTypes(bool encrypted)
+    {
+        using var context = Seeded(encrypted);
+        var directory = context.Directory;
+        // A value that a record of another type holds, and one value for records of two types.
+        Assert.Throws<InvalidOperationException>(
+            () => context.Set<Cat>().Where(a => a.Name == "tom").ExecuteUpdate(s => s.SetProperty(a => a.Name, "rex")));
+        Assert.Throws<InvalidOperationException>(
+            () => context.Animals.Where(a => a.Name != "bit").ExecuteUpdate(s => s.SetProperty(a => a.Name, "one")));
+
+        using var after = Open(directory, encrypted);
+        Assert.Equal(["bit", "rex", "tom"], after.Animals.ToList().Select(a => a.Name).OrderBy(x => x).ToArray());
     }
 
     [Theory, MemberData(nameof(Modes))]
@@ -318,7 +337,7 @@ public sealed class JsonColdStoreInheritanceTests
         Assert.Contains("+Cat'", invalid.Message);
     }
 
-    // Not built for 0.2.1: each of these gives the right answer or stops with a message, never rows missing without an error.
+    // Never rows missing without an error (JsonColdStoreHierarchyQueryTests compares the answers themselves).
     [Theory, MemberData(nameof(Modes))]
     public void OfTypeIsAndCastsGiveTheRightAnswerOrStop(bool encrypted)
     {
