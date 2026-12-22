@@ -78,32 +78,66 @@ internal sealed class JsonColdStoreDatabase : IDatabase
     private static NotSupportedException Unsupported(string message) =>
         new("JSONColdStore EF provider support is incomplete: " + message);
 
+    /// <summary>
+    /// Saves the seed rows of the model in one journal entry that also removes the pending-seed marker,
+    /// so a kill leaves all of the rows and no marker, or none of the rows and the marker.
+    /// </summary>
+    internal Task<int> SaveSeedAsync(
+        IList<IUpdateEntry> entries,
+        IModel model,
+        string[] markerPath,
+        JsonColdStoreDatabaseLock writerLock,
+        CancellationToken cancellationToken) =>
+        SaveChangesInternalAsync(entries, cancellationToken, model, markerPath, writerLock);
+
     private async Task<int> SaveChangesInternalAsync(
         IList<IUpdateEntry> entries,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IModel? model = null,
+        string[]? deleteWithSave = null,
+        JsonColdStoreDatabaseLock? heldWriterLock = null)
     {
-        if (entries.Count == 0)
+        if (entries.Count == 0 && deleteWithSave is null)
             return 0;
 
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(entries[0].Context.Model);
-        if (_transactionManager.CurrentJsonColdStoreTransaction is not null)
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(model ?? entries[0].Context.Model);
+        if (deleteWithSave is null && _transactionManager.CurrentJsonColdStoreTransaction is not null)
         {
             var batch = CreateTransactionalSaveBatch(entries, entries[0].Context.Model, modelDescriptor);
             _transactionManager.EnqueueSaveBatch(batch);
             return batch.Operations.Count;
         }
 
-        await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
-            _options,
-            acquireWriterLock: true,
-            cancellationToken,
-            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor),
-            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger));
+        var legacyFolders = JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor);
+        await using var session = heldWriterLock is null
+            ? await JsonColdStoreDatabaseSession.OpenAsync(
+                _options,
+                acquireWriterLock: true,
+                cancellationToken,
+                legacyFolders: legacyFolders,
+                onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger))
+            : await JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(
+                _options,
+                heldWriterLock,
+                cancellationToken,
+                legacyFolders: legacyFolders,
+                onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger));
         JsonColdStoreWriterOpenLog.Report(session, _logger);
-        var entityStore = new JsonColdStoreEntityRecordStore(
-            session,
-            modelDescriptor,
-            new JsonColdStoreJournalBatch());
+        var journalBatch = new JsonColdStoreJournalBatch();
+        var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, journalBatch);
+        if (deleteWithSave is not null)
+        {
+            // A seed row whose key is already stored (the app saved it itself after a stopped creation) stays
+            // as it is; only the missing rows are written.
+            entries = [.. entries.Where(entry =>
+            {
+                var descriptor = modelDescriptor.FindEntity(entry.EntityType);
+                return !entityStore.RecordExists(
+                    descriptor,
+                    descriptor.CreateRecordIdFromEntity(entry.ToEntityEntry().Entity, entry));
+            })];
+        }
+
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
         // Keys that may share a record name: refused before anything is written.
         var keyedOperations = JsonColdStoreKeyCheck.Collect(entries, modelDescriptor);
@@ -153,6 +187,9 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                     break;
             }
         }
+
+        if (deleteWithSave is not null)
+            journalBatch.Delete(deleteWithSave);
 
         await entityStore.CommitAsync(cancellationToken);
         JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
