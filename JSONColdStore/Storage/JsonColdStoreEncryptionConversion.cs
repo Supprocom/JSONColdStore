@@ -693,8 +693,9 @@ internal sealed class JsonColdStoreEncryptionConversion
             if (JsonColdStoreOldLayout.IsStoreFolder(name) || !_legacyFolders.Contains(name))
                 continue;
 
+            // Passed over, its records would stay plain.
             if (IsLink(directory))
-                continue;
+                throw JsonColdStoreLegacyRecordStore.LinkedFolder(_options.DatabaseDirectory, directory);
 
             foreach (var child in Directory.EnumerateDirectories(directory).Order(StringComparer.Ordinal).ToArray())
             {

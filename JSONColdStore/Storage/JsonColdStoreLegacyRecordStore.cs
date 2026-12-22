@@ -667,13 +667,12 @@ internal sealed class JsonColdStoreLegacyRecordStore
             descriptor.EntityName,
             SharedRowsFileName);
 
-    private static bool LegacyDirectoryExistsAndIsSafe(string directory)
+    private bool LegacyDirectoryExistsAndIsSafe(string directory)
     {
+        FileAttributes attributes;
         try
         {
-            var attributes = File.GetAttributes(directory);
-            return (attributes & FileAttributes.Directory) != 0
-                && (attributes & FileAttributes.ReparsePoint) == 0;
+            attributes = File.GetAttributes(directory);
         }
         catch (FileNotFoundException)
         {
@@ -691,6 +690,22 @@ internal sealed class JsonColdStoreLegacyRecordStore
         {
             return false;
         }
+
+        // A link is an error, since a result without what it leads to would be short with nobody knowing.
+        if ((attributes & FileAttributes.ReparsePoint) != 0)
+            throw LinkedFolder(_options.DatabaseDirectory, directory);
+
+        return (attributes & FileAttributes.Directory) != 0;
+    }
+
+    /// <summary>The error for a folder of the old layout that is a link; it names the folder inside the store.</summary>
+    internal static JsonColdStoreUnsafePathException LinkedFolder(string databaseDirectory, string folder)
+    {
+        var name = Path.GetRelativePath(JsonColdStorePathValidator.GetSafeChildPath(databaseDirectory), folder)
+            .Replace(Path.DirectorySeparatorChar, '/');
+        return new JsonColdStoreUnsafePathException(
+            $"The folder '{name}' in the JSONColdStore store is a link, and links aren't followed. "
+            + "Put the folder itself there.");
     }
 
     private static void ThrowIfExistingLegacyDirectoryIsReparsePoint(
