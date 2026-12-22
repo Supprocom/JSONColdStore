@@ -237,7 +237,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         {
             Integrity = storeOptions.Integrity with
             {
-                VerifyOnRead = storeOptions.Integrity.EnableChecksums,
+                // Repair checks the checksums itself; the index rebuild after it must read records that carry none.
+                VerifyOnRead = false,
             },
         };
 
@@ -253,14 +254,16 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             session,
             JsonColdStoreModelDescriptor.Create(context.Model));
         var result = await session.Records.RepairAllRecordsAsync(cancellationToken);
-        var rebuiltIndexRecordCount = result.QuarantinedRecords > 0
-            ? await entityStore.RebuildIndexesAsync(cancellationToken)
-            : 0;
+        var rebuiltIndexRecordCount = await entityStore.RebuildIndexesAsync(cancellationToken);
 
         return new JsonColdStoreRepairResult(
             result.VerifiedRecords,
             result.QuarantinedRecords,
-            rebuiltIndexRecordCount);
+            rebuiltIndexRecordCount)
+        {
+            QuarantinedFiles = result.MovedFiles,
+            RecordsWithoutChecksum = result.WithoutChecksum,
+        };
     }
 
     /// <summary>

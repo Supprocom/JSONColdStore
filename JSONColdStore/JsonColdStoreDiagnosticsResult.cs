@@ -83,8 +83,14 @@ public sealed record JsonColdStoreDiagnosticsResult
     /// <summary>Number of staged write payload files.</summary>
     public int StagedWriteCount { get; init; }
 
-    /// <summary>Number of quarantined record files.</summary>
+    /// <summary>Number of quarantined record files, in <c>_quarantine/records</c> and <c>_quarantine/kept</c>.</summary>
     public int QuarantineFileCount { get; init; }
+
+    /// <summary>Total size in bytes of the quarantined record files.</summary>
+    public long QuarantineBytes { get; init; }
+
+    /// <summary>Last-write time of the oldest quarantined record file, or null when there is none.</summary>
+    public DateTimeOffset? OldestQuarantineAt { get; init; }
 
     /// <summary>Number of snapshot directories.</summary>
     public int SnapshotCount { get; init; }

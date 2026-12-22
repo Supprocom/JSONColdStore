@@ -31,15 +31,61 @@ internal sealed class JsonColdStoreCatalog
         if (StoreFileExists(storeFile))
             return await LoadAndValidateAsync(cancellationToken);
 
+        // A lost _store.json of a store that was encrypted: without the key nothing is written, not even a new plain
+        // _store.json that would make the right key fail afterwards.
+        var wasEncrypted = FilesAreEncrypted();
+        if (wasEncrypted && _options.Encryption is null)
+        {
+            throw new InvalidOperationException(
+                "This JSONColdStore database is encrypted and requires a configured encryption key.");
+        }
+
         var metadata = JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
 
         // A key with files already in the folder (a lost _store.json, or the old layout): they were not
         // written with this key, so the store starts out with the conversion still to do.
-        if (metadata.Policy.EncryptionEnabled && FolderHoldsFilesBesidesLocks())
+        if (metadata.Policy.EncryptionEnabled && !wasEncrypted && FolderHoldsFilesBesidesLocks())
             metadata = metadata with { EncryptionPending = true };
 
         await WriteMetadataAsync(metadata, cancellationToken);
         return metadata;
+    }
+
+    /// <summary>Whether <c>_model.json</c>, or without it the first record file, is an encrypted envelope.</summary>
+    private bool FilesAreEncrypted()
+    {
+        var modelFile = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "_model.json");
+        if (File.Exists(modelFile))
+            return StartsWithEncryptedEnvelope(modelFile);
+
+        var entities = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "entities");
+        if (!Directory.Exists(entities))
+            return false;
+
+        foreach (var entity in Directory.EnumerateDirectories(entities).Order(StringComparer.Ordinal))
+        {
+            var records = Path.Combine(entity, "records");
+            if (!Directory.Exists(records))
+                continue;
+
+            var first = Directory.EnumerateFiles(records)
+                .Where(JsonColdStoreRecordFiles.IsRecordFileName)
+                .Order(StringComparer.Ordinal)
+                .FirstOrDefault();
+            if (first is not null)
+                return StartsWithEncryptedEnvelope(first);
+        }
+
+        return false;
+    }
+
+    private static bool StartsWithEncryptedEnvelope(string path)
+    {
+        JsonColdStoreFileGuard.ThrowIfReparsePoint(path, "The JSONColdStore file cannot be a reparse point.");
+        var header = new byte[64];
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var read = stream.Read(header, 0, header.Length);
+        return JsonColdStorePayloadCodec.IsEncryptedEnvelope(header.AsSpan(0, read));
     }
 
     private bool FolderHoldsFilesBesidesLocks() =>

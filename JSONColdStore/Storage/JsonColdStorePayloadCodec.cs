@@ -34,6 +34,12 @@ internal static class JsonColdStorePayloadCodec
         && IsEnvelope(encoded)
         && (encoded[5] & ChecksumFlag) != 0;
 
+    /// <summary>Whether the bytes are an envelope whose header says its checksum was made with an integrity key.</summary>
+    internal static bool HasKeyedChecksum(ReadOnlySpan<byte> encoded) =>
+        encoded.Length >= HeaderLength
+        && IsEnvelope(encoded)
+        && (encoded[5] & KeyedIntegrityFlag) != 0;
+
     /// <summary>Whether the bytes are an envelope whose header says the payload is encrypted.</summary>
     internal static bool IsEncryptedEnvelope(ReadOnlySpan<byte> encoded) =>
         encoded.Length >= HeaderLength
@@ -112,7 +118,7 @@ internal static class JsonColdStorePayloadCodec
                 ? ComputeRequiredIntegrityTag(payload, options.Integrity.Key)
                 : SHA256.HashData(payload);
             if (!CryptographicOperations.FixedTimeEquals(actualChecksum, envelope.Checksum.Span))
-                throw new InvalidDataException("The payload checksum is invalid.");
+                throw ChecksumMismatch(envelope.HasKeyedIntegrity);
         }
 
         if (envelope.Encrypted)
@@ -191,6 +197,26 @@ internal static class JsonColdStorePayloadCodec
         {
             CryptographicOperations.ZeroMemory(keyBytes);
         }
+    }
+
+    private const string ChecksumMismatchKey = "JSONColdStore.ChecksumMismatchKeyed";
+
+    private static InvalidDataException ChecksumMismatch(bool keyed)
+    {
+        var exception = new InvalidDataException("The payload checksum is invalid.");
+        exception.Data[ChecksumMismatchKey] = keyed;
+        return exception;
+    }
+
+    /// <summary>Whether the exception is a stored checksum that does not match; <paramref name="keyed"/> says what the header claimed.</summary>
+    internal static bool IsChecksumMismatch(InvalidDataException exception, out bool keyed)
+    {
+        keyed = false;
+        if (exception.Data[ChecksumMismatchKey] is not bool value)
+            return false;
+
+        keyed = value;
+        return true;
     }
 
     private static byte[] ComputeIntegrityTag(
