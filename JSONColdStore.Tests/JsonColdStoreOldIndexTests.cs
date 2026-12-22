@@ -339,7 +339,8 @@ public sealed class JsonColdStoreOldIndexTests
     [Fact]
     public async Task WhenNoRecordOfAnyTypeCanBeReadTheIndexFilesAreGoneAndTheSaveSaysWhichRecordIsBroken()
     {
-        var directory = await OldStoreAsync(dropIndexEntry: false);
+        // Every type of the model has records: a type without any gets an empty index, which stays.
+        var directory = await OldStoreAsync(dropIndexEntry: false, withFragile: true);
         foreach (var record in Directory.GetFiles(Path.Combine(directory, "entities"), "*.json", SearchOption.AllDirectories)
                      .Where(file => Path.GetFileName(Path.GetDirectoryName(file)) == "records"))
         {
@@ -407,12 +408,10 @@ public sealed class JsonColdStoreOldIndexTests
         // The old index has i4 under another value than the other items.
         await new JsonColdStoreIndexStore(Options(directory, key), encrypted)
             .UpsertAsync(EntityName(typeof(Item)), "Tag", "x", "i4");
-        var record = Path.Combine(
-            directory,
-            "entities",
-            JsonColdStoreNameEncoder.EncodePathSegment(EntityName(typeof(Item))),
-            "records",
-            "i4.json");
+        // An encrypted store names its record files .jcs.
+        var record = Assert.Single(Directory.GetFiles(
+            Path.Combine(directory, "entities", JsonColdStoreNameEncoder.EncodePathSegment(EntityName(typeof(Item))), "records"),
+            "i4.*"));
         var bytes = await File.ReadAllBytesAsync(record);
         bytes[^1] ^= 0xFF;
         await File.WriteAllBytesAsync(record, bytes);
