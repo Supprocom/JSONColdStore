@@ -124,7 +124,7 @@ public sealed class JsonColdStoreJournalTests
 
         var options = OptionsFor(root);
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
-        var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context.Model));
+        var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context));
         var entityName = EntityName(context.Model, typeof(JournalAccount));
         var bytes = await File.ReadAllBytesAsync(RecordPath(root, typeof(JournalAccount), "1"));
 
@@ -470,7 +470,7 @@ public sealed class JsonColdStoreJournalTests
         var batch = new JsonColdStoreJournalBatch();
         var store = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(model),
+            JsonColdStoreTestModels.Descriptor(model),
             batch);
         await changes(store);
         return await session.Records.Journal.StageAsync(batch);
@@ -511,7 +511,7 @@ public sealed class JsonColdStoreJournalTests
     }
 
     private static string EntityName(IModel model, Type type) =>
-        JsonColdStoreModelDescriptor.Create(model).FindEntity(type).EntityName;
+        JsonColdStoreTestModels.Descriptor(model).FindEntity(type).EntityName;
 
     private static string EntitySegment(Type type)
     {
@@ -551,7 +551,7 @@ public sealed class JsonColdStoreJournalTests
     private static async Task AssertIndexesMatchRecordsAsync(string root)
     {
         using var context = NewContext(root);
-        var descriptors = JsonColdStoreModelDescriptor.Create(context.Model);
+        var descriptors = JsonColdStoreModelDescriptor.Create(context);
         var indexStore = new JsonColdStoreIndexStore(OptionsFor(root), protectDocuments: false);
         foreach (var type in new[] { typeof(JournalAccount), typeof(JournalNote) })
         {
