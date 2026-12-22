@@ -47,7 +47,7 @@ public sealed class JsonColdStoreQueryGuardTests
         using var db = Seeded(directory.Path);
         var secret = "Ann-secret-name";
 
-        var ex = Assert.Throws<NotSupportedException>(() => db.Customers.ExecuteUpdate(
+        var ex = Assert.Throws<NotSupportedException>(() => db.Customers.Where(c => c.Score >= 0).ExecuteUpdate(
             s => s.SetProperty(c => c.Score, c => c.Name == secret ? c.Orders.Count : 424242)));
 
         Assert.Contains("GuardCustomer.Orders'", ex.Message);
