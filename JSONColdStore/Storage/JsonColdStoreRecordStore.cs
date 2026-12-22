@@ -732,14 +732,15 @@ internal sealed class JsonColdStoreRecordStore
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            // A file that can't be read just now says nothing about the save: the save stays pending.
+            var manifestBytes = await ExecuteReplayAsync(
+                token => JsonColdStoreFileReader.ReadAllBytesAsync(_options, manifestPath, token),
+                cancellationToken);
             // Set for every save that isn't one of the journal.
             JsonColdStoreWriteManifest manifest = null!;
             JsonColdStoreJournalManifest? journal = null;
             try
             {
-                var manifestBytes = await ExecuteReplayAsync(
-                    token => JsonColdStoreFileReader.ReadAllBytesAsync(_options, manifestPath, token),
-                    cancellationToken);
                 var json = DecodeManifest(manifestBytes, PlaceOf(manifestPath));
                 // Only a store with a key has saves of the journal.
                 if (_options.Encryption is not null || _options.Integrity.Key is not null)

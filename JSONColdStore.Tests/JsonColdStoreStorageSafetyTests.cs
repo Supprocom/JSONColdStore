@@ -173,6 +173,28 @@ public sealed class JsonColdStoreStorageSafetyTests
         Assert.Contains("damaged", string.Concat(Files(store, "_events").Select(path => File.ReadAllText(path))));
     }
 
+    [Fact]
+    public async Task APendingSaveThatCannotBeReadJustNowStaysPending()
+    {
+        var store = NewStore();
+        await AddAsync(store, new Account { Id = "a", Email = "first" });
+        var manifest = JsonColdStoreWriteManifest.CreateDelete(
+            Path.GetRelativePath(store.Directory, RecordFiles(store).Single()).Split(Path.DirectorySeparatorChar));
+        await WritePendingAsync(store, manifest);
+        var pending = Files(store, "_transactions/pending").Single();
+
+        using (new FileStream(pending, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            await Assert.ThrowsAnyAsync<IOException>(
+                () => AddAsync(store, new Account { Id = "b", Email = "second" }));
+        }
+
+        Assert.True(File.Exists(pending));
+        Assert.Empty(Files(store, "_transactions/failed"));
+        await AddAsync(store, new Account { Id = "b", Email = "second" });
+        Assert.Equal(["b:second"], await ReadAccountsAsync(store));
+    }
+
     // ----- links ---------------------------------------------------------------------------------
 
     [Theory]
