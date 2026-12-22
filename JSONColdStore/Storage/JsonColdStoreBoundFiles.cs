@@ -119,7 +119,23 @@ internal static class JsonColdStoreHeads
         var path = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, segments);
         var bytes = ReadIfExists(path);
         var expected = Load(options).Files.GetValueOrDefault(string.Join('/', segments));
-        return string.Equals(Hash(bytes), expected, StringComparison.Ordinal) ? bytes : throw Changed(options, path);
+        if (string.Equals(Hash(bytes), expected, StringComparison.Ordinal))
+            return bytes;
+
+        // Where encryption is required, a plain file in the document's place is reported as that. The counter file
+        // is always plain.
+        if (bytes is not null && !segments.SequenceEqual(JsonColdStoreCounters.Segments))
+        {
+            var kind = segments[^1] switch
+            {
+                "_model.json" => "model catalog",
+                "hashes.json" => "hash",
+                _ => "index",
+            };
+            JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, options, kind, path);
+        }
+
+        throw Changed(options, path);
     }
 
     /// <summary>

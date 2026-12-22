@@ -329,7 +329,7 @@ internal sealed record JsonColdStoreEntityDescriptor(
         return Key.CreateRecordIdFromEntity(entity, updateEntry);
     }
 
-    internal IReadOnlyDictionary<string, object?> CreateRecordPayload(
+    internal Dictionary<string, object?> CreateRecordPayload(
         object entity,
         IUpdateEntry? updateEntry = null)
     {

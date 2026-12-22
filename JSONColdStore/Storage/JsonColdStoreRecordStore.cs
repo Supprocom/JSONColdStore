@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -12,6 +13,9 @@ internal sealed class JsonColdStoreRecordStore
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         WriteIndented = true,
     };
+
+    private static readonly TimeSpan QuietTime = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan LongestWaitForQuiet = TimeSpan.FromSeconds(10);
 
     private readonly JsonColdStoreOptions _options;
     private readonly JsonColdStoreOptions _writeOptions;
@@ -56,7 +60,16 @@ internal sealed class JsonColdStoreRecordStore
         JsonColdStoreJournalBatch batch,
         string entityName,
         string recordId,
-        ReadOnlyMemory<byte> utf8Json)
+        ReadOnlyMemory<byte> utf8Json) =>
+        StageRecordWrite(batch, entityName, recordId, utf8Json, out _);
+
+    /// <summary>The same, and the size and time the record file will have.</summary>
+    internal string StageRecordWrite(
+        JsonColdStoreJournalBatch batch,
+        string entityName,
+        string recordId,
+        ReadOnlyMemory<byte> utf8Json,
+        out JsonColdStoreFileStamp stamp)
     {
         ArgumentNullException.ThrowIfNull(batch);
         RequireStorageMutations();
@@ -66,7 +79,12 @@ internal sealed class JsonColdStoreRecordStore
         var payload = envelope
             ? JsonColdStorePayloadCodec.Encode(utf8Json.Span, _writeOptions, JsonColdStoreFilePath.Of(recordPath))
             : JsonColdStorePlainRecord.Format(utf8Json.Span);
-        batch.Stage(recordPath, payload);
+        // The time is set, not left to the file system, so that the stamp can be staged with the record. Whole
+        // microseconds: what common file systems keep. Where less is kept, the content hash shows it is unchanged.
+        var now = DateTime.UtcNow;
+        var written = new DateTime(now.Ticks - now.Ticks % TimeSpan.TicksPerMicrosecond, DateTimeKind.Utc);
+        stamp = new JsonColdStoreFileStamp(payload.Length, written.Ticks);
+        batch.Stage(recordPath, payload, written);
         StageSiblingDeletes(batch, recordPath);
         return JsonColdStoreHashStore.ComputeHash(payload);
     }
@@ -262,7 +280,97 @@ internal sealed class JsonColdStoreRecordStore
                     recordPath,
                     cancellationToken));
 
-        return DecodeRecordFile(recordId, activeRecordPath, payload, _options);
+        return await DecodeSettledAsync(recordId, activeRecordPath, payload, _options, staged is null, cancellationToken);
+    }
+
+    /// <summary>Reads the record file at a path as it is on disk.</summary>
+    internal async Task<JsonColdStoreRecord> ReadFileAsync(
+        string recordId,
+        string path,
+        CancellationToken cancellationToken)
+    {
+        var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
+        return await DecodeSettledAsync(recordId, path, payload, _options, fromDisk: true, cancellationToken);
+    }
+
+    // An editor may save in several steps. A plain file that can't be read and changed a moment ago is read again
+    // until it has been quiet for that long; only then is it an error.
+    private async Task<JsonColdStoreRecord> DecodeSettledAsync(
+        string recordId,
+        string path,
+        byte[] payload,
+        JsonColdStoreOptions options,
+        bool fromDisk,
+        CancellationToken cancellationToken)
+    {
+        var waiting = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                return DecodeRecordFile(recordId, path, payload, options);
+            }
+            catch (InvalidDataException) when (fromDisk
+                && options.Encryption is null
+                && options.Integrity.Key is null
+                && JsonColdStoreRecordFiles.IsPlainPath(path)
+                && waiting.Elapsed < LongestWaitForQuiet
+                && ChangedJustNow(path, out var untilQuiet))
+            {
+                await Task.Delay(untilQuiet, cancellationToken);
+            }
+
+            payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
+        }
+    }
+
+    private static bool ChangedJustNow(string path, out TimeSpan untilQuiet)
+    {
+        // A time slightly ahead (another machine's clock) counts as just now; one far ahead does not.
+        var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(path);
+        untilQuiet = QuietTime - age;
+        return age < QuietTime && age > -QuietTime;
+    }
+
+    internal string GetRecordsDirectory(string entityName) =>
+        JsonColdStorePathValidator.GetSafeChildPath(
+            _options.DatabaseDirectory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(entityName),
+            "records");
+
+    /// <summary>The record files on disk, whatever a transaction has staged.</summary>
+    internal string[] ListStoredRecordFiles(string entityName)
+    {
+        var directory = GetRecordsDirectory(entityName);
+        return CurrentRecordsDirectoryExistsAndIsSafe(directory)
+            ? [.. Directory.EnumerateFiles(directory).Where(JsonColdStoreRecordFiles.IsRecordFileName)]
+            : [];
+    }
+
+    /// <summary>The file on disk that holds the record under one of the names the library gives it, or null.</summary>
+    internal string? FindRecordFile(string entityName, string recordId)
+    {
+        foreach (var segments in GetRecordPathCandidates(entityName, recordId))
+        {
+            var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. segments]);
+            if (JsonColdStoreFileSystem.FileExists(path))
+                return path;
+        }
+
+        return null;
+    }
+
+    /// <summary>Whether the batch writes or deletes the record.</summary>
+    internal bool IsStaged(string entityName, string recordId, JsonColdStoreJournalBatch batch) =>
+        !batch.IsEmpty && GetRecordPathCandidates(entityName, recordId).Any(segments => batch.TryGet(segments, out _));
+
+    /// <summary>Whether the file has one of the names the library gives the record.</summary>
+    internal static bool IsNameOf(string path, string recordId)
+    {
+        var stem = Path.GetFileNameWithoutExtension(path);
+        return stem == JsonColdStoreNameEncoder.EncodeRecordName(recordId)
+            || (!JsonColdStoreNameEncoder.IsExactId(recordId) && stem == JsonColdStoreNameEncoder.EncodePathSegment(recordId));
     }
 
     internal bool RecordExists(
@@ -334,7 +442,7 @@ internal sealed class JsonColdStoreRecordStore
                     recordPath,
                     recordId,
                     await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken));
-            yield return DecodeRecordFile(recordId, recordPath, payload, _options);
+            yield return await DecodeSettledAsync(recordId, recordPath, payload, _options, fromDisk: true, cancellationToken);
         }
     }
 
@@ -490,7 +598,7 @@ internal sealed class JsonColdStoreRecordStore
                         recordPath,
                         recordId,
                         await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken));
-                record = DecodeRecordFile(recordId, recordPath, payload, _options);
+                record = await DecodeSettledAsync(recordId, recordPath, payload, _options, fromDisk: true, cancellationToken);
             }
             catch (Exception exception) when (IsProblemOfTheRecord(exception))
             {
@@ -1033,7 +1141,10 @@ internal sealed class JsonColdStoreRecordStore
             return new JsonColdStoreRecord(
                 recordId,
                 JsonColdStorePlainRecord.Read(fileBytes, recordPath),
-                recordPath);
+                recordPath,
+                FileHash: options.Encryption is null && options.Integrity.Key is null
+                    ? JsonColdStoreHashStore.ComputeHash(fileBytes)
+                    : null);
         }
         catch (InvalidDataException) when (!JsonColdStoreRecordFiles.IsPlainPath(recordPath))
         {
@@ -1973,7 +2084,8 @@ internal sealed record JsonColdStoreRecord(
     string RecordId,
     byte[] Payload,
     string? PlainFilePath = null,
-    string? EnvelopeFilePath = null);
+    string? EnvelopeFilePath = null,
+    string? FileHash = null);
 
 internal sealed record JsonColdStoreStartupValidationResult(int VerifiedRecords);
 

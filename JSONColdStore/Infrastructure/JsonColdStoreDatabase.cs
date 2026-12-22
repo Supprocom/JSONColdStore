@@ -164,12 +164,24 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         var checkedOperations = JsonColdStoreKeyCheck.Select(keyedOperations, () => entityStore.FolderIgnoresCase).ToList();
         foreach (var operation in checkedOperations)
             JsonColdStoreKeyCheck.ThrowIfRecordCannotTellTheKey(operation);
+        // Before anything of this save is staged: indexes, hashes and stamps of records changed by hand.
+        await entityStore.AbsorbHandEditsAsync(
+            entries
+                .Where(entry => entry.EntityState is EntityState.Added or EntityState.Modified or EntityState.Deleted)
+                // Owned records are removed with an owner that is deleted, and before one that is inserted.
+                .Select(entry => (
+                    modelDescriptor.FindEntity(entry.EntityType),
+                    entry.EntityState is EntityState.Added or EntityState.Deleted)),
+            _logger,
+            cancellationToken);
         var pendingChanges = await CreatePendingChangesAsync(entries, modelDescriptor, entityStore, cancellationToken);
-        entityStore.PendingDeletedRecordIds = pendingChanges.DeletedRecordIdsByEntity;
         await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
+        var replacedRecordIds = pendingChanges.ReplacedRecordIdsByEntity();
+        entityStore.PendingReplacedRecordIds = replacedRecordIds;
         await EnsureInsertedKeysAreNewAsync(pendingChanges, entityStore, cancellationToken);
         await ValidatePendingUniqueIndexesAsync(
             pendingChanges,
+            replacedRecordIds,
             entityStore,
             cancellationToken);
         var saved = 0;
@@ -184,9 +196,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 case EntityState.Modified:
                     var entity = entry.ToEntityEntry().Entity;
                     var descriptor = modelDescriptor.FindEntity(entry.EntityType);
-                    pendingChanges.DeletedRecordIdsByEntity.TryGetValue(
-                        descriptor.EntityName,
-                        out var ignoredRecordIds);
+                    replacedRecordIds.TryGetValue(descriptor.EntityName, out var ignoredRecordIds);
                     await entityStore.WriteEntityAsync(
                         entity,
                         descriptor,
@@ -214,7 +224,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
         if (transaction is not null)
         {
-            transaction.Publish(journalBatch);
+            transaction.Publish(journalBatch, entityStore.Written);
             return saved;
         }
 
@@ -222,6 +232,9 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             journalBatch.Delete(deleteWithSave);
 
         await entityStore.CommitAsync(cancellationToken);
+        foreach (var (instance, hash) in entityStore.Written)
+            JsonColdStoreReadState.Remember(instance, hash);
+
         JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
         return saved;
     }
@@ -389,6 +402,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
     private static async Task ValidatePendingUniqueIndexesAsync(
         JsonColdStorePendingChanges pendingChanges,
+        IReadOnlyDictionary<string, HashSet<string>> replacedRecordIds,
         JsonColdStoreEntityRecordStore entityStore,
         CancellationToken cancellationToken)
     {
@@ -437,9 +451,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
         foreach (var write in pendingChanges.Writes)
         {
-            pendingChanges.DeletedRecordIdsByEntity.TryGetValue(
-                write.Descriptor.EntityName,
-                out var ignoredRecordIds);
+            replacedRecordIds.TryGetValue(write.Descriptor.EntityName, out var ignoredRecordIds);
             await entityStore.ValidateUniqueIndexesAsync(
                 write.Entity,
                 write.Descriptor,
@@ -451,7 +463,26 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
     private sealed record JsonColdStorePendingChanges(
         IReadOnlyList<JsonColdStorePendingWrite> Writes,
-        Dictionary<string, HashSet<string>> DeletedRecordIdsByEntity);
+        Dictionary<string, HashSet<string>> DeletedRecordIdsByEntity)
+    {
+        // The stored records that are gone or written anew when this save is done. What they hold in a unique index
+        // before it is free: the new values of the written ones are compared with each other.
+        internal IReadOnlyDictionary<string, HashSet<string>> ReplacedRecordIdsByEntity()
+        {
+            var replaced = DeletedRecordIdsByEntity.ToDictionary(
+                pair => pair.Key,
+                pair => new HashSet<string>(pair.Value, StringComparer.Ordinal),
+                StringComparer.Ordinal);
+            foreach (var write in Writes)
+            {
+                if (!replaced.TryGetValue(write.Descriptor.EntityName, out var recordIds))
+                    replaced[write.Descriptor.EntityName] = recordIds = new HashSet<string>(StringComparer.Ordinal);
+                recordIds.Add(write.RecordId);
+            }
+
+            return replaced;
+        }
+    }
 
     private sealed record JsonColdStorePendingWrite(
         object Entity,

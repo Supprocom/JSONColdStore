@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using JSONColdStore.Storage;
@@ -231,6 +232,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             foreach (var index in own)
                 hashes.Remove(records[index].OldRecordId);
 
+            // Every record of the type is written anew, so these are all its stamps.
+            var stamps = NoStamps.ToBuilder();
+
             foreach (var index in own)
             {
                 var payload = JsonSerializer.SerializeToUtf8Bytes(records[index].Document, EntityWriteJsonOptions);
@@ -238,8 +242,13 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                     batch,
                     descriptor.EntityName,
                     newIds[index],
-                    payload);
+                    payload,
+                    out var stamp);
+                stamps[newIds[index]] = stamp;
             }
+
+            if (TracksHandEdits)
+                new JsonColdStoreStampStore(_session.Options, batch).Stage(descriptor.EntityName, stamps.ToImmutable());
 
             await hashStore.WriteAllAsync(descriptor.EntityName, hashes, cancellationToken);
 
@@ -350,7 +359,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         JsonColdStoreRecord record)
     {
         using var parsed = JsonDocument.Parse(
-            JsonColdStorePlainRecord.ToUtf8Text(record.Payload),
+            JsonColdStorePlainRecord.ToUtf8Text(
+                record.Payload,
+                record.PlainFilePath ?? record.EnvelopeFilePath ?? record.RecordId),
             JsonColdStorePlainRecord.ReadOptions);
         var values = new Dictionary<string, object?>(StringComparer.Ordinal);
         var document = new JsonObject();

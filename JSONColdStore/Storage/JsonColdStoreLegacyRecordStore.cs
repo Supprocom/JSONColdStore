@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using JSONColdStore.Infrastructure;
@@ -200,7 +201,11 @@ internal sealed class JsonColdStoreLegacyRecordStore
             var entity = CreateSharedRowEntity(descriptor, row, rowIndex);
             var recordId = descriptor.CreateRecordIdFromEntity(entity);
             var normalizedPayload = JsonSerializer.SerializeToUtf8Bytes(entity, SharedRowsJsonOptions);
-            yield return new JsonColdStoreLegacySharedRow(recordId, entity, normalizedPayload);
+            yield return new JsonColdStoreLegacySharedRow(
+                recordId,
+                entity,
+                normalizedPayload,
+                Encoding.UTF8.GetBytes(row.GetRawText()));
         }
     }
 
@@ -663,10 +668,12 @@ internal sealed class JsonColdStoreLegacyRecordStore
 /// <summary><c>FilePath</c> is null for a row of a shared type, which has no file of its own.</summary>
 internal sealed record JsonColdStoreLegacyRecord(string RecordId, byte[] Payload, string? FilePath = null);
 
+/// <summary>Payload is written from what was read; Source is the row as the document has it.</summary>
 internal sealed record JsonColdStoreLegacySharedRow(
     string RecordId,
     IReadOnlyDictionary<string, object?> Entity,
-    byte[] Payload);
+    byte[] Payload,
+    byte[] Source);
 
 internal sealed record JsonColdStoreLegacyIndexLookup(bool UseIndex, IReadOnlyList<string> RecordIds)
 {

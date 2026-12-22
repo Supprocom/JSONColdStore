@@ -120,7 +120,7 @@ public sealed class JsonColdStorePlainDocumentTests
     {
         var bytes = File.ReadAllBytes(path);
         Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes));
-        File.WriteAllBytes(path, JsonColdStorePayloadCodec.Decode(bytes, options));
+        File.WriteAllBytes(path, JsonColdStorePayloadCodec.Decode(bytes, options, JsonColdStoreFilePath.In(options.DatabaseDirectory, path)));
     }
 
     private static void AssertRefusal(InvalidOperationException exception, string path)

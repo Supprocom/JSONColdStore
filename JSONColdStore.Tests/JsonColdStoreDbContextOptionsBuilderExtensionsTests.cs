@@ -4760,7 +4760,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public void LinqWhereAfterTakeThrowsInsteadOfReorderingOperators()
+    public void LinqWhereAfterTakeSeesThePageOnly()
     {
         var directory = TestDirectory("query-where-after-take-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
@@ -4783,17 +4783,20 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             });
         context.SaveChanges();
 
-        var exception = Assert.Throws<NotSupportedException>(
-            () => context.Entities
-                .Take(1)
-                .Where(entity => entity.Value == "second")
-                .ToList());
-
-        Assert.Contains("Filtering after paging", exception.Message);
+        Assert.Empty(context.Entities
+            .OrderBy(entity => entity.Id)
+            .Take(1)
+            .Where(entity => entity.Value == "second")
+            .ToList());
+        Assert.Single(context.Entities
+            .OrderBy(entity => entity.Id)
+            .Take(1)
+            .Where(entity => entity.Value == "first")
+            .ToList());
     }
 
     [Fact]
-    public async Task LinqWhereAfterSkipAsyncThrowsInsteadOfReorderingOperators()
+    public async Task LinqWhereAfterSkipAsyncSeesThePageOnly()
     {
         var directory = TestDirectory("query-async-where-after-skip-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
@@ -4816,17 +4819,20 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             });
         context.SaveChanges();
 
-        var exception = await Assert.ThrowsAsync<NotSupportedException>(
-            () => context.Entities
-                .Skip(1)
-                .Where(entity => entity.Value == "second")
-                .ToListAsync());
-
-        Assert.Contains("Filtering after paging", exception.Message);
+        Assert.Single(await context.Entities
+            .OrderBy(entity => entity.Id)
+            .Skip(1)
+            .Where(entity => entity.Value == "second")
+            .ToListAsync());
+        Assert.Empty(await context.Entities
+            .OrderBy(entity => entity.Id)
+            .Skip(1)
+            .Where(entity => entity.Value == "first")
+            .ToListAsync());
     }
 
     [Fact]
-    public void LinqPredicateTerminalAfterTakeThrowsInsteadOfReorderingOperators()
+    public void LinqPredicateTerminalAfterTakeSeesThePageOnly()
     {
         var directory = TestDirectory("query-terminal-after-take-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
@@ -4849,16 +4855,12 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             });
         context.SaveChanges();
 
-        var exception = Assert.Throws<NotSupportedException>(
-            () => context.Entities
-                .Take(1)
-                .Any(entity => entity.Value == "second"));
-
-        Assert.Contains("Predicate filtering after paging", exception.Message);
+        Assert.False(context.Entities.OrderBy(entity => entity.Id).Take(1).Any(entity => entity.Value == "second"));
+        Assert.True(context.Entities.OrderBy(entity => entity.Id).Take(1).Any(entity => entity.Value == "first"));
     }
 
     [Fact]
-    public async Task LinqPredicateTerminalAfterSkipAsyncThrowsInsteadOfReorderingOperators()
+    public async Task LinqPredicateTerminalAfterSkipAsyncSeesThePageOnly()
     {
         var directory = TestDirectory("query-async-terminal-after-skip-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
@@ -4881,12 +4883,8 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             });
         context.SaveChanges();
 
-        var exception = await Assert.ThrowsAsync<NotSupportedException>(
-            () => context.Entities
-                .Skip(1)
-                .CountAsync(entity => entity.Value == "second"));
-
-        Assert.Contains("Predicate filtering after paging", exception.Message);
+        Assert.Equal(1, await context.Entities.OrderBy(entity => entity.Id).Skip(1).CountAsync(entity => entity.Value == "second"));
+        Assert.Equal(0, await context.Entities.OrderBy(entity => entity.Id).Skip(1).CountAsync(entity => entity.Value == "first"));
     }
 
     [Fact]
@@ -4907,7 +4905,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public void LinqSkipAfterTakeThrowsInsteadOfReorderingPaging()
+    public void LinqSkipAfterTakeSkipsInsideThePage()
     {
         var directory = TestDirectory("query-skip-after-take-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
@@ -4930,17 +4928,14 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             });
         context.SaveChanges();
 
-        var exception = Assert.Throws<NotSupportedException>(
-            () => context.Entities
-                .Take(1)
-                .Skip(1)
-                .ToList());
-
-        Assert.Contains("Skipping after Take", exception.Message);
+        Assert.Empty(context.Entities.OrderBy(entity => entity.Id).Take(1).Skip(1).ToList());
+        Assert.Equal(
+            ["second"],
+            context.Entities.OrderBy(entity => entity.Id).Take(2).Skip(1).Select(entity => entity.Value).ToList());
     }
 
     [Fact]
-    public async Task LinqSkipAfterTakeAsyncThrowsInsteadOfReorderingPaging()
+    public async Task LinqSkipAfterTakeAsyncSkipsInsideThePage()
     {
         var directory = TestDirectory("query-async-skip-after-take-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<WritableDbContext>();
@@ -4963,13 +4958,10 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             });
         context.SaveChanges();
 
-        var exception = await Assert.ThrowsAsync<NotSupportedException>(
-            () => context.Entities
-                .Take(1)
-                .Skip(1)
-                .ToListAsync());
-
-        Assert.Contains("Skipping after Take", exception.Message);
+        Assert.Empty(await context.Entities.OrderBy(entity => entity.Id).Take(1).Skip(1).ToListAsync());
+        Assert.Equal(
+            ["second"],
+            await context.Entities.OrderBy(entity => entity.Id).Take(2).Skip(1).Select(entity => entity.Value).ToListAsync());
     }
 
     [Fact]

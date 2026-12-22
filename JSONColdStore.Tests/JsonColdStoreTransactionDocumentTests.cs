@@ -76,8 +76,15 @@ public sealed class JsonColdStoreTransactionDocumentTests
         {
             var bytes = File.ReadAllBytes(file);
             if (JsonColdStorePayloadCodec.IsEnvelope(bytes))
-                bytes = JsonColdStorePayloadCodec.Decode(bytes, options);
+                bytes = JsonColdStorePayloadCodec.Decode(bytes, options, JsonColdStoreFilePath.In(directory, file));
             var text = Encoding.UTF8.GetString(bytes);
+            if (Path.GetFileName(file) == "stamps.json")
+            {
+                // The times are those of the two runs: the record ids and sizes are compared.
+                var stamps = JsonSerializer.Deserialize<SortedDictionary<string, long[]>>(text)!;
+                text = string.Join(';', stamps.Select(stamp => $"{stamp.Key}:{stamp.Value[0]}"));
+            }
+
             if (Path.GetFileName(file) == "hashes.json")
             {
                 var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(text)!;

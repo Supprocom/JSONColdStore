@@ -131,14 +131,13 @@ public sealed class JsonColdStoreInheritanceTests
         Assert.Equal(["c3:Cat"], last.Animals.Where(a => a.Name == "tom").ToList().Select(Describe).ToArray());
     }
 
-    // A unique value that moves between types in one save by a change, not by a delete. One type refuses it today
-    // (the old value of the changed record still counts); the hierarchy may refuse it too, but never save one value twice.
+    // A unique value that moves between types in one save by a change, not by a delete: it is saved, and never twice.
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void AUniqueValueThatMovesBetweenTypesByAChangeIsNeverSavedTwice(bool encrypted, bool dogFirst)
+    public void AUniqueValueThatMovesBetweenTypesByAChangeIsSavedOnce(bool encrypted, bool dogFirst)
     {
         using var seeded = Seeded(encrypted);
         var directory = seeded.Directory;
@@ -151,17 +150,16 @@ public sealed class JsonColdStoreInheritanceTests
             if (!dogFirst)
                 context.Add(new Dog { Id = "t2", Name = "tom" });
 
-            AssertSavedRightOrRefused(
+            AssertSaved(
                 context,
                 directory,
                 encrypted,
-                ["c:Cat=tim", "d:Dog=rex", "p:Puppy=bit", "t2:Dog=tom"],
-                ["c:Cat=tom", "d:Dog=rex", "p:Puppy=bit"]);
+                ["c:Cat=tim", "d:Dog=rex", "p:Puppy=bit", "t2:Dog=tom"]);
         }
     }
 
     [Theory, MemberData(nameof(Modes))]
-    public void TwoTypesThatSwapTheirUniqueValuesNeverSaveOneValueTwice(bool encrypted)
+    public void TwoTypesCanSwapTheirUniqueValues(bool encrypted)
     {
         using var seeded = Seeded(encrypted);
         var directory = seeded.Directory;
@@ -169,35 +167,25 @@ public sealed class JsonColdStoreInheritanceTests
         context.Animals.Single(a => a.Id == "c").Name = "rex";
         context.Animals.Single(a => a.Id == "d").Name = "tom";
 
-        AssertSavedRightOrRefused(
+        AssertSaved(
             context,
             directory,
             encrypted,
-            ["c:Cat=rex", "d:Dog=tom", "p:Puppy=bit"],
-            ["c:Cat=tom", "d:Dog=rex", "p:Puppy=bit"]);
+            ["c:Cat=rex", "d:Dog=tom", "p:Puppy=bit"]);
     }
 
-    private static void AssertSavedRightOrRefused(
+    private static void AssertSaved(
         ZooContext context,
         string directory,
         bool encrypted,
-        string[] savedState,
-        string[] untouchedState)
+        string[] savedState)
     {
-        var refused = false;
-        try
-        {
-            context.SaveChanges();
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or DbUpdateException)
-        {
-            refused = true;
-        }
+        context.SaveChanges();
 
         using var after = Open(directory, encrypted);
         var state = after.Animals.OrderBy(a => a.Id).ToList().Select(a => Describe(a) + "=" + a.Name).ToArray();
         Assert.Equal(state.Length, after.Animals.ToList().Select(a => a.Name).Distinct().Count());
-        Assert.Equal(refused ? untouchedState : savedState, state);
+        Assert.Equal(savedState, state);
     }
 
     [Theory, MemberData(nameof(Modes))]
@@ -466,7 +454,7 @@ public sealed class JsonColdStoreInheritanceTests
         var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context));
         // The unique value of the record under the other type is ignored here: this writes what 0.2.0 could write.
         var descriptor = JsonColdStoreModelDescriptor.Create(context).FindEntity(typeof(Dog));
-        store.PendingDeletedRecordIds = new Dictionary<string, HashSet<string>> { [descriptor.EntityName] = ["d"] };
+        store.PendingReplacedRecordIds = new Dictionary<string, HashSet<string>> { [descriptor.EntityName] = ["d"] };
         await store.WriteEntityAsync(entity, entity.GetType());
     }
 
