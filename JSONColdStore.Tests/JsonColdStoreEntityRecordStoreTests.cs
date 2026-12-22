@@ -830,17 +830,15 @@ public sealed class JsonColdStoreEntityRecordStoreTests
 
     private static IModel CreateSharedRowsModel()
     {
-        var modelBuilder = new ModelBuilder(new ConventionSet());
-        modelBuilder.SharedTypeEntity<Dictionary<string, object>>(
-            "ConsumerEventTag",
-            entity =>
-            {
-                entity.IndexerProperty<Guid>("ConsumerEventId");
-                entity.IndexerProperty<Guid>("TagId");
-                entity.HasKey("ConsumerEventId", "TagId");
-            });
-
-        return modelBuilder.FinalizeModel();
+        return JsonColdStoreTestModels.Build(modelBuilder =>
+            modelBuilder.SharedTypeEntity<Dictionary<string, object>>(
+                "ConsumerEventTag",
+                entity =>
+                {
+                    entity.IndexerProperty<Guid>("ConsumerEventId");
+                    entity.IndexerProperty<Guid>("TagId");
+                    entity.HasKey("ConsumerEventId", "TagId");
+                }));
     }
 
     private static string NewTempDirectory()
