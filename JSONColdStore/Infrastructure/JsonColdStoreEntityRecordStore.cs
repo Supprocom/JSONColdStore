@@ -271,14 +271,18 @@ internal sealed class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(descriptor);
 
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
-        var recordId = descriptor.CreateRecordId(keyValue);
+        var keyValues = descriptor.Key.ToKeyValues(keyValue);
+        var recordId = descriptor.Key.CreateRecordIdFromValues(keyValues);
+        // A key that may share its record name with another key is found only when the file holds that key.
+        var mustHoldKey = descriptor.Key.NeedsCheck(keyValues);
         if (_session.Records.RecordExists(descriptor.EntityName, recordId))
         {
             var record = await _session.Records.ReadNamedRecordAsync(
                 descriptor.EntityName,
                 recordId,
                 cancellationToken);
-            return DeserializeEntity(record, descriptor);
+            var entity = DeserializeEntity(record, descriptor);
+            return !mustHoldKey || HoldsKey(descriptor, entity, record.Payload, keyValues) ? entity : null;
         }
 
         if (_session.LegacyRecords.RecordExists(descriptor, recordId))
@@ -287,10 +291,76 @@ internal sealed class JsonColdStoreEntityRecordStore
                 descriptor,
                 recordId,
                 cancellationToken);
-            return DeserializeEntity(payload, descriptor);
+            var entity = DeserializeEntity(payload, descriptor);
+            return !mustHoldKey || HoldsKey(descriptor, entity, payload, keyValues) ? entity : null;
         }
 
         return null;
+    }
+
+    private static bool HoldsKey(
+        JsonColdStoreEntityDescriptor descriptor,
+        object? entity,
+        byte[] payload,
+        IReadOnlyList<object?> keyValues) =>
+        entity is not null && IsKey(descriptor, ReadKey(descriptor, entity, payload), keyValues);
+
+    private static JsonColdStoreStoredKey ReadKey(
+        JsonColdStoreEntityDescriptor descriptor,
+        object entity,
+        byte[] payload)
+    {
+        using var document = JsonDocument.Parse(payload);
+        var json = descriptor.Key.PropertyNames
+            .Select(name => document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty(name, out var value)
+                    ? JsonSerializer.Serialize(value)
+                    : null)
+            .ToArray();
+        return new JsonColdStoreStoredKey(descriptor.Key.GetKeyValues(entity), json);
+    }
+
+    // The same key is what EF Core's key comparer says. A key type of one's own is not always read back
+    // as it was written (a struct with a constructor and no setters comes back as its default value):
+    // such a key is compared by the stored text of the key, which is what was written.
+    internal static bool IsKey(
+        JsonColdStoreEntityDescriptor descriptor,
+        JsonColdStoreStoredKey stored,
+        IReadOnlyList<object?> requested) =>
+        descriptor.Key.ReadsBackExactly()
+            ? descriptor.Key.KeysEqual(stored.Values, requested)
+            : Enumerable.Range(0, stored.Json.Count).All(i => ToJson(requested[i]) == stored.Json[i]);
+
+    private static string ToJson(object? value) =>
+        value is null ? "null" : JsonSerializer.Serialize(value, value.GetType(), EntityWriteJsonOptions);
+
+    // The keys the files under this record name hold: the current file and a legacy file, if stored.
+    // Read under the writer lock by a save that must not write over another key's record.
+    internal async Task<IReadOnlyList<JsonColdStoreStoredKey>> ReadStoredKeysAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        CancellationToken cancellationToken = default)
+    {
+        var keys = new List<JsonColdStoreStoredKey>();
+        if (_session.Records.RecordExists(descriptor.EntityName, recordId))
+        {
+            var record = await _session.Records.ReadNamedRecordAsync(
+                descriptor.EntityName,
+                recordId,
+                cancellationToken);
+            keys.Add(ReadKey(descriptor, DeserializeEntity(record, descriptor)!, record.Payload));
+        }
+
+        if (_session.LegacyRecords.RecordExists(descriptor, recordId))
+        {
+            var payload = await _session.LegacyRecords.ReadRecordAsync(
+                descriptor,
+                recordId,
+                cancellationToken);
+            keys.Add(ReadKey(descriptor, DeserializeEntity(payload, descriptor)!, payload));
+        }
+
+        return keys;
     }
 
     internal async Task<IReadOnlyList<TEntity>> ReadEntitiesByIndexAsync<TEntity>(
@@ -1874,6 +1944,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
     }
 }
+
+internal sealed record JsonColdStoreStoredKey(object?[] Values, IReadOnlyList<string?> Json);
 
 internal sealed record JsonColdStoreEntityVerificationResult(
     int VerifiedRecords,

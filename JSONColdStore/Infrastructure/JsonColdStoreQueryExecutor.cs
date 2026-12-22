@@ -849,7 +849,7 @@ internal static class JsonColdStoreQueryExecutor
                 continue;
             }
 
-            var targetRecordId = targetDescriptor.CreateRecordId(targetKeyValue);
+            var targetRecordId = targetDescriptor.Key.CreateLookupKey(targetKeyValue);
             if (!relatedByRecordId.TryGetValue(targetRecordId, out var related))
             {
                 related = await entityStore.ReadEntityAsync(
@@ -896,6 +896,7 @@ internal static class JsonColdStoreQueryExecutor
 
         var targetFilter = filterResolver.Find(navigation.TargetClrType);
         var relatedBySourceRecordId = new Dictionary<string, List<object>>(StringComparer.Ordinal);
+        var namedKeys = new Dictionary<object, IReadOnlyList<object?>>(ReferenceEqualityComparer.Instance);
         await foreach (var targetEntity in entityStore.ScanEntitiesAsync(
                            targetDescriptor,
                            cancellationToken))
@@ -912,6 +913,10 @@ internal static class JsonColdStoreQueryExecutor
             var related = targetEntity;
             if (resolveTrackedEntities)
                 related = FindTrackedEntity(queryContext, targetDescriptor, related) ?? related;
+            // A record name is shared by different keys: remember which key the child names.
+            var childKeyValues = sourceDescriptor.Key.ToKeyValues(sourceKeyValue);
+            if (sourceDescriptor.Key.NeedsCheck(childKeyValues))
+                namedKeys[related] = childKeyValues;
 
             if (!relatedBySourceRecordId.TryGetValue(sourceRecordId, out var sourceRelatedEntities))
             {
@@ -936,6 +941,14 @@ internal static class JsonColdStoreQueryExecutor
             var sourceRecordId = sourceDescriptor.CreateRecordId(sourceKeyValue);
             if (!relatedBySourceRecordId.TryGetValue(sourceRecordId, out var sourceRelatedEntities))
                 sourceRelatedEntities = [];
+            else if (namedKeys.Count > 0)
+            {
+                var principalKeyValues = sourceDescriptor.Key.ToKeyValues(sourceKeyValue);
+                sourceRelatedEntities = sourceRelatedEntities
+                    .Where(child => !namedKeys.TryGetValue(child, out var named)
+                        || sourceDescriptor.Key.KeysEqual(named, principalKeyValues))
+                    .ToList();
+            }
 
             navigation.SetCollection(sourceEntity, sourceRelatedEntities);
             allRelatedEntities.AddRange(sourceRelatedEntities);
@@ -997,7 +1010,7 @@ internal static class JsonColdStoreQueryExecutor
                 if (targetKeyValue is null)
                     continue;
 
-                var targetRecordId = targetDescriptor.CreateRecordId(targetKeyValue);
+                var targetRecordId = targetDescriptor.Key.CreateLookupKey(targetKeyValue);
                 if (!seenTargetRecordIds.Add(targetRecordId))
                     continue;
 
@@ -1642,19 +1655,8 @@ internal static class JsonColdStoreQueryExecutor
         return results;
     }
 
-    private static bool ValuesEqual(object? left, object? right)
-    {
-        if (Equals(left, right))
-            return true;
-
-        if (left is null || right is null)
-            return false;
-
-        return string.Equals(
-            Convert.ToString(left, CultureInfo.InvariantCulture),
-            Convert.ToString(right, CultureInfo.InvariantCulture),
-            StringComparison.Ordinal);
-    }
+    private static bool ValuesEqual(object? left, object? right) =>
+        JsonColdStoreValueComparer.ValuesEqual(left, right);
 
     private static bool CanUseSeek(
         JsonColdStoreEntityDescriptor descriptor,
