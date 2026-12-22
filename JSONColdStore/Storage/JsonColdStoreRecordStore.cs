@@ -916,7 +916,11 @@ internal sealed class JsonColdStoreRecordStore
             // Nothing a manifest names is moved, written or deleted through a link.
             JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.TargetPathSegments);
             if (manifest.StagedPathSegments is not null)
+            {
+                // A linked staging folder is reported as what it is, a folder of the recovery.
+                _ = RecoveryDirectoryExistsAndIsSafe([.. manifest.StagedPathSegments.SkipLast(1)]);
                 JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.StagedPathSegments);
+            }
 
             var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
                 _options.DatabaseDirectory,
