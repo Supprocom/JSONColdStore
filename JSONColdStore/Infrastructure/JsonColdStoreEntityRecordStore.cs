@@ -2036,6 +2036,25 @@ internal sealed class JsonColdStoreEntityRecordStore
         return false;
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, Dictionary<string, object>> EnumNameMaps = new();
+
+    // The text the serializer writes for each defined value of an enum (names as changed by
+    // [JsonStringEnumMemberName], or flags), mapped to that value, case-sensitively.
+    private static Dictionary<string, object> EnumNames(Type enumType) =>
+        EnumNameMaps.GetOrAdd(enumType, type =>
+        {
+            var options = new JsonSerializerOptions { Converters = { new JsonStringEnumConverter() } };
+            var map = new Dictionary<string, object>(StringComparer.Ordinal);
+            foreach (var defined in Enum.GetValues(type))
+            {
+                var text = JsonSerializer.Deserialize<string>(JsonSerializer.Serialize(defined, type, options));
+                if (text is not null)
+                    map.TryAdd(text, defined);
+            }
+
+            return map;
+        });
+
     private static ReadOnlySpan<byte> CompactText(JsonElement value)
     {
         var buffer = new ArrayBufferWriter<byte>();
@@ -2104,10 +2123,23 @@ internal sealed class JsonColdStoreEntityRecordStore
             }
             if (targetType.IsEnum)
             {
+                // Only what the serializer itself gives for it is taken without the serializer: a number that fits
+                // the underlying type, or a name the serializer writes for a defined value (exact, as it reads).
                 if (value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var asNumber))
-                    return Enum.ToObject(targetType, asNumber);
-                if (value.ValueKind == JsonValueKind.String
-                    && Enum.TryParse(targetType, value.GetString(), ignoreCase: true, out var named))
+                {
+                    try
+                    {
+                        return Enum.ToObject(
+                            targetType,
+                            Convert.ChangeType(asNumber, Enum.GetUnderlyingType(targetType), CultureInfo.InvariantCulture));
+                    }
+                    catch (OverflowException)
+                    {
+                        // Out of range: the serializer says so, as before.
+                    }
+                }
+                else if (value.ValueKind == JsonValueKind.String
+                    && EnumNames(targetType).TryGetValue(value.GetString()!, out var named))
                 {
                     return named;
                 }
