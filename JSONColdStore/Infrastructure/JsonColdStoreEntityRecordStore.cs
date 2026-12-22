@@ -4,7 +4,10 @@ using System.Linq.Expressions;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using JSONColdStore.Storage;
+using System.Reflection;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
@@ -1779,10 +1782,69 @@ internal sealed class JsonColdStoreEntityRecordStore
         return BuildMappedEntity(document.RootElement, descriptor);
     }
 
+    // EF makes the instance (constructor binding, init and private setters, backing fields), as it does for
+    // any provider; the JSON only carries single property values. A property that is not in the file keeps
+    // what the class gives it.
+    private static object? BuildEntityThroughEf(
+        JsonElement root,
+        JsonColdStoreEntityDescriptor descriptor)
+    {
+        var entityType = descriptor.EntityType!;
+        var properties = entityType.GetProperties().OrderBy(property => property.GetIndex()).ToArray();
+        var values = new object?[properties.Length];
+        var present = new bool[properties.Length];
+        for (var index = 0; index < properties.Length; index++)
+        {
+            var property = properties[index];
+            if (TryGetJsonProperty(root, property.Name, out var json))
+            {
+                values[index] = ConvertJsonValue(json, property.ClrType, descriptor.EntityName, property.Name);
+                present[index] = true;
+            }
+            else if (property.ClrType.IsValueType && Nullable.GetUnderlyingType(property.ClrType) is null)
+            {
+                values[index] = Activator.CreateInstance(property.ClrType);
+            }
+        }
+
+        var materializationContext = new MaterializationContext(new ValueBuffer(values), descriptor.Context!);
+        if (entityType.ConstructorBinding?.ParameterBindings.Count > 0)
+            return descriptor.Materializer!.GetMaterializer(entityType)(materializationContext);
+
+        var entity = descriptor.Materializer!.GetEmptyMaterializer(entityType)(materializationContext);
+        for (var index = 0; index < properties.Length; index++)
+        {
+            var property = properties[index];
+            if (!present[index] || property.IsShadowProperty())
+                continue;
+
+            switch (property.GetMemberInfo(forMaterialization: true, forSet: true))
+            {
+                case FieldInfo field:
+                    field.SetValue(entity, values[index]);
+                    break;
+                case PropertyInfo clrProperty:
+                    clrProperty.SetValue(entity, values[index]);
+                    break;
+            }
+        }
+
+        return entity;
+    }
+
     private static object? BuildMappedEntity(
         JsonElement root,
         JsonColdStoreEntityDescriptor descriptor)
     {
+        if (descriptor.Materializer is not null && descriptor.EntityType is not null && descriptor.Context is not null)
+        {
+            var built = BuildEntityThroughEf(root, descriptor);
+            if (built is not null)
+                CaptureShadowPropertyValues(root, descriptor, built);
+
+            return built;
+        }
+
         var filtered = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(filtered))
         {

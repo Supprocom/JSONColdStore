@@ -85,7 +85,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         if (entries.Count == 0)
             return 0;
 
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(entries[0].Context.Model);
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(entries[0].Context);
         if (_transactionManager.CurrentJsonColdStoreTransaction is not null)
         {
             var batch = CreateTransactionalSaveBatch(entries, entries[0].Context.Model, modelDescriptor);

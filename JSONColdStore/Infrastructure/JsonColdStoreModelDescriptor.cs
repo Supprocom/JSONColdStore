@@ -3,20 +3,36 @@ using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Query;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
 
 internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreEntityDescriptor> Entities)
 {
-    internal static JsonColdStoreModelDescriptor Create(IModel model)
+    internal static JsonColdStoreModelDescriptor Create(IModel model) => Create(model, context: null);
+
+    // With a context the entities are read the way EF reads them (constructor binding, private and init
+    // setters, backing fields): the instance comes from EF, the JSON only carries the property values.
+    internal static JsonColdStoreModelDescriptor Create(DbContext context) =>
+        Create(context.Model, context);
+
+    private static JsonColdStoreModelDescriptor Create(IModel model, DbContext? context)
     {
         ArgumentNullException.ThrowIfNull(model);
 
+        var materializer = context?.GetService<IStructuralTypeMaterializerSource>();
         var entities = model.GetEntityTypes()
             .OrderBy(entityType => entityType.Name, StringComparer.Ordinal)
-            .Select(CreateEntityDescriptor)
+            .Select(entityType => CreateEntityDescriptor(entityType) with
+            {
+                EntityType = entityType,
+                Materializer = materializer,
+                Context = context,
+            })
             .ToArray();
 
         return new JsonColdStoreModelDescriptor(entities);
@@ -216,6 +232,12 @@ internal sealed record JsonColdStoreEntityDescriptor(
     IReadOnlyList<JsonColdStoreCollectionNavigationDescriptor> CollectionNavigations,
     IReadOnlyList<JsonColdStoreSkipCollectionNavigationDescriptor> SkipCollectionNavigations)
 {
+    internal IEntityType? EntityType { get; init; }
+
+    internal IStructuralTypeMaterializerSource? Materializer { get; init; }
+
+    internal DbContext? Context { get; init; }
+
     internal string CreateRecordId(object? keyValue) => Key.CreateRecordId(keyValue);
 
     internal string CreateRecordIdFromEntity(object entity, IUpdateEntry? updateEntry = null)
