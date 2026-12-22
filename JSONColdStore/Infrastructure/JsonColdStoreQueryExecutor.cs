@@ -3134,6 +3134,7 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
         {
             var bound = new JsonColdStoreQueryExecutor.QueryParameterBindingVisitor(queryContext)
                 .Visit(combined);
+            bound = JsonColdStoreByteArrayComparison.Rewrite(bound);
             predicate = Expression.Lambda<Func<object, bool>>(bound, input).Compile();
         }
 
