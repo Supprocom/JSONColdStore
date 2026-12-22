@@ -381,6 +381,32 @@ internal sealed class JsonColdStoreEntityRecordStore
             yield return (TEntity)entity;
     }
 
+    /// <summary>The counters as far as the stored records tell them: the highest row version.</summary>
+    internal async Task<Dictionary<string, ulong>> ReadStoredCountersAsync(CancellationToken cancellationToken)
+    {
+        var highest = 0UL;
+        foreach (var descriptor in _modelDescriptor.Entities)
+        {
+            var versions = descriptor.Properties
+                .Where(property => property.Metadata is { } metadata && JsonColdStoreConcurrencyTokens.IsGenerated(metadata))
+                .ToArray();
+            if (versions.Length == 0)
+                continue;
+
+            await foreach (var entity in ScanEntitiesAsync(descriptor, cancellationToken))
+            {
+                foreach (var version in versions)
+                    highest = Math.Max(highest, JsonColdStoreConcurrencyTokens.NumberOf(version.GetValue(entity)));
+            }
+        }
+
+        var counters = new Dictionary<string, ulong>(StringComparer.Ordinal);
+        if (highest > 0)
+            counters[JsonColdStoreCounters.RowVersion] = highest;
+
+        return counters;
+    }
+
     internal async IAsyncEnumerable<object> ScanEntitiesAsync(
         JsonColdStoreEntityDescriptor descriptor,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)

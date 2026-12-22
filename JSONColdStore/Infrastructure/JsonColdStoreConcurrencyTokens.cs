@@ -136,7 +136,7 @@ internal static class JsonColdStoreConcurrencyTokens
     }
 
     // The number a stored row version stands for; 0 for none, and for a Guid.
-    private static ulong NumberOf(object? version) =>
+    internal static ulong NumberOf(object? version) =>
         version switch
         {
             ulong number => number,

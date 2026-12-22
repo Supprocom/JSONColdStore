@@ -184,6 +184,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             session,
             JsonColdStoreModelDescriptor.Create(context));
 
+        // Throws for a counter file that can't be read.
+        _ = await JsonColdStoreCounters.ReadAsync(verificationOptions, cancellationToken);
         var result = await entityStore.VerifyEntitiesAsync(cancellationToken);
         return new JsonColdStoreVerificationResult(
             result.VerifiedRecords,
@@ -228,6 +230,17 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         var rebuiltIndexRecordCount = result.QuarantinedRecords > 0
             ? await entityStore.RebuildIndexesAsync(cancellationToken)
             : 0;
+        try
+        {
+            _ = await JsonColdStoreCounters.ReadAsync(repairOptions, cancellationToken);
+        }
+        catch (InvalidDataException)
+        {
+            await JsonColdStoreCounters.WriteAsync(
+                repairOptions,
+                await entityStore.ReadStoredCountersAsync(cancellationToken),
+                cancellationToken);
+        }
 
         return new JsonColdStoreRepairResult(
             result.VerifiedRecords,

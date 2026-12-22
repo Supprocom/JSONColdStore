@@ -352,6 +352,30 @@ public sealed class JsonColdStoreConcurrencyTokenTests
         Assert.True(counters["rowversion"] > 0);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("{\"rowversion\":")]
+    [InlineData("null")]
+    public async Task AnUnreadableCounterFileIsReportedAndRepaired(string content)
+    {
+        var store = Seeded(inMemory: false);
+        using var context = store();
+        var row = new Versioned { Id = 10, Text = "new" };
+        context.Add(row);
+        context.SaveChanges();
+        var path = Path.Combine(context.Folder, "_transactions", "counters.json");
+        File.WriteAllText(path, content);
+
+        row.Text = "changed";
+        var error = Assert.Throws<InvalidDataException>(() => context.SaveChanges());
+        Assert.Contains("counters.json", error.Message, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<InvalidDataException>(() => context.Database.VerifyJsonColdStoreAsync());
+        await context.Database.RepairJsonColdStoreAsync();
+
+        var options = new JsonColdStoreOptions { DatabaseDirectory = context.Folder };
+        Assert.Equal(row.Unsigned, (await JsonColdStoreCounters.ReadAsync(options, default))["rowversion"]);
+    }
+
     private static string NewDirectory() =>
         Path.Combine(Path.GetTempPath(), "jsoncoldstore-tests", "tokens-" + Guid.NewGuid().ToString("N"));
 
