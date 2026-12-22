@@ -233,7 +233,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
         var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
             () => JsonColdStoreDatabaseSession.OpenAsync(options));
 
-        Assert.Contains("current record directory", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("cannot contain reparse-point child directories", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(recordsDirectory, exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(outside, exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal("outside full hydration", await File.ReadAllTextAsync(outsideFile));
