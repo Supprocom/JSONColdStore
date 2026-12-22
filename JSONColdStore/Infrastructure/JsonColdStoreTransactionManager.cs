@@ -383,9 +383,6 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                 group => group.Select(operation => operation.RecordId).ToHashSet(StringComparer.Ordinal),
                 StringComparer.Ordinal);
 
-        await JsonColdStoreTransactionChecks.CheckAsync(entityStore, [], operations, cancellationToken)
-            .ConfigureAwait(false);
-
         foreach (var delete in operations.OfType<JsonColdStoreTransactionalDelete>())
         {
             await entityStore.DeleteEntityAsync(delete, cancellationToken)
