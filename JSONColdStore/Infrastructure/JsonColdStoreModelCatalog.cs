@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using JSONColdStore.Storage;
 
 namespace JSONColdStore.Infrastructure;
@@ -64,8 +65,27 @@ internal sealed class JsonColdStoreModelCatalog
         }
 
         var stored = await ReadAsync(cancellationToken);
-        Validate(stored, expectedHash);
+        Validate(stored, snapshot);
         return true;
+    }
+
+    private static string ComputeComparedHash(JsonColdStoreModelSnapshot snapshot) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(snapshot, ComparedJsonOptions)));
+
+    // Two snapshots are of one model also when the versions in the names of generic types differ: a .NET update or a
+    // new version of the app changes those, and nothing about what is stored.
+    private static readonly JsonSerializerOptions ComparedJsonOptions = new(HashJsonOptions)
+    {
+        Converters = { new WithoutAssemblyPartsConverter() },
+    };
+
+    private sealed class WithoutAssemblyPartsConverter : JsonConverter<string>
+    {
+        public override string? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            reader.GetString();
+
+        public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options) =>
+            writer.WriteStringValue(JsonColdStoreEntityNames.WithoutAssemblyParts(value));
     }
 
     private static string ComputeHash(JsonColdStoreModelSnapshot snapshot)
@@ -142,7 +162,7 @@ internal sealed class JsonColdStoreModelCatalog
         return bytes.ToArray();
     }
 
-    private static void Validate(JsonColdStoreModelDocument stored, string expectedHash)
+    private static void Validate(JsonColdStoreModelDocument stored, JsonColdStoreModelSnapshot expected)
     {
         if (stored.FormatVersion != CurrentFormatVersion)
         {
@@ -171,7 +191,7 @@ internal sealed class JsonColdStoreModelCatalog
                 "The JSONColdStore model catalog hash does not match its model snapshot.");
         }
 
-        if (!string.Equals(stored.ModelHash, expectedHash, StringComparison.Ordinal))
+        if (!string.Equals(ComputeComparedHash(stored.Model), ComputeComparedHash(expected), StringComparison.Ordinal))
         {
             throw new InvalidOperationException(
                 "The configured EF model does not match the JSONColdStore model catalog for this database directory.");

@@ -20,16 +20,23 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
         ArgumentNullException.ThrowIfNull(context);
 
         JsonColdStoreConverterCheck.CheckOnce(context.Model);
-        return Create(context.Model);
+        return Create(context.Model, JsonColdStoreEntityNames.For(context));
     }
 
+    // Without a context there is no store to look at: every entity type has its full name.
     internal static JsonColdStoreModelDescriptor Create(IModel model)
     {
         ArgumentNullException.ThrowIfNull(model);
 
+        return Create(model, GetFullName);
+    }
+
+    private static JsonColdStoreModelDescriptor Create(IModel model, Func<IEntityType, string> nameOf)
+    {
+
         var entities = model.GetEntityTypes()
             .OrderBy(entityType => entityType.Name, StringComparer.Ordinal)
-            .Select(CreateEntityDescriptor)
+            .Select(entityType => CreateEntityDescriptor(entityType, nameOf) with { EntityType = entityType })
             .ToArray();
 
         return new JsonColdStoreModelDescriptor(entities);
@@ -48,8 +55,9 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
     {
         ArgumentNullException.ThrowIfNull(entityType);
 
-        var entityName = GetStorageEntityName(entityType);
-        return FindEntity(entityName, entityType.Name);
+        return Entities.FirstOrDefault(entity => string.Equals(entity.EntityType?.Name, entityType.Name, StringComparison.Ordinal))
+            ?? throw new InvalidOperationException(
+                $"The entity type '{entityType.Name}' is not part of the JSONColdStore model.");
     }
 
     internal JsonColdStoreEntityDescriptor FindEntity(string entityName)
@@ -57,17 +65,14 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
         if (string.IsNullOrWhiteSpace(entityName))
             throw new ArgumentException("An entity name is required.", nameof(entityName));
 
-        return FindEntity(entityName, entityName);
-    }
-
-    private JsonColdStoreEntityDescriptor FindEntity(string entityName, string displayName)
-    {
         return Entities.FirstOrDefault(entity => string.Equals(entity.EntityName, entityName, StringComparison.Ordinal))
             ?? throw new InvalidOperationException(
-                $"The entity type '{displayName}' is not part of the JSONColdStore model.");
+                $"The entity type '{entityName}' is not part of the JSONColdStore model.");
     }
 
-    private static JsonColdStoreEntityDescriptor CreateEntityDescriptor(IEntityType entityType)
+    private static JsonColdStoreEntityDescriptor CreateEntityDescriptor(
+        IEntityType entityType,
+        Func<IEntityType, string> nameOf)
     {
         var primaryKey = entityType.FindPrimaryKey()
             ?? throw new NotSupportedException(
@@ -113,14 +118,14 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             .ToArray();
         var skipCollectionNavigations = entityType.GetSkipNavigations()
             .Where(navigation => navigation.IsCollection)
-            .Select(CreateSkipCollectionNavigationDescriptor)
+            .Select(navigation => CreateSkipCollectionNavigationDescriptor(navigation, nameOf))
             .Where(navigation => navigation is not null)
             .Cast<JsonColdStoreSkipCollectionNavigationDescriptor>()
             .OrderBy(navigation => navigation.Name, StringComparer.Ordinal)
             .ToArray();
 
         return new JsonColdStoreEntityDescriptor(
-            GetStorageEntityName(entityType),
+            nameOf(entityType),
             entityType.ClrType,
             entityType.HasSharedClrType,
             properties,
@@ -155,7 +160,7 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             isShadowProperty);
     }
 
-    private static string GetStorageEntityName(IEntityType entityType) =>
+    private static string GetFullName(IEntityType entityType) =>
         !entityType.HasSharedClrType && !string.IsNullOrWhiteSpace(entityType.ClrType.FullName)
             ? entityType.ClrType.FullName
             : entityType.Name;
@@ -184,7 +189,8 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
     }
 
     private static JsonColdStoreSkipCollectionNavigationDescriptor? CreateSkipCollectionNavigationDescriptor(
-        ISkipNavigation navigation)
+        ISkipNavigation navigation,
+        Func<IEntityType, string> nameOf)
     {
         var propertyInfo = navigation.PropertyInfo;
         var inverse = navigation.Inverse;
@@ -195,7 +201,7 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             navigation.Name,
             navigation.TargetEntityType.ClrType,
             propertyInfo,
-            GetStorageEntityName(navigation.JoinEntityType),
+            nameOf(navigation.JoinEntityType),
             navigation.ForeignKey.Properties.Select(property => property.Name).ToArray(),
             navigation.ForeignKey.PrincipalKey.Properties.Select(property => property.Name).ToArray(),
             inverse.ForeignKey.Properties.Select(property => property.Name).ToArray(),
@@ -229,6 +235,8 @@ internal sealed record JsonColdStoreEntityDescriptor(
     IReadOnlyList<JsonColdStoreCollectionNavigationDescriptor> CollectionNavigations,
     IReadOnlyList<JsonColdStoreSkipCollectionNavigationDescriptor> SkipCollectionNavigations)
 {
+    internal IEntityType? EntityType { get; init; }
+
     internal string CreateRecordId(object? keyValue) => Key.CreateRecordId(keyValue);
 
     internal string CreateRecordIdFromEntity(object entity, IUpdateEntry? updateEntry = null)
