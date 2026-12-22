@@ -717,6 +717,7 @@ internal sealed class JsonColdStoreRecordStore
 
         var completed = 0;
         var failed = 0;
+        var failedDetails = new List<string>();
         foreach (var manifestPath in Directory.GetFiles(pendingDirectory, "*.json"))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -774,15 +775,26 @@ internal sealed class JsonColdStoreRecordStore
             {
                 try
                 {
+                    // The whole manifest is looked at before the first step is applied: with the content of a step gone,
+                    // nothing more is applied and the save is set aside with its staged files.
+                    Journal.CheckBeforeReplay(journal);
                     await Journal.ReplayAsync(journal, cancellationToken);
                 }
-                catch (InvalidDataException)
+                catch (Exception exception) when (exception is InvalidDataException or JsonColdStoreJournalContentMissingException)
                 {
+                    // The note comes BEFORE the setting aside: a kill in between leaves the manifest pending, and the next start
+                    // sets it aside again; a save set aside without its note would never be reported as only half there.
+                    if (exception is JsonColdStoreJournalContentMissingException contentMissing)
+                    {
+                        failedDetails.Add(exception.Message);
+                        await JsonColdStorePartialSaves.WriteNoteAsync(_options, journal.JournalId.ToString("N"), contentMissing, cancellationToken);
+                    }
+
                     await SetAsideAsync(manifestPath, cancellationToken);
                     await _eventLog.AppendAsync(
                         "manifest.failed",
                         manifestId: journal.JournalId,
-                        detail: "unsupported-operation",
+                        detail: exception is JsonColdStoreJournalContentMissingException ? "content-missing" : "unsupported-operation",
                         cancellationToken: cancellationToken);
                     failed++;
                     continue;
@@ -895,6 +907,7 @@ internal sealed class JsonColdStoreRecordStore
             throw new InvalidDataException(
                 $"{failed} save(s) that already counted can't be finished, because their description is damaged. "
                 + $"Their files were kept in '{Path.Combine(_options.DatabaseDirectory, "_transactions", "failed")}'. "
+                + (failedDetails.Count > 0 ? string.Join(" ", failedDetails) + " " : string.Empty)
                 + "Records of such a save can be old or new. The next start works again; "
                 + "check the records, then delete that folder to end this warning.");
         }
