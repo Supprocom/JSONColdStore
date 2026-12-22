@@ -1964,6 +1964,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 plan.Setters[index]?.Invoke(entity, values[index]);
         }
 
+        JsonColdStoreComplexValues.ReadInto(entityType, root, entity, descriptor.EntityName);
         return entity;
     }
 
@@ -2002,7 +2003,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
     }
 
-    private static bool TryGetJsonProperty(
+    internal static bool TryGetJsonProperty(
         JsonElement element,
         string propertyName,
         out JsonElement value)

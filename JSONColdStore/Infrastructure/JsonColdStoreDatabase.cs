@@ -108,7 +108,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         if (deleteWithSave is null && _transactionManager.CurrentJsonColdStoreTransaction is not null)
         {
             var batch = CreateTransactionalSaveBatch(entries, entries[0].Context.Model, modelDescriptor);
-            _transactionManager.EnqueueSaveBatch(batch);
+            await _transactionManager.EnqueueSaveBatchAsync(batch, cancellationToken);
             return batch.Operations.Count;
         }
 
