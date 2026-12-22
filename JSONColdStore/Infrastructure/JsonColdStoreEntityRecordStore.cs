@@ -22,6 +22,7 @@ internal sealed class JsonColdStoreEntityRecordStore
     private static readonly JsonSerializerOptions EntityReadJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = JsonColdStoreMembers.Resolver,
         Converters = { new JsonStringEnumConverter(), new NullableGuidConverter(), new JsonColdStoreDateTimeText.Converter() },
     };
 

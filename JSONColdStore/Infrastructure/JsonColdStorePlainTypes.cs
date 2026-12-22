@@ -6,15 +6,15 @@ using Microsoft.EntityFrameworkCore.ChangeTracking;
 
 namespace JSONColdStore.Infrastructure;
 
-// A class of the app's own is plain when its JSON holds all of it and gives it back: every member that is written can
-// be set again (a setter, init or a constructor parameter), every member is built-in or plain, or a collection of
-// those, and there is no converter of its own. Decided once per type from the serializer's type information.
+// A class of the app's own is plain when its JSON can be read back: every member that reading sets is built-in or
+// plain, or a collection of those, and there is no converter of its own. Decided once per type from the serializer's
+// type information. Whether what is read back holds all of the value is checked on every copy.
 internal static class JsonColdStorePlainTypes
 {
     private static readonly ConcurrentDictionary<Type, bool> Plain = new();
     private static readonly ConcurrentDictionary<Type, bool> Unchanging = new();
 
-    private static readonly JsonSerializerOptions InfoOptions = new() { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+    private static readonly JsonSerializerOptions InfoOptions = new() { TypeInfoResolver = JsonColdStoreMembers.Resolver };
 
     internal static bool IsPlain(Type type) => Plain.GetOrAdd(type, static candidate => IsPlain(candidate, []));
 
@@ -66,11 +66,12 @@ internal static class JsonColdStorePlainTypes
             if (info.Kind != JsonTypeInfoKind.Object || info.PolymorphismOptions is not null)
                 return false;
 
+            // A member that nothing sets (a computed one) says nothing about whether the value can be read back.
             return info.Properties.All(property =>
                 property.Get is null
+                || (property.Set is null && property.AssociatedParameter is null)
                 || (!property.IsExtensionData
                     && property.CustomConverter is null
-                    && (property.Set is not null || property.AssociatedParameter is not null)
                     && IsMember(property.PropertyType, seen)));
         }
         catch (Exception)
