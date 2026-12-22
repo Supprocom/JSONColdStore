@@ -688,15 +688,12 @@ internal sealed class JsonColdStoreEncryptionConversion
         foreach (var directory in Directory.EnumerateDirectories(_root).Order(StringComparer.Ordinal).ToArray())
         {
             var name = Path.GetFileName(directory);
-            if (name.StartsWith('_') || name.StartsWith('.') || string.Equals(name, "entities", StringComparison.Ordinal))
+            // Only the folders the old-layout reader reads for this model are ours, whatever their names start with;
+            // any other folder (a project's Properties or obj folder, a type that left the model) is not touched.
+            if (JsonColdStoreOldLayout.IsStoreFolder(name) || !_legacyFolders.Contains(name))
                 continue;
 
             if (IsLink(directory))
-                continue;
-
-            // Only the folders the old-layout reader reads for this model are ours; any other folder
-            // (a project's Properties or obj folder, a type that left the model) is not touched.
-            if (!_legacyFolders.Contains(name))
                 continue;
 
             foreach (var child in Directory.EnumerateDirectories(directory).Order(StringComparer.Ordinal).ToArray())
