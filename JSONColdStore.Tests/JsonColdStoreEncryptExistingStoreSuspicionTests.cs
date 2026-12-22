@@ -239,8 +239,8 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         var markers = new List<string>(store.Markers);
         string M(string name) { markers.Add(T.Marker(name)); return T.Marker(name); }
 
-        File.WriteAllText(Path.Combine(recordsDirectory, "c9.json.tmp-aaaa"), M("TMPREC"));
-        WriteFile(store.Directory, "_store.json.tmp-bbbb", M("TMPROOT"));
+        File.WriteAllText(Path.Combine(recordsDirectory, "c9.json.tmp-0123456789abcdef0123456789abcdef"), M("TMPREC"));
+        WriteFile(store.Directory, "_store.json.tmp-0123456789abcdef0123456789abcdef", M("TMPROOT"));
         WriteFile(store.Directory, "_transactions/staged/0123456789abcdef0123456789abcdef/0.json", M("ORPHAN"));
         WriteFile(store.Directory, "_transactions/failed/cccc.json", M("FAILED2"));
         var journalId = "fedcba9876543210fedcba9876543210";

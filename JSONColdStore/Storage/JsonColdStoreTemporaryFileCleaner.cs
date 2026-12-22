@@ -2,6 +2,21 @@ namespace JSONColdStore.Storage;
 
 internal static class JsonColdStoreTemporaryFileCleaner
 {
+    /// <summary>
+    /// Whether the file is one <see cref="JsonColdStoreAtomicFileWriter"/> had not renamed yet: its name ends in
+    /// ".tmp-" and 32 lowercase hex digits, or is only that. An old-layout record can have ".tmp-" in its key; its
+    /// name ends in ".json".
+    /// </summary>
+    internal static bool IsTemporaryFile(string path)
+    {
+        const int digits = 32;
+        const string mark = ".tmp-";
+        var name = Path.GetFileName(path.AsSpan());
+        return name.Length >= mark.Length + digits
+            && name[^(mark.Length + digits)..].StartsWith(mark, StringComparison.Ordinal)
+            && name[^digits..].IndexOfAnyExcept("0123456789abcdef".AsSpan()) < 0;
+    }
+
     internal static int DeleteOrphanedAtomicTempFiles(string databaseDirectory)
     {
         if (!JsonColdStoreFileSystem.DirectoryExists(databaseDirectory))
@@ -23,7 +38,7 @@ internal static class JsonColdStoreTemporaryFileCleaner
                          IsSnapshotDirectory,
                          JsonColdStoreFileSystem.IsReparsePointOrUnreadable))
             {
-                if (!Path.GetFileName(file).Contains(".tmp-", StringComparison.Ordinal))
+                if (!IsTemporaryFile(file))
                     continue;
 
                 try

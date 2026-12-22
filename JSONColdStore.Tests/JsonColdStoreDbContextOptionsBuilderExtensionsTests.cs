@@ -3134,9 +3134,9 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         var directory = TestDirectory("diagnostics-temp-" + Guid.NewGuid().ToString("N"));
         var nestedDirectory = Path.Combine(directory, "entities", "Entity", "records");
         var snapshotDirectory = Path.Combine(directory, "_snapshots", "snapshot-1");
-        var rootTemp = Path.Combine(directory, "_store.json.tmp-diagnostic");
-        var nestedTemp = Path.Combine(nestedDirectory, "1.jcs.tmp-diagnostic");
-        var snapshotTemp = Path.Combine(snapshotDirectory, "kept.jcs.tmp-diagnostic");
+        var rootTemp = Path.Combine(directory, "_store.json.tmp-0123456789abcdef0123456789abcdef");
+        var nestedTemp = Path.Combine(nestedDirectory, "1.jcs.tmp-0123456789abcdef0123456789abcdef");
+        var snapshotTemp = Path.Combine(snapshotDirectory, "kept.jcs.tmp-0123456789abcdef0123456789abcdef");
         Directory.CreateDirectory(nestedDirectory);
         Directory.CreateDirectory(snapshotDirectory);
         await File.WriteAllTextAsync(rootTemp, "root temp");
