@@ -29,9 +29,10 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
 
         var materializer = context.GetService<IStructuralTypeMaterializerSource>();
         var showsValues = JsonColdStoreSensitiveData.IsShown(context);
+        var nameOf = JsonColdStoreEntityNames.For(context, model);
         var entities = model.GetEntityTypes()
             .OrderBy(entityType => entityType.Name, StringComparer.Ordinal)
-            .Select(entityType => CreateEntityDescriptor(entityType, showsValues) with
+            .Select(entityType => CreateEntityDescriptor(entityType, showsValues, nameOf) with
             {
                 EntityType = entityType,
                 Materializer = materializer,
@@ -79,8 +80,9 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
     {
         ArgumentNullException.ThrowIfNull(entityType);
 
-        var entityName = GetStorageEntityName(entityType);
-        return FindEntity(entityName, entityType.Name);
+        return Entities.FirstOrDefault(entity => string.Equals(entity.EntityType?.Name, entityType.Name, StringComparison.Ordinal))
+            ?? throw new InvalidOperationException(
+                $"The entity type '{entityType.Name}' is not part of the JSONColdStore model.");
     }
 
     internal JsonColdStoreEntityDescriptor FindEntity(string entityName)
@@ -88,17 +90,15 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
         if (string.IsNullOrWhiteSpace(entityName))
             throw new ArgumentException("An entity name is required.", nameof(entityName));
 
-        return FindEntity(entityName, entityName);
-    }
-
-    private JsonColdStoreEntityDescriptor FindEntity(string entityName, string displayName)
-    {
         return Entities.FirstOrDefault(entity => string.Equals(entity.EntityName, entityName, StringComparison.Ordinal))
             ?? throw new InvalidOperationException(
-                $"The entity type '{displayName}' is not part of the JSONColdStore model.");
+                $"The entity type '{entityName}' is not part of the JSONColdStore model.");
     }
 
-    private static JsonColdStoreEntityDescriptor CreateEntityDescriptor(IEntityType entityType, bool showsValues)
+    private static JsonColdStoreEntityDescriptor CreateEntityDescriptor(
+        IEntityType entityType,
+        bool showsValues,
+        Func<IEntityType, string> nameOf)
     {
         JsonColdStoreComplexValues.ThrowIfUnsupported(entityType);
 
@@ -128,7 +128,7 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
                     properties,
                     index.IsUnique)
                 {
-                    DeclaringEntityName = GetStorageEntityName(index.DeclaringEntityType),
+                    DeclaringEntityName = nameOf(index.DeclaringEntityType),
                 };
             })
             .OrderBy(index => string.Join("|", index.PropertyNames), StringComparer.Ordinal)
@@ -149,14 +149,14 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             .ToArray();
         var skipCollectionNavigations = entityType.GetSkipNavigations()
             .Where(navigation => navigation.IsCollection)
-            .Select(CreateSkipCollectionNavigationDescriptor)
+            .Select(navigation => CreateSkipCollectionNavigationDescriptor(navigation, nameOf))
             .Where(navigation => navigation is not null)
             .Cast<JsonColdStoreSkipCollectionNavigationDescriptor>()
             .OrderBy(navigation => navigation.Name, StringComparer.Ordinal)
             .ToArray();
 
         return new JsonColdStoreEntityDescriptor(
-            GetStorageEntityName(entityType),
+            nameOf(entityType),
             entityType.ClrType,
             entityType.HasSharedClrType,
             properties,
@@ -165,24 +165,26 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             referenceNavigations,
             collectionNavigations,
             skipCollectionNavigations,
-            CreateOwnedNavigationDescriptors(entityType))
+            CreateOwnedNavigationDescriptors(entityType, nameOf))
         {
-            DerivedEntityNames = entityType.GetDerivedTypes().Select(GetStorageEntityName).ToArray(),
-            HierarchyEntityNames = entityType.GetRootType().GetDerivedTypesInclusive().Select(GetStorageEntityName).ToArray(),
+            DerivedEntityNames = entityType.GetDerivedTypes().Select(nameOf).ToArray(),
+            HierarchyEntityNames = entityType.GetRootType().GetDerivedTypesInclusive().Select(nameOf).ToArray(),
             HasOwnedNavigationsHereOrBelow = entityType.GetDerivedTypesInclusive()
-                .Any(type => CreateOwnedNavigationDescriptors(type).Length > 0),
+                .Any(type => CreateOwnedNavigationDescriptors(type, nameOf).Length > 0),
         };
     }
 
     // The owner's side of an ownership: the reference of an OwnsOne or the collection of an OwnsMany.
-    private static JsonColdStoreOwnedNavigationDescriptor[] CreateOwnedNavigationDescriptors(IEntityType entityType) =>
+    private static JsonColdStoreOwnedNavigationDescriptor[] CreateOwnedNavigationDescriptors(
+        IEntityType entityType,
+        Func<IEntityType, string> nameOf) =>
         entityType.GetNavigations()
             .Where(navigation => !navigation.IsOnDependent
                 && navigation.ForeignKey.IsOwnership
                 && !navigation.IsShadowProperty())
             .Select(navigation => new JsonColdStoreOwnedNavigationDescriptor(
                 navigation.Name,
-                GetStorageEntityName(navigation.TargetEntityType),
+                nameOf(navigation.TargetEntityType),
                 navigation.TargetEntityType.ClrType,
                 navigation,
                 navigation.IsCollection,
@@ -218,11 +220,6 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
         };
     }
 
-    private static string GetStorageEntityName(IEntityType entityType) =>
-        !entityType.HasSharedClrType && !string.IsNullOrWhiteSpace(entityType.ClrType.FullName)
-            ? entityType.ClrType.FullName
-            : entityType.Name;
-
     private static JsonColdStoreReferenceNavigationDescriptor? CreateReferenceNavigationDescriptor(
         INavigation navigation,
         IReadOnlyDictionary<string, JsonColdStorePropertyDescriptor> propertiesByName)
@@ -247,7 +244,8 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
     }
 
     private static JsonColdStoreSkipCollectionNavigationDescriptor? CreateSkipCollectionNavigationDescriptor(
-        ISkipNavigation navigation)
+        ISkipNavigation navigation,
+        Func<IEntityType, string> nameOf)
     {
         var propertyInfo = navigation.PropertyInfo;
         var inverse = navigation.Inverse;
@@ -258,7 +256,7 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             navigation.Name,
             navigation.TargetEntityType.ClrType,
             propertyInfo,
-            GetStorageEntityName(navigation.JoinEntityType),
+            nameOf(navigation.JoinEntityType),
             navigation.ForeignKey.Properties.Select(property => property.Name).ToArray(),
             navigation.ForeignKey.PrincipalKey.Properties.Select(property => property.Name).ToArray(),
             inverse.ForeignKey.Properties.Select(property => property.Name).ToArray(),

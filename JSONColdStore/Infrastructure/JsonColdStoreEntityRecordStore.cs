@@ -2311,12 +2311,16 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     {
         var entity = stored.Entities.FirstOrDefault(candidate =>
             string.Equals(candidate.EntityName, descriptor.EntityName, StringComparison.Ordinal));
-        var types = index.Properties.Select(property => property.ClrType.FullName ?? property.ClrType.Name).ToArray();
+        // Without the assembly parts: a version in the name of a generic property type doesn't change the index.
+        var types = index.Properties
+            .Select(property => JsonColdStoreEntityNames.WithoutAssemblyParts(property.ClrType.FullName ?? property.ClrType.Name))
+            .ToArray();
         return entity is not null
             && entity.Indexes.Any(recorded =>
                 recorded.IsUnique == index.IsUnique
                 && recorded.PropertyNames.SequenceEqual(index.PropertyNames, StringComparer.Ordinal)
-                && recorded.PropertyTypeNames.SequenceEqual(types, StringComparer.Ordinal));
+                && recorded.PropertyTypeNames.Select(JsonColdStoreEntityNames.WithoutAssemblyParts)
+                    .SequenceEqual(types, StringComparer.Ordinal));
     }
 
     /// <summary>

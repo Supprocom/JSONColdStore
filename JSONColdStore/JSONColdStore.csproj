@@ -20,6 +20,7 @@ Security: adding a key also encrypts the old-layout folder of a type whose name 
 Security: on Linux and macOS, the new folder of an encrypted store is for its owner only (0700).
 Security: concurrency tokens and row versions had no effect. Now a save over a record that changed since it was read is refused.
 Security: links inside the store's folder are never followed, also when one appears while the store is in use.
+Fixed: records of a generic entity type, such as Box&lt;MyType&gt;, were no longer found after the assembly version of a type argument changed (a .NET update or a new version of the app). A folder the store has keeps its name; a new one is named without assembly and version. An earlier JSONColdStore doesn't see the records of a generic type first stored by this version. If it saves one, it starts a second folder, which this version reads instead when its name matches exactly; a warning names the folder that isn't read.
 New: EF Core value converters (HasConversion) are applied, also to values stored before.
 New: int, long and short keys are generated on add, and items of OwnsMany no longer need a key of their own.
 New: queries that read related records, ExecuteUpdate over derived types, and OfType, is and casts that stopped before are answered.
