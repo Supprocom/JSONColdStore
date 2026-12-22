@@ -14,7 +14,9 @@ Update all programs that use a store together: 0.2.1 and earlier, 0.1.3.2 includ
 Security: a store with an encryption or integrity key moves to file format 4, which binds each file to the store and its place and writes down what was saved. 0.1.3.2 refuses format 4.
 Security: once a store is converted, set UseMinimumFileFormat(4): a store that is not fully in that format is then refused.
 Security: in an encrypted store, record file names no longer show the keys.
-Security: messages and warnings name keys and values only with EnableSensitiveDataLogging.
+Security: messages and warnings name keys and values only with EnableSensitiveDataLogging. A message about a damaged or missing file still names the file, and in a store without encryption the file name shows the key.
+Security: a query filter on the join record of a many-to-many relationship is applied to Include.
+Security: adding a key also encrypts the old-layout folder of a type whose name starts with an underscore.
 Security: on Linux and macOS, the new folder of an encrypted store is for its owner only (0700).
 Security: concurrency tokens and row versions had no effect. Now a save over a record that changed since it was read is refused.
 Security: links inside the store's folder are never followed, also when one appears while the store is in use.
@@ -30,9 +32,16 @@ Fixed: a unique value freed by a change can be taken by another record in the sa
 Fixed: records changed by hand are found by queries and not overwritten by saves.
 Fixed: no other process saves into a store that EnsureDeleted is deleting, and a stopped deletion can be done again.
 Fixed: a store isn't converted while another key id than the one of its files is configured.
+Fixed: loading a record again with Include overwrote relationships that were changed and not saved yet, and could empty a reference.
+Fixed: Contains over a collection with its own comparer, a filter that compares two properties of a record, and an Include whose filter reads an owned object gave wrong rows.
+Fixed: records of the old layout could be left out or lost when an index file lacked them, when a file's name wasn't the key it holds, or when two files held one key. Two that differ now stop the import with an error that names both.
+Fixed: a repair that also had to write the counter file anew could give a key number twice.
+Fixed: ReadJsonColdStoreIndexAsync missed records after an index changed in the model, until the next save.
+Fixed: a change inside an own class that is written differently each time was not saved, and a stored null in a nullable struct came back as a value.
 Changed: if one decimal, double, float or own-comparer key is stored under two spellings, an error names both files; move one out and rebuild the indexes.
 Repair: one damaged record is set aside, however it is damaged; takeFilesAsTheyAre: true keeps the files as they are after a save that is only partly in place, after hashes.json or _heads.json is lost or damaged, or after a single file was restored.
 Changed: with a key, and DbContexts with different models on one store, old-layout files of a type unknown to the converting context are refused; repair with takeFilesAsTheyAre: true from a context that knows it.
+Changed: a filter over a navigation that is only a field stops with an error; it found the navigation empty before.
 Known limit: a record file added by hand under another name than the library's is not found by its key.
 Known limit: changing part of a value whose type can't read it all back rewrites the whole value.
 Known limit: a whole store folder replaced with an older copy of itself isn't noticed.
