@@ -15,7 +15,7 @@ Security: == on a byte[] property, or on a value type of your own without ToStri
 Security: global query filters (HasQueryFilter) had no effect, and FromSql ignored the SQL. Now the filters are applied, one that reads related records stops with an error, and so does FromSql.
 Security: EF Core value converters (HasConversion) are not applied and were silently ignored. A model that has one now stops at first use; allow a property with the annotation JSONColdStore:StoreWithoutConverter. Converters between an enum and its number or text need nothing.
 Security: adding an encryption key to an existing store encrypted nothing. Now the first write with the key encrypts it. Folders that don't belong to the model stay as they are. RequireEncryptedStore refuses store files that are not encrypted.
-Security: links inside the store's folder are never followed: files and folders are opened without them.
+Security: links inside the store's folder are never followed, also when one appears while the store is in use.
 Security: concurrency tokens (IsConcurrencyToken, IsRowVersion) had no effect. Now a save over a record that changed since it was read is refused.
 Security: a store with an encryption or integrity key now checks what it reads against what it last saved, and refuses a file that differs. Its first save converts it to file format 3. In an encrypted store, record file names no longer show the key.
 Security: error messages and warnings name keys only with EnableSensitiveDataLogging.
