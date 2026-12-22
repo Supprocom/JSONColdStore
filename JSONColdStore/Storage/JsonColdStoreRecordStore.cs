@@ -1426,6 +1426,9 @@ internal sealed class JsonColdStoreRecordStore
         {
             using var source = JsonColdStoreSafeFiles.OpenRead(root, recordPath);
             using var copy = JsonColdStoreSafeFiles.CreateNew(root, quarantinePath);
+            // Before the content: a record that only its owner may read must not get a copy that others can read.
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(copy.SafeFileHandle, File.GetUnixFileMode(source.SafeFileHandle));
             source.CopyTo(copy);
         }
         else
