@@ -388,6 +388,35 @@ internal sealed class JsonColdStoreEntityRecordStore
         return (await FindRecordIdAsync(descriptor, keyValues, cancellationToken).ConfigureAwait(false)).RecordId is not null;
     }
 
+    // For the message about a key that is not stored: the other key that the file of its name holds, or nothing.
+    internal async Task<string> DescribeNameHolderAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlyList<object?> keyValues,
+        CancellationToken cancellationToken)
+    {
+        var name = JsonColdStoreKeyNames.For(descriptor.Key, keyValues).OldId;
+        if (descriptor.Key.NeverEncodedName || name is null || !HasRecord(descriptor, name))
+            return "";
+
+        try
+        {
+            var stored = await ReadStoredKeysAsync(descriptor, name, cancellationToken).ConfigureAwait(false);
+            if (stored.Count == 0 || IsKey(descriptor, stored[0], keyValues))
+                return "";
+
+            return " (the file of that name holds key "
+                + (descriptor.Key.ReadsBackExactly()
+                    ? descriptor.Key.DescribeKey(stored[0].Values)
+                    : "(" + string.Join(", ", stored[0].Json) + ")")
+                + ")";
+        }
+        catch (Exception exception) when (JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
+        {
+            // A record that can't be read says nothing about its key.
+            return "";
+        }
+    }
+
     internal async Task<object?> ReadOwnEntityAsync(
         JsonColdStoreEntityDescriptor descriptor,
         object keyValue,

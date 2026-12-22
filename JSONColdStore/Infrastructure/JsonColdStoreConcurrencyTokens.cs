@@ -53,7 +53,8 @@ internal static class JsonColdStoreConcurrencyTokens
                 }
 
                 conflicts.Add(entry);
-                described.Add($"'{descriptor.EntityName}' with key {descriptor.Key.DescribeKey(key)}");
+                described.Add($"'{descriptor.EntityName}' with key {descriptor.Key.DescribeKey(key)}"
+                    + await entityStore.DescribeNameHolderAsync(descriptor, key, cancellationToken).ConfigureAwait(false));
                 continue;
             }
 

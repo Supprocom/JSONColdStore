@@ -1268,7 +1268,8 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         var targetFilter = filterResolver.Find(navigation.TargetClrType);
-        var relatedBySourceRecordId = new Dictionary<string, List<object>>(StringComparer.Ordinal);
+        var relatedBySourceKey = new Dictionary<IReadOnlyList<object?>, List<object>>(
+            JsonColdStoreKeyNames.Grouping(sourceDescriptor.Key));
         var namedKeys = new Dictionary<object, IReadOnlyList<object?>>(ReferenceEqualityComparer.Instance);
         await foreach (var targetEntity in entityStore.ScanEntitiesAsync(
                            targetDescriptor,
@@ -1282,7 +1283,6 @@ internal static class JsonColdStoreQueryExecutor
             if (sourceKeyValue is null)
                 continue;
 
-            var sourceRecordId = JsonColdStoreKeyNames.ExactText(sourceDescriptor.Key, sourceDescriptor.Key.ToKeyValues(sourceKeyValue));
             var related = targetEntity;
             if (resolveTrackedEntities)
                 related = FindTrackedEntity(queryContext, targetDescriptor, related) ?? related;
@@ -1291,10 +1291,10 @@ internal static class JsonColdStoreQueryExecutor
             if (sourceDescriptor.Key.NeedsCheck(childKeyValues))
                 namedKeys[related] = childKeyValues;
 
-            if (!relatedBySourceRecordId.TryGetValue(sourceRecordId, out var sourceRelatedEntities))
+            if (!relatedBySourceKey.TryGetValue(childKeyValues, out var sourceRelatedEntities))
             {
                 sourceRelatedEntities = [];
-                relatedBySourceRecordId.Add(sourceRecordId, sourceRelatedEntities);
+                relatedBySourceKey.Add(childKeyValues, sourceRelatedEntities);
             }
 
             sourceRelatedEntities.Add(related);
@@ -1311,8 +1311,7 @@ internal static class JsonColdStoreQueryExecutor
                 continue;
             }
 
-            var sourceRecordId = JsonColdStoreKeyNames.ExactText(sourceDescriptor.Key, sourceDescriptor.Key.ToKeyValues(sourceKeyValue));
-            if (!relatedBySourceRecordId.TryGetValue(sourceRecordId, out var sourceRelatedEntities))
+            if (!relatedBySourceKey.TryGetValue(sourceDescriptor.Key.ToKeyValues(sourceKeyValue), out var sourceRelatedEntities))
                 sourceRelatedEntities = [];
             else if (namedKeys.Count > 0)
             {

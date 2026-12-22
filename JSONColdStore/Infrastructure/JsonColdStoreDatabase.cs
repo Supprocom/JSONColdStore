@@ -157,13 +157,11 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         // A transaction holds the writer lock from its start to its commit, so comparing here is enough there.
         await JsonColdStoreConcurrencyTokens.ApplyAsync(_options, entries, modelDescriptor, entityStore, cancellationToken);
         ThrowIfRequiredValueMissing(entries);
-        // A key type that leaves no trace in its record, and an update or delete of a key that is not stored
-        // while its name holds another one: refused before anything is written.
+        // A key type that leaves no trace in its record: refused before anything is written.
         var keyedOperations = JsonColdStoreKeyCheck.Collect(entries, modelDescriptor);
         var checkedOperations = JsonColdStoreKeyCheck.Select(keyedOperations, () => entityStore.FolderIgnoresCase).ToList();
         foreach (var operation in checkedOperations)
             JsonColdStoreKeyCheck.ThrowIfRecordCannotTellTheKey(operation);
-        await JsonColdStoreKeyCheck.EnsureStoredKeysAsync(entityStore, checkedOperations, cancellationToken);
         var pendingChanges = await CreatePendingChangesAsync(entries, modelDescriptor, entityStore, cancellationToken);
         entityStore.PendingDeletedRecordIds = pendingChanges.DeletedRecordIdsByEntity;
         await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
