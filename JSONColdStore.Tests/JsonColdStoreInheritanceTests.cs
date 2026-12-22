@@ -264,7 +264,7 @@ public sealed class JsonColdStoreInheritanceTests
         var filtered = Assert.Throws<InvalidOperationException>(() => noTracking.Animals.AsNoTracking().Where(a => a.Id == "d").ToList());
         Assert.Contains("+Dog'", filtered.Message);
         Assert.Contains("+Cat'", filtered.Message);
-        Assert.Contains("/records/d", filtered.Message);
+        AssertNamesBothFiles(filtered.Message, directory, encrypted ? "s_" : "d");
         using var verifier = Open(directory, encrypted);
         var invalid = Assert.Throws<InvalidDataException>(() => verifier.Database.VerifyJsonColdStoreAsync().GetAwaiter().GetResult());
         Assert.Contains("+Dog'", invalid.Message);
@@ -300,10 +300,7 @@ public sealed class JsonColdStoreInheritanceTests
         var invalid = Assert.Throws<InvalidDataException>(() => verifier.Database.VerifyJsonColdStoreAsync().GetAwaiter().GetResult());
         foreach (var message in new[] { found.Message, invalid.Message })
         {
-            var files = System.Text.RegularExpressions.Regex.Matches(message, "entities/([^/ ]+)/records/(h_[a-z2-7]+)");
-            Assert.Equal(2, files.Count);
-            Assert.All(files, file => Assert.Single(System.IO.Directory.GetFiles(
-                Path.Combine(directory, "entities", file.Groups[1].Value, "records"), file.Groups[2].Value + ".*")));
+            AssertNamesBothFiles(message, directory, encrypted ? "t_" : "h_");
         }
     }
 
@@ -316,23 +313,36 @@ public sealed class JsonColdStoreInheritanceTests
         await WriteDirectAsync(context, directory, encrypted, new Cat { Id = "d", Name = "other", Lives = 1 });
 
         using var list = Open(directory, encrypted);
-        AssertStopsWithBothNamed(() => list.Animals.ToList());
+        AssertStopsWithBothNamed(() => list.Animals.ToList(), directory, encrypted);
 
         // The same, when one of the two is already tracked.
         using var second = Open(directory, encrypted);
         Assert.Equal(["c:Cat", "d:Cat"], second.Set<Cat>().ToList().Select(Describe).OrderBy(x => x).ToArray());
-        AssertStopsWithBothNamed(() => second.Animals.Where(a => a.Name == "rex").ToList());
+        AssertStopsWithBothNamed(() => second.Animals.Where(a => a.Name == "rex").ToList(), directory, encrypted);
     }
 
-    private static void AssertStopsWithBothNamed(Func<List<Animal>> query)
+    private static void AssertStopsWithBothNamed(Func<List<Animal>> query, string directory, bool encrypted)
     {
         List<Animal> shown = [];
         var exception = Record.Exception(() => shown = query());
         Assert.True(exception is InvalidOperationException, "shown: " + string.Join(", ", shown.Select(a => Describe(a) + "=" + a.Name)) + " " + exception);
         Assert.Contains("+Dog'", exception!.Message);
         Assert.Contains("+Cat'", exception.Message);
-        Assert.Contains("/records/d", exception.Message);
+        AssertNamesBothFiles(exception.Message, directory, encrypted ? "s_" : "d");
         Assert.Contains("AsNoTracking", exception.Message);
+    }
+
+    // The two record files the message names are there. An encrypted store's names don't show the key.
+    private static void AssertNamesBothFiles(string message, string directory, string nameStart)
+    {
+        var files = System.Text.RegularExpressions.Regex.Matches(message, "entities/([^/ ]+)/records/([A-Za-z0-9_-]+)");
+        Assert.Equal(2, files.Count);
+        Assert.All(files, file =>
+        {
+            Assert.StartsWith(nameStart, file.Groups[2].Value, StringComparison.Ordinal);
+            Assert.Single(System.IO.Directory.GetFiles(
+                Path.Combine(directory, "entities", file.Groups[1].Value, "records"), file.Groups[2].Value + ".*"));
+        });
     }
 
     [Theory, MemberData(nameof(Modes))]
