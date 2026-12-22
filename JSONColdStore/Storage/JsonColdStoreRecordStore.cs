@@ -1599,11 +1599,12 @@ internal sealed class JsonColdStoreRecordStore
                 && (!IsPath(manifest.TargetPathSegments)
                     || (manifest.StagedPathSegments is not null && !IsPath(manifest.StagedPathSegments)));
         if (incomplete)
-            throw new InvalidDataException("The manifest lacks a field a replay needs.");
+            throw new InvalidDataException("The manifest lacks what a replay needs, or names no place in the store.");
     }
 
+    // A name that leads out of the store's folder can never be applied: kept pending, it would stop every later opening.
     private static bool IsPath(string[]? segments) =>
-        segments is { Length: > 0 } && segments.All(segment => !string.IsNullOrEmpty(segment));
+        segments is { Length: > 0 } && segments.All(JsonColdStorePathValidator.IsChildName);
 
     private HashSet<Guid> ReadPendingManifestIds()
     {

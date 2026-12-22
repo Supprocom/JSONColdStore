@@ -645,6 +645,11 @@ public sealed class JsonColdStoreRecoveryTests
     [InlineData("{\"manifestId\":\"" + Id + "\"," + OldTarget + ",\"stagedPathSegments\":[]}")]
     [InlineData("{\"manifestId\":\"" + Id + "\"," + OldTarget + ",\"stagedPathSegments\":[\"\"]}")]
     [InlineData("{\"manifestId\":\"" + Id + "\"," + OldTarget + ",\"operation\":99}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":[{\"action\":\"delete\",\"target\":[\"..\",\"x.json\"]}]}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":[{\"action\":\"delete\",\"target\":[\"entities/x\"]}]}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":[{\"action\":\"publish\",\"target\":[\"a\"],\"staged\":[\"/a\"]}]}")]
+    [InlineData("{\"manifestId\":\"" + Id + "\",\"targetPathSegments\":[\"..\",\"x.json\"],\"operation\":1}")]
+    [InlineData("{\"manifestId\":\"" + Id + "\",\"targetPathSegments\":[\" \"]}")]
     public async Task AManifestThatParsesButLacksWhatAReplayNeedsIsSetAsideOnceAndNeverBreaksTheOpening(string json)
     {
         var root = NewDirectory();
