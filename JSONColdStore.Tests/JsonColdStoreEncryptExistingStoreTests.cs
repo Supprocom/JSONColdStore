@@ -706,6 +706,48 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
         Assert.False((await GetDiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnInterruptedConversionIsFinishedWithAndWithoutRequireEncryptedStore(bool requireEncryptedStore)
+    {
+        var store = await BuildPlainStoreAsync(Variant.Plain);
+        var before = await ReadEverythingAsync(store.Directory, key: null, Variant.Plain);
+        using var key = NewKey();
+        using var cancellation = new CancellationTokenSource();
+        var batches = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => OpenAsync(
+            store,
+            key,
+            new()
+            {
+                BatchFiles = 1,
+                AfterStep = step =>
+                {
+                    if (step == "batch" && ++batches == 3)
+                        cancellation.Cancel();
+                },
+            },
+            cancellation.Token));
+
+        await using (var context = new StoreContext(
+            store.Directory,
+            builder => builder.UseFsyncOnWrite(false).UseEncryption(new JsonColdStoreEncryptionOptions
+            {
+                Key = key,
+                RequireEncryptedStore = requireEncryptedStore,
+            })))
+        {
+            context.Customers.Add(new Customer { Id = "new", Name = Marker("NEW"), City = "newcity", Code = "newcode" });
+            await context.SaveChangesAsync();
+        }
+
+        Assert.Empty(FindMarkers(store.Directory, [.. store.Markers, Marker("NEW")]));
+        var after = await ReadEverythingAsync(store.Directory, key, Variant.Plain);
+        Assert.Equal(before.Customers.OrderBy(c => c.Id), after.Customers.Where(c => c.Id != "new").OrderBy(c => c.Id));
+        Assert.False((await GetDiagnosticsAsync(store.Directory, key)).EncryptionPending);
+    }
+
     [Fact]
     public async Task AConversionStoppedAfterEveryBatchAndStepIsFinishedByTheNextOpen()
     {

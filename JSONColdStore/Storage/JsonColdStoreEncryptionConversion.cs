@@ -593,6 +593,13 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         var files = 0;
         var failures = new List<string>();
+
+        // A snapshot is a store of its own and may not be encrypted yet, so it is opened without
+        // RequireEncryptedStore, which would refuse it.
+        var snapshotOptions = _options with
+        {
+            Encryption = _options.Encryption! with { RequireEncryptedStore = false },
+        };
         foreach (var snapshot in Directory.EnumerateDirectories(snapshotsDirectory).Order(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -612,7 +619,7 @@ internal sealed class JsonColdStoreEncryptionConversion
             try
             {
                 await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
-                    _options with { DatabaseDirectory = snapshot },
+                    snapshotOptions with { DatabaseDirectory = snapshot },
                     acquireWriterLock: true,
                     cancellationToken,
                     _settings,

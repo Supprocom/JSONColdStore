@@ -532,7 +532,102 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
 
-    // ----- 7. a plain manifest in a store that is fully encrypted -----------------------------
+    // ----- 7. plain files in a store that requires encryption --------------------------------
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStoreFileWithoutEncryptionIsRefusedWithRequireEncryptedStore(bool pending)
+    {
+        var directory = T.NewDirectory();
+        using var key = T.NewKey();
+        var configure = RequiringEncryption(key);
+        await SaveTwoCustomersAsync(directory, configure);
+        var (source, added) = await AddPlainRecordAsync(directory);
+
+        // The _store.json of a plain store, changed to say that it is encrypted.
+        var json = File.ReadAllText(Path.Combine(source, "_store.json"))
+            .Replace("\"encryptionEnabled\": false", "\"encryptionEnabled\": true");
+        Assert.Contains("\"encryptionEnabled\": true", json);
+        if (pending)
+            json = json.Replace("\"policy\"", "\"encryptionPending\": true,\n  \"policy\"");
+        File.WriteAllText(Path.Combine(directory, "_store.json"), json);
+        var before = FolderBytes(CustomerRecordsDirectory(directory));
+
+        await using (var context = new T.StoreContext(directory, configure))
+        {
+            context.Customers.Add(T.NewCustomer(3));
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
+            Assert.Contains("requires an encrypted", exception.Message);
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                async () => await context.Database.ReadJsonColdStoreAsync<T.Customer>("a0"));
+        }
+
+        Assert.Equal(before, FolderBytes(CustomerRecordsDirectory(directory)));
+        Assert.False(JsonColdStorePayloadCodec.IsEnvelope(File.ReadAllBytes(added)));
+        Assert.Equal(json, File.ReadAllText(Path.Combine(directory, "_store.json")));
+    }
+
+    [Fact]
+    public async Task AMissingStoreAndModelFileStartNoConversionWithRequireEncryptedStore()
+    {
+        var directory = T.NewDirectory();
+        using var key = T.NewKey();
+        var configure = RequiringEncryption(key);
+        await SaveTwoCustomersAsync(directory, configure);
+        var (_, added) = await AddPlainRecordAsync(directory);
+
+        // The first record by name says whether a folder without _store.json and _model.json was encrypted.
+        Assert.Equal(
+            added,
+            Directory.GetFiles(CustomerRecordsDirectory(directory)).Order(StringComparer.Ordinal).First());
+        File.Delete(Path.Combine(directory, "_store.json"));
+        File.Delete(Path.Combine(directory, "_model.json"));
+        var addedBytes = File.ReadAllBytes(added);
+
+        await using (var context = new T.StoreContext(directory, configure))
+        {
+            context.Customers.Add(T.NewCustomer(3));
+            await context.SaveChangesAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                async () => await context.Database.ReadJsonColdStoreAsync<T.Customer>("a0"));
+            Assert.NotNull(await context.Database.ReadJsonColdStoreAsync<T.Customer>("c1"));
+        }
+
+        Assert.Equal(addedBytes, File.ReadAllBytes(added));
+        Assert.False((await DiagnosticsAsync(directory, key)).EncryptionPending);
+    }
+
+    private static Action<JsonColdStoreOptionsBuilder> RequiringEncryption(JsonColdStoreEncryptionKey key) =>
+        builder => builder
+            .UseFsyncOnWrite(false)
+            .UseEncryption(new JsonColdStoreEncryptionOptions { Key = key, RequireEncryptedStore = true });
+
+    private static async Task SaveTwoCustomersAsync(string directory, Action<JsonColdStoreOptionsBuilder> configure)
+    {
+        await using var context = new T.StoreContext(directory, configure);
+        context.Customers.Add(T.NewCustomer(1));
+        context.Customers.Add(T.NewCustomer(2));
+        await context.SaveChangesAsync();
+    }
+
+    /// <summary>Copies the record of customer a0 from a plain store, the source, into the store.</summary>
+    private static async Task<(string Source, string Added)> AddPlainRecordAsync(string directory)
+    {
+        var source = T.NewDirectory();
+        await using (var context = new T.StoreContext(source, builder => builder.UseFsyncOnWrite(false)))
+        {
+            context.Customers.Add(new T.Customer { Id = "a0", Name = "changed", City = "x", Code = "x" });
+            await context.SaveChangesAsync();
+        }
+
+        var record = Assert.Single(Directory.GetFiles(CustomerRecordsDirectory(source)));
+        var added = Path.Combine(CustomerRecordsDirectory(directory), Path.GetFileName(record));
+        File.Copy(record, added);
+        return (source, added);
+    }
+
+    // ----- 8. a plain manifest in a store that is fully encrypted -----------------------------
 
     [Theory]
     [InlineData("delete", false)]
