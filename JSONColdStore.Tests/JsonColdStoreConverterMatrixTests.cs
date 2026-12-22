@@ -111,7 +111,9 @@ public sealed class JsonColdStoreConverterMatrixTests
             if (memory)
                 builder.UseInMemoryDatabase("matrix-" + Guid.NewGuid().ToString("N"));
             else
-                builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+                builder.UseJsonColdStoreDatabase(directory, store => store
+                    .UseFsyncOnWrite(false)
+                    .UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
             builder.ReplaceService<IModelCacheKeyFactory, MatrixKeyFactory>();
             builder.EnableServiceProviderCaching(true);
             var key = place + "|" + typeof(T).FullName + "|" + provider.FullName;

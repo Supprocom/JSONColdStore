@@ -93,7 +93,9 @@ public sealed class JsonColdStoreConverterKeyTests : IDisposable
     private sealed class Db(string root) : DbContext
     {
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
-            options.UseJsonColdStoreDatabase(root, store => store.UseFsyncOnWrite(false));
+            options.UseJsonColdStoreDatabase(root, store => store
+                .UseFsyncOnWrite(false)
+                .UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {

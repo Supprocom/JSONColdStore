@@ -136,7 +136,7 @@ public sealed class JsonColdStoreBoundFilesTests
     {
         var store = await BuildPlainStoreAsync(Plain);
         int customers;
-        await using (var plain = new StoreContext(store.Directory, Configure(Plain)))
+        await using (var plain = new StoreContext(store.Directory, Listing(null)))
             customers = (await plain.Customers.ToListAsync()).Count;
         using var key = NewKey();
         var options = Options(store.Directory, key);
@@ -706,7 +706,14 @@ public sealed class JsonColdStoreBoundFilesTests
     }
 
     private static StoreContext Open(string directory, JsonColdStoreEncryptionKey key) =>
-        new(directory, Configure(Plain, key));
+        new(directory, Listing(key));
+
+    // These tests read whole sets.
+    private static Action<JsonColdStoreOptionsBuilder> Listing(JsonColdStoreEncryptionKey? key) => builder =>
+    {
+        Configure(Plain, key).Apply(builder);
+        builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
+    };
 
     private static JsonColdStoreOptions Options(string directory, JsonColdStoreEncryptionKey key) =>
         Configure(Plain, key).Build(directory);
