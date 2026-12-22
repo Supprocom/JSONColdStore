@@ -2259,8 +2259,9 @@ internal sealed record JsonColdStoreQueryPlan(
         var ignoredFilters = ResolveIgnoredFilters(queryContext, builder);
         AddModelQueryFilters(builder, queryContext, ignoredFilters);
         // EntityEntry.GetDatabaseValues and Reload ask for every property with EF.Property in a projection.
-        if (builder.Projection is { } projection)
+        if (builder.Projection is { } written)
         {
+            var projection = OverEntity(written, builder.EntityType);
             builder.Projection = Expression.Lambda(
                 projection.Type,
                 JsonColdStoreQueryNormalizer.Normalize(projection.Body, queryContext.Context.Model),
@@ -2684,10 +2685,20 @@ internal sealed record JsonColdStoreQueryPlan(
 
     private static void AddFilters(JsonColdStoreQueryPlanBuilder builder, Expression expression)
     {
-        var lambda = UnquoteLambda(expression);
+        var lambda = OverEntity(UnquoteLambda(expression), builder.EntityType);
         var body = JsonColdStoreQueryNormalizer.Normalize(lambda.Body, builder.Model);
         foreach (var filterBody in SplitConjunction(body))
             builder.Filters.Add(Expression.Lambda(filterBody, lambda.Parameters));
+    }
+
+    // GetDatabaseValues and Reload type the entity as object in their filter and projection.
+    private static LambdaExpression OverEntity(LambdaExpression lambda, Type entityType)
+    {
+        if (lambda.Parameters is not [var parameter] || parameter.Type != typeof(object))
+            return lambda;
+
+        var entity = Expression.Parameter(entityType, parameter.Name);
+        return Expression.Lambda(ReplacingExpressionVisitor.Replace(parameter, entity, lambda.Body), entity);
     }
 
     private static IEnumerable<Expression> SplitConjunction(Expression expression)
