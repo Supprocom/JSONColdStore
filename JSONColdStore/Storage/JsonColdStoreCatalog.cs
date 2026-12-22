@@ -480,8 +480,20 @@ internal sealed class JsonColdStoreCatalog
                 },
                 StoreFilePath);
 
-    private byte[] DecodeMetadata(ReadOnlySpan<byte> bytes) =>
-        JsonColdStorePayloadCodec.IsEnvelope(bytes)
+    private byte[] DecodeMetadata(ReadOnlySpan<byte> bytes)
+    {
+        // A store file in an envelope that is not encrypted was written with an integrity key. One without that
+        // key's checksum, or without the key to check it, is refused before it is unpacked.
+        if (JsonColdStorePayloadCodec.IsPlainEnvelope(bytes))
+        {
+            if (!JsonColdStorePayloadCodec.HasKeyedChecksum(bytes))
+                throw NoKeyedChecksum();
+
+            if (_options.Integrity.Key is null)
+                throw NoIntegrityKey();
+        }
+
+        return JsonColdStorePayloadCodec.IsEnvelope(bytes)
             // A checksum the file has is verified here; which one it has to have is checked against what it says.
             ? JsonColdStorePayloadCodec.Decode(
                 bytes,
@@ -496,6 +508,14 @@ internal sealed class JsonColdStoreCatalog
                 },
                 StoreFilePath)
             : bytes.ToArray();
+    }
+
+    private static InvalidOperationException NoIntegrityKey() => new(
+        "This store was written with an integrity key, and none is configured. Nothing was changed.");
+
+    private static InvalidOperationException NoKeyedChecksum() => new(
+        "_store.json carries no keyed checksum, and the store has an integrity key. Nothing was changed. "
+        + "Restore _store.json from a backup.");
 
     // What the store file says about the files has to fit what it is itself.
     private void ValidateFileFormat(JsonColdStoreStoreMetadata metadata, ReadOnlySpan<byte> bytes)
@@ -515,20 +535,13 @@ internal sealed class JsonColdStoreCatalog
         }
 
         if (metadata.KeyedChecksums && !keyConfigured)
-        {
-            throw new InvalidOperationException(
-                "This store was written with an integrity key, and none is configured. Nothing was changed.");
-        }
+            throw NoIntegrityKey();
 
         // Only an encrypted store file may still be without one: the integrity key is being added to the store.
         if (keyConfigured
             && !JsonColdStorePayloadCodec.HasKeyedChecksum(bytes)
             && (metadata.KeyedChecksums || !JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes)))
-        {
-            throw new InvalidOperationException(
-                "_store.json carries no keyed checksum, and the store has an integrity key. Nothing was changed. "
-                + "Restore _store.json from a backup.");
-        }
+            throw NoKeyedChecksum();
     }
 
     private JsonColdStoreOptions CreateMetadataCodecOptions() =>
