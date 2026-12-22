@@ -350,8 +350,9 @@ public sealed class JsonColdStoreOldIndexTests
 
         Assert.Contains(".json", exception.Message, StringComparison.Ordinal);
         Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
-        Assert.Empty(Directory.GetFiles(Path.Combine(directory, "entities"), "*.json", SearchOption.AllDirectories)
-            .Where(file => Path.GetFileName(Path.GetDirectoryName(file)) == "indexes"));
+        Assert.DoesNotContain(
+            Directory.GetFiles(Path.Combine(directory, "entities"), "*.json", SearchOption.AllDirectories),
+            file => Path.GetFileName(Path.GetDirectoryName(file)) == "indexes");
     }
 
     [Fact]
