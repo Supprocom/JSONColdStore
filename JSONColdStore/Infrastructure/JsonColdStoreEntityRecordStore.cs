@@ -180,37 +180,6 @@ internal sealed class JsonColdStoreEntityRecordStore
         await CommitIfStandaloneAsync(cancellationToken);
     }
 
-    internal async Task WriteEntityAsync(
-        JsonColdStoreTransactionalWrite write,
-        IReadOnlySet<string>? ignoredRecordIds,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(write);
-
-        await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
-        await BuildMissingIndexFilesAsync(write.Descriptor, cancellationToken);
-        await EnsureUniqueIndexesAsync(
-            write.Descriptor,
-            write.RecordId,
-            write.IndexValues,
-            ignoredRecordIds,
-            cancellationToken);
-
-        var hash = _session.Records.StageRecordWrite(
-            _batch,
-            write.Descriptor.EntityName,
-            write.RecordId,
-            write.Payload);
-        await _hashStore.SetAsync(write.Descriptor.EntityName, write.RecordId, hash, cancellationToken);
-        await UpsertIndexesAsync(
-            write.Descriptor,
-            write.RecordId,
-            write.IndexValues,
-            cancellationToken);
-        StageLegacyRecordDelete(write.Descriptor, write.RecordId);
-        await CommitIfStandaloneAsync(cancellationToken);
-    }
-
     internal async Task ValidateUniqueIndexesAsync(
         object entity,
         Type entityType,
@@ -259,23 +228,6 @@ internal sealed class JsonColdStoreEntityRecordStore
             recordId,
             ignoredRecordIds,
             updateEntry,
-            cancellationToken);
-    }
-
-    internal async Task ValidateUniqueIndexesAsync(
-        JsonColdStoreTransactionalWrite write,
-        IReadOnlySet<string>? ignoredRecordIds = null,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(write);
-
-        await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
-        await BuildMissingIndexFilesAsync(write.Descriptor, cancellationToken);
-        await EnsureUniqueIndexesAsync(
-            write.Descriptor,
-            write.RecordId,
-            write.IndexValues,
-            ignoredRecordIds,
             cancellationToken);
     }
 
@@ -1167,21 +1119,6 @@ internal sealed class JsonColdStoreEntityRecordStore
         await CommitIfStandaloneAsync(cancellationToken);
     }
 
-    internal async Task DeleteEntityAsync(
-        JsonColdStoreTransactionalDelete delete,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(delete);
-
-        await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
-        await BuildMissingIndexFilesAsync(delete.Descriptor, cancellationToken);
-        _session.Records.StageRecordDelete(_batch, delete.Descriptor.EntityName, delete.RecordId);
-        await _hashStore.RemoveAsync(delete.Descriptor.EntityName, delete.RecordId, cancellationToken);
-        await RemoveIndexesAsync(delete.Descriptor, delete.RecordId, cancellationToken);
-        StageLegacyRecordDelete(delete.Descriptor, delete.RecordId);
-        await CommitIfStandaloneAsync(cancellationToken);
-    }
-
     private void StageLegacyRecordDelete(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
         _session.Records.StageDeleteIfExists(
             _batch,
@@ -1379,23 +1316,6 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
     }
 
-    private async Task UpsertIndexesAsync(
-        JsonColdStoreEntityDescriptor descriptor,
-        string recordId,
-        IReadOnlyList<JsonColdStoreTransactionalIndexValue> indexValues,
-        CancellationToken cancellationToken)
-    {
-        foreach (var indexValue in indexValues)
-        {
-            await _indexStore.UpsertAsync(
-                descriptor.EntityName,
-                indexValue.Index.StorageName,
-                indexValue.IndexKey,
-                recordId,
-                cancellationToken);
-        }
-    }
-
     private Task EnsureUniqueIndexesAsync(
         JsonColdStoreEntityDescriptor descriptor,
         object entity,
@@ -1448,46 +1368,6 @@ internal sealed class JsonColdStoreEntityRecordStore
                 indexKey,
                 ignoredRecordIds,
                 updateEntry,
-                cancellationToken);
-        }
-    }
-
-    private async Task EnsureUniqueIndexesAsync(
-        JsonColdStoreEntityDescriptor descriptor,
-        string recordId,
-        IReadOnlyList<JsonColdStoreTransactionalIndexValue> indexValues,
-        IReadOnlySet<string>? ignoredRecordIds,
-        CancellationToken cancellationToken)
-    {
-        foreach (var indexValue in indexValues.Where(value => value.Index.IsUnique))
-        {
-            var index = indexValue.Index;
-            var currentRecordIds = await _indexStore.ReadRecordIdsAsync(
-                descriptor.EntityName,
-                index.StorageName,
-                indexValue.IndexKey,
-                cancellationToken);
-
-            foreach (var currentRecordId in currentRecordIds)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (IsSameRecord(currentRecordId, recordId)
-                    || IsIgnoredRecord(currentRecordId, ignoredRecordIds))
-                {
-                    continue;
-                }
-
-                if (_session.Records.RecordExists(descriptor.EntityName, currentRecordId, _batch))
-                    ThrowUniqueIndexConflict(descriptor, index);
-            }
-
-            await EnsureLegacyUniqueIndexAsync(
-                descriptor,
-                index,
-                recordId,
-                indexValue.IndexKey,
-                indexValue.Values.FirstOrDefault() ?? string.Empty,
-                ignoredRecordIds,
                 cancellationToken);
         }
     }

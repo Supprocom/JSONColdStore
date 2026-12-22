@@ -29,6 +29,17 @@ internal sealed class JsonColdStoreJournalBatch
         _files.Clear();
     }
 
+    /// <summary>A batch with the same changes, to stage a save into: kept only if the whole save succeeds.</summary>
+    internal JsonColdStoreJournalBatch Clone()
+    {
+        var clone = new JsonColdStoreJournalBatch();
+        foreach (var (key, position) in _positions)
+            clone._positions[key] = position;
+
+        clone._files.AddRange(_files);
+        return clone;
+    }
+
     /// <summary>
     /// Whether the batch holds a change for the path. <paramref name="content"/> is null when the
     /// change is a delete.

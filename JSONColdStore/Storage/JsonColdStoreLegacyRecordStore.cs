@@ -34,6 +34,14 @@ internal sealed class JsonColdStoreLegacyRecordStore
         _options = options ?? throw new ArgumentNullException(nameof(options));
     }
 
+    /// <summary>The changes a transaction has staged: a legacy file it deleted (because the record was imported or deleted) is gone.</summary>
+    internal JsonColdStoreJournalBatch? Overlay { get; set; }
+
+    private bool IsStagedDelete(string fullPath) =>
+        Overlay is not null
+        && Overlay.TryGet(Path.GetRelativePath(_options.DatabaseDirectory, fullPath).Split(Path.DirectorySeparatorChar), out var content)
+        && content is null;
+
     /// <summary>Whether the old layout holds any record file for the entity type.</summary>
     internal bool HasAnyRecordFile(JsonColdStoreEntityDescriptor descriptor)
     {
@@ -55,7 +63,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (!LegacyDirectoryExistsAndIsSafe(GetEntityDirectory(descriptor)))
             return false;
 
-        return LegacyRecordFileExists(descriptor, recordId);
+        return LegacyRecordFileExists(descriptor, recordId) && !IsStagedDelete(GetRecordPath(descriptor, recordId));
     }
 
     /// <summary>Whether the old layout holds a record of the entity that has not been imported yet.</summary>
@@ -68,7 +76,8 @@ internal sealed class JsonColdStoreLegacyRecordStore
         var entityDirectory = GetEntityDirectory(descriptor);
         return LegacyDirectoryExistsAndIsSafe(entityDirectory)
             && Directory.EnumerateFiles(entityDirectory, "*.json").Any(file =>
-                JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName(Path.GetFileName(file), out _));
+                JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName(Path.GetFileName(file), out _)
+                && !IsStagedDelete(file));
     }
 
     internal async Task<byte[]> ReadRecordAsync(
@@ -117,7 +126,8 @@ internal sealed class JsonColdStoreLegacyRecordStore
 
             if (!JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName(
                     Path.GetFileName(file),
-                    out var recordId))
+                    out var recordId)
+                || IsStagedDelete(file))
             {
                 continue;
             }
