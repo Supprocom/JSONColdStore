@@ -10,9 +10,12 @@
     <PackageLicenseFile>PACKAGE-LICENSE.txt</PackageLicenseFile>
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
     <PackageReleaseNotes>0.2.2 is a security update. Please update. Make a copy of your store first: a store with an encryption or integrity key, or with value converters, is converted by its first save, and there's no way back.
-Update all programs that use a store together: 0.2.1 and earlier can't open a converted store, or one that holds a key under a new kind of name. Other plain stores stay readable by them.
-Security: a store with an encryption or integrity key moves to file format 3, which binds each file to the store and its place and writes down what was saved.
-Security: once a store is converted, set UseMinimumFileFormat(3): a store that is not fully in that format is then refused.
+Update all programs that use a store together: 0.2.1 and earlier, 0.1.3.2 included, can't open a converted store, or one that holds a key under a new kind of name. Other plain stores stay readable by them.
+Security: a store with an encryption or integrity key moves to file format 4, which binds each file to the store and its place and writes down what was saved. 0.1.3.2 refuses format 4.
+Security: once a store is converted, set UseMinimumFileFormat(4): a store that is not fully in that format is then refused.
+Security: in an encrypted store, record file names no longer show the keys.
+Security: messages and warnings name keys and values only with EnableSensitiveDataLogging.
+Security: on Linux and macOS, the new folder of an encrypted store is for its owner only (0700).
 Security: concurrency tokens and row versions had no effect. Now a save over a record that changed since it was read is refused.
 New: EF Core value converters (HasConversion) are applied, also to values stored before.
 New: int, long and short keys are generated on add, and items of OwnsMany no longer need a key of their own.
@@ -25,7 +28,8 @@ Fixed: queries with missing related values, and paging followed by further steps
 Fixed: a unique value freed by a change can be taken by another record in the same save.
 Fixed: records changed by hand are found by queries and not overwritten by saves.
 Changed: if one decimal, double, float or own-comparer key is stored under two spellings, an error names both files; move one out and rebuild the indexes.
-Repair: takeFilesAsTheyAre: true keeps the files as they are after a save that is only partly in place, after hashes.json or _heads.json is lost or damaged, or after a single file was restored.
+Repair: one damaged record is set aside, however it is damaged; takeFilesAsTheyAre: true keeps the files as they are after a save that is only partly in place, after hashes.json or _heads.json is lost or damaged, or after a single file was restored.
+Changed: with a key, and DbContexts with different models on one store, old-layout files of a type unknown to the converting context are refused; repair with takeFilesAsTheyAre: true from a context that knows it.
 Known limit: a record file added by hand under another name than the library's is not found by its key.
 Known limit: changing part of a value whose type can't read it all back rewrites the whole value.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
