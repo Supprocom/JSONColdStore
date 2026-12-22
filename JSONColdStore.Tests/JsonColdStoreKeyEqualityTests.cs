@@ -195,7 +195,14 @@ public sealed class JsonColdStoreKeyEqualityTests
         Assert.IsType<DecimalDerived>(context.Bases.Single(row => row.Id == 2.500m));
         Assert.Equal("base", context.Bases.Single(row => row.Id == 1.00m).Name);
         Assert.Null(context.Set<DecimalDerived>().FirstOrDefault(row => row.Id == 1.0m));
-        Assert.Equal(1, context.Bases.Where(row => row.Id == 2.5m).ExecuteUpdate(update => update.SetProperty(row => row.Name, "changed")));
+        // Refused in 0.2.1: every match would be written with the base type's descriptor.
+        Assert.Throws<NotSupportedException>(
+            () => context.Bases.Where(row => row.Id == 2.5m).ExecuteUpdate(update => update.SetProperty(row => row.Name, "changed")));
+        using var after = new KeyContext(directory);
+        var derived = Assert.IsType<DecimalDerived>(after.Bases.Single(row => row.Id == 2.5m));
+        Assert.Equal("derived", derived.Name);
+        Assert.Equal("x", derived.Extra);
+        Assert.Equal("base", after.Bases.Single(row => row.Id == 1.00m).Name);
     }
 
     [Fact]
