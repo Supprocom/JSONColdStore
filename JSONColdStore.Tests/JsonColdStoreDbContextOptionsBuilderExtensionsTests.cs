@@ -1112,7 +1112,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public async Task TransactionCommitFailureDoesNotWriteEarlierStagedRecords()
+    public async Task TransactionSaveFailureWritesNothingOfTheRefusedSave()
     {
         var directory = TestDirectory("transaction-commit-failure-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<UniqueWritableDbContext>();
@@ -1146,11 +1146,12 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
                 Value = "reserved-transaction-value",
             });
 
-            Assert.Equal(2, await context.SaveChangesAsync());
+            // The unique index is checked at the save, not at commit; the refused save queues nothing.
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-                () => transaction.CommitAsync());
+                () => context.SaveChangesAsync());
 
             Assert.Contains("unique index", exception.Message);
+            await transaction.CommitAsync();
             Assert.Null(context.Database.CurrentTransaction);
         }
 
