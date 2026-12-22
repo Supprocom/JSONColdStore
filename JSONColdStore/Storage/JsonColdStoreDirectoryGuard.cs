@@ -2,34 +2,18 @@ namespace JSONColdStore.Storage;
 
 internal static class JsonColdStoreDirectoryGuard
 {
+    /// <summary>Creates the folder in the store, and the store's own, where they are missing.</summary>
     internal static string CreateDirectory(
-        string databaseDirectory,
+        JsonColdStoreOptions options,
         params ReadOnlySpan<string> pathSegments)
     {
-        var root = CreateDatabaseRoot(databaseDirectory);
-
+        var root = CreateDatabaseRoot(options);
         if (pathSegments.Length == 0)
             return root;
 
-        var directorySegments = new List<string>(pathSegments.Length);
-        foreach (var segment in pathSegments)
-        {
-            directorySegments.Add(segment);
-            var directory = JsonColdStorePathValidator.GetSafeChildPath(
-                root,
-                [.. directorySegments]);
-
-            if (JsonColdStoreFileSystem.DirectoryExists(directory))
-            {
-                ThrowIfReparsePoint(directory);
-                continue;
-            }
-
-            Directory.CreateDirectory(directory);
-            ThrowIfReparsePoint(directory);
-        }
-
-        return JsonColdStorePathValidator.GetSafeChildPath(root, pathSegments);
+        var directory = JsonColdStorePathValidator.GetSafeChildPath(root, pathSegments);
+        JsonColdStoreSafeFiles.CreateFolder(options.RootDirectory, directory);
+        return directory;
     }
 
     /// <summary>
@@ -53,25 +37,22 @@ internal static class JsonColdStoreDirectoryGuard
     /// Creates the store's folder where it is missing. On Linux and macOS the new folder of a store with an
     /// encryption key is for its owner only, and with it all it holds. An existing folder keeps its permissions.
     /// </summary>
-    internal static string CreateDatabaseRoot(JsonColdStoreOptions options) =>
-        CreateDatabaseRoot(options.DatabaseDirectory, ownerOnly: options.Encryption is not null);
+    internal static string CreateDatabaseRoot(JsonColdStoreOptions options)
+    {
+        if (options.OuterDirectory is null)
+            return CreateDatabaseRoot(options.DatabaseDirectory, ownerOnly: options.Encryption is not null);
 
-    private static string CreateDatabaseRoot(string databaseDirectory, bool ownerOnly = false)
+        var directory = JsonColdStorePathValidator.NormalizeDatabaseDirectory(options.DatabaseDirectory);
+        JsonColdStoreSafeFiles.CreateFolder(options.OuterDirectory, directory);
+        return directory;
+    }
+
+    internal static string CreateDatabaseRoot(string databaseDirectory, bool ownerOnly)
     {
         var root = JsonColdStorePathValidator.NormalizeDatabaseDirectory(databaseDirectory);
         try
         {
-            if (ownerOnly && !OperatingSystem.IsWindows() && !JsonColdStoreFileSystem.DirectoryExists(root))
-            {
-                // The folders above it are created as usual.
-                if (Path.GetDirectoryName(root) is { } parent)
-                    Directory.CreateDirectory(parent);
-                Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            }
-            else
-            {
-                Directory.CreateDirectory(root);
-            }
+            JsonColdStoreSafeFiles.CreateRoot(root, ownerOnly);
         }
         catch (IOException ex) when (JsonColdStoreFileSystem.FileExists(root))
         {

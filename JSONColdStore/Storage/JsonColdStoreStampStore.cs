@@ -47,11 +47,8 @@ internal sealed class JsonColdStoreStampStore
 
         var empty = ImmutableSortedDictionary.Create<string, JsonColdStoreFileStamp>(StringComparer.Ordinal);
         var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. segments]);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(path, "The JSONColdStore stamp document cannot be a reparse point.");
-        if (!JsonColdStoreFileSystem.FileExists(path))
+        if (!JsonColdStoreFileSystem.FileOrLinkExists(path))
             return (false, empty);
-
-        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, segments);
 
         var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
             .ConfigureAwait(false);

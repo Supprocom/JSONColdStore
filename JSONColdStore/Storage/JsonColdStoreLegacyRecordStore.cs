@@ -96,9 +96,6 @@ internal sealed class JsonColdStoreLegacyRecordStore
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         ValidateLegacyRecordId(recordId);
-        ThrowIfExistingLegacyDirectoryIsReparsePoint(
-            GetEntityDirectory(descriptor),
-            "The legacy entity directory cannot be a reparse point.");
 
         var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(
             _options,
@@ -301,16 +298,9 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (!JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
             return;
 
-        ThrowIfExistingLegacyDirectoryIsReparsePoint(
-            GetEntityDirectory(descriptor),
-            "The legacy entity directory cannot be a reparse point.");
-
         var recordPath = GetRecordPath(descriptor, recordId);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            recordPath,
-            "The legacy record delete target cannot be a reparse point.");
-        if (JsonColdStoreFileSystem.FileExists(recordPath))
-            File.Delete(recordPath);
+        if (JsonColdStoreFileSystem.FileOrLinkExists(recordPath))
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, recordPath);
     }
 
     /// <summary>The full path of the record's legacy-layout file, or null when it has none to delete.</summary>
@@ -332,7 +322,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
         var folder = GetLegacyEntityDirectoryName(descriptor);
         ThrowIfPresenceIsNotListed(folder, recordId, recordPath, exists);
         if (exists && Compared)
-            ThrowIfNotAsListed(folder, recordId, recordPath, JsonColdStoreFileReader.ReadAllBytesShared(recordPath));
+            ThrowIfNotAsListed(folder, recordId, recordPath, JsonColdStoreSafeFiles.ReadAllBytes(_options.RootDirectory, recordPath));
 
         return exists ? recordPath : null;
     }
@@ -435,16 +425,9 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (!descriptor.IsSharedType)
             return;
 
-        ThrowIfExistingLegacyDirectoryIsReparsePoint(
-            GetSharedRowsDirectory(descriptor),
-            "The legacy shared rows directory cannot be a reparse point.");
-
         var rowsPath = GetSharedRowsPath(descriptor);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            rowsPath,
-            "The legacy shared rows delete target cannot be a reparse point.");
-        if (JsonColdStoreFileSystem.FileExists(rowsPath))
-            File.Delete(rowsPath);
+        if (JsonColdStoreFileSystem.FileOrLinkExists(rowsPath))
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, rowsPath);
     }
 
     private static Dictionary<string, object?> CreateSharedRowEntity(

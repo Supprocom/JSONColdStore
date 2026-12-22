@@ -21,6 +21,15 @@ public sealed record JsonColdStoreOptions
     /// </summary>
     public int MinimumFileFormat { get; init; } = 1;
 
+    // Set while a snapshot is opened as a store: the folder of the store it lies in.
+    internal string? OuterDirectory { get; init; }
+
+    /// <summary>
+    /// The folder from which every file is opened without following a link. What is above it is trusted, so for a
+    /// snapshot it is the folder of the store around it.
+    /// </summary>
+    internal string RootDirectory => OuterDirectory ?? DatabaseDirectory;
+
     // Set by a repair that was asked to take the files as they are: it may open a store whose files are saved ones
     // while its _store.json is missing or of the first format.
     internal bool TakesFilesAsTheyAre { get; init; }

@@ -29,17 +29,17 @@ internal static class JsonColdStoreCounters
     {
         cancellationToken.ThrowIfCancellationRequested();
         var path = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, "_transactions", FileName);
-        if (!JsonColdStoreFileSystem.FileExists(path))
+        if (!JsonColdStoreFileSystem.FileOrLinkExists(path))
         {
             ThrowIfNotAsSaved(options);
             return Task.FromResult(new Dictionary<string, ulong>(StringComparer.Ordinal));
         }
 
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(path, "The JSONColdStore counter file cannot be a reparse point.");
         Dictionary<string, ulong> counters;
         try
         {
-            counters = JsonSerializer.Deserialize<Dictionary<string, ulong>>(JsonColdStoreFileReader.ReadAllBytesShared(path))
+            counters = JsonSerializer.Deserialize<Dictionary<string, ulong>>(
+                    JsonColdStoreSafeFiles.ReadAllBytes(options.RootDirectory, path))
                 ?? throw Unreadable(options, path, null);
         }
         catch (JsonException exception)

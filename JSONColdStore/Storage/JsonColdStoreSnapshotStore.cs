@@ -29,12 +29,12 @@ internal sealed class JsonColdStoreSnapshotStore
         CancellationToken cancellationToken = default)
     {
         var snapshotRoot = JsonColdStoreDirectoryGuard.CreateDirectory(
-            _options.DatabaseDirectory,
+            _options,
             SnapshotDirectoryName);
 
         // Only a snapshot's own writer lock holds this, so what is left here is from a snapshot that died.
         foreach (var leftover in Directory.EnumerateDirectories(snapshotRoot, IncompletePrefix + "*"))
-            DeleteSnapshotDirectoryIfSafe(leftover);
+            DeleteSnapshotDirectoryIfSafe(_options.RootDirectory, leftover);
 
         var snapshotName = DateTimeOffset.UtcNow.ToString(
             "yyyyMMddHHmmssfffffff",
@@ -42,7 +42,7 @@ internal sealed class JsonColdStoreSnapshotStore
             + "-"
             + Guid.NewGuid().ToString("N");
         var incompleteDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
-            _options.DatabaseDirectory,
+            _options,
             SnapshotDirectoryName,
             IncompletePrefix + snapshotName);
 
@@ -60,7 +60,7 @@ internal sealed class JsonColdStoreSnapshotStore
                     incompleteDirectory,
                     targetSegments);
 
-                CreateSafeSnapshotTargetDirectory(incompleteDirectory, targetSegments);
+                JsonColdStoreSafeFiles.CreateFolder(_options.RootDirectory, Path.GetDirectoryName(targetPath)!);
                 await CopyFileAsync(sourceFile, targetPath, cancellationToken).ConfigureAwait(false);
                 copiedFiles++;
             }
@@ -69,7 +69,7 @@ internal sealed class JsonColdStoreSnapshotStore
 
             // The rename is the commit point: before it there is no snapshot, after it a complete one.
             var snapshotDirectory = Path.Combine(snapshotRoot, snapshotName);
-            Directory.Move(incompleteDirectory, snapshotDirectory);
+            JsonColdStoreSafeFiles.Move(_options.RootDirectory, incompleteDirectory, snapshotDirectory, overwrite: false);
 
             var deletedSnapshots = PruneSnapshots(snapshotRoot);
             return new JsonColdStoreSnapshotResult(
@@ -79,7 +79,7 @@ internal sealed class JsonColdStoreSnapshotStore
         }
         catch
         {
-            DeleteIncompleteSnapshot(incompleteDirectory);
+            DeleteSnapshotDirectoryIfSafe(_options.RootDirectory, incompleteDirectory);
             throw;
         }
     }
@@ -90,13 +90,9 @@ internal sealed class JsonColdStoreSnapshotStore
         CancellationToken cancellationToken)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new { files, created = DateTimeOffset.UtcNow });
-        await using var target = new FileStream(
-            Path.Combine(snapshotDirectory, MetadataFileName),
-            FileMode.CreateNew,
-            FileAccess.Write,
-            FileShare.None,
-            bufferSize: 4096,
-            FileOptions.Asynchronous);
+        await using var target = JsonColdStoreSafeFiles.CreateNew(
+            _options.RootDirectory,
+            Path.Combine(snapshotDirectory, MetadataFileName));
         await target.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
         if (_options.FsyncOnWrite)
             target.Flush(flushToDisk: true);
@@ -107,23 +103,8 @@ internal sealed class JsonColdStoreSnapshotStore
         string targetPath,
         CancellationToken cancellationToken)
     {
-        if (IsReparsePointStrict(sourcePath))
-            throw new JsonColdStoreUnsafePathException("The snapshot source file cannot be a reparse point.");
-
-        await using var source = new FileStream(
-            sourcePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            bufferSize: 81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await using var target = new FileStream(
-            targetPath,
-            FileMode.CreateNew,
-            FileAccess.Write,
-            FileShare.None,
-            bufferSize: 81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await using var source = JsonColdStoreSafeFiles.OpenRead(_options.RootDirectory, sourcePath);
+        await using var target = JsonColdStoreSafeFiles.CreateNew(_options.RootDirectory, targetPath);
 
         await source.CopyToAsync(target, cancellationToken).ConfigureAwait(false);
         if (_options.FsyncOnWrite)
@@ -169,7 +150,7 @@ internal sealed class JsonColdStoreSnapshotStore
         foreach (var directory in folders)
         {
             if (string.CompareOrdinal(Path.GetFileName(directory), oldestKept) < 0
-                && DeleteSnapshotDirectoryIfSafe(directory))
+                && DeleteSnapshotDirectoryIfSafe(_options.RootDirectory, directory))
             {
                 deleted++;
             }
@@ -178,12 +159,7 @@ internal sealed class JsonColdStoreSnapshotStore
         return deleted;
     }
 
-    private static void DeleteIncompleteSnapshot(string snapshotDirectory)
-    {
-        DeleteSnapshotDirectoryIfSafe(snapshotDirectory);
-    }
-
-    internal static bool DeleteSnapshotDirectoryIfSafe(string snapshotDirectory)
+    internal static bool DeleteSnapshotDirectoryIfSafe(string root, string snapshotDirectory)
     {
         try
         {
@@ -191,7 +167,7 @@ internal sealed class JsonColdStoreSnapshotStore
                 && !JsonColdStoreFileSystem.IsReparsePoint(snapshotDirectory))
             {
                 JsonColdStoreDirectoryGuard.ThrowIfContainsReparsePoint(snapshotDirectory);
-                Directory.Delete(snapshotDirectory, recursive: true);
+                JsonColdStoreSafeFiles.DeleteFolder(root, snapshotDirectory, recursive: true);
                 return true;
             }
         }
@@ -226,13 +202,11 @@ internal sealed class JsonColdStoreSnapshotStore
         }
     }
 
-    private static bool IsReparsePointStrict(string path) => JsonColdStoreFileSystem.IsReparsePoint(path);
-
     // A link beside the store's own folders is left out. One among the records would leave records out of a snapshot
     // that looks complete, so there is none.
     private bool IsLeftOut(string path)
     {
-        if (!IsReparsePointStrict(path))
+        if (!JsonColdStoreFileSystem.IsReparsePoint(path))
             return false;
 
         var relative = Path.GetRelativePath(_options.DatabaseDirectory, path);
@@ -248,20 +222,5 @@ internal sealed class JsonColdStoreSnapshotStore
         var name = Path.GetFileName(directory);
         return string.Equals(name, SnapshotDirectoryName, StringComparison.Ordinal)
             || string.Equals(name, LockDirectoryName, StringComparison.Ordinal);
-    }
-
-    private static void CreateSafeSnapshotTargetDirectory(
-        string snapshotDirectory,
-        IReadOnlyList<string> targetSegments)
-    {
-        if (targetSegments.Count <= 1)
-        {
-            JsonColdStoreDirectoryGuard.CreateDirectory(snapshotDirectory);
-            return;
-        }
-
-        JsonColdStoreDirectoryGuard.CreateDirectory(
-            snapshotDirectory,
-            [.. targetSegments.Take(targetSegments.Count - 1)]);
     }
 }

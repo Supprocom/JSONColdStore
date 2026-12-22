@@ -42,10 +42,9 @@ internal static class JsonColdStorePartialSaves
 
         var note = new PartialSaveNote(id, exception.Done.ToArray(), exception.Missing.ToArray(), exception.NotApplied.ToArray(), exception.Message);
         await JsonColdStoreAtomicFileWriter.WriteAsync(
-            options.DatabaseDirectory,
+            options,
             ["_transactions", "failed", id + NoteSuffix],
             JsonSerializer.SerializeToUtf8Bytes(note, NoteJsonOptions),
-            options.FsyncOnWrite,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -63,7 +62,9 @@ internal static class JsonColdStorePartialSaves
             PartialSaveNote? note = null;
             try
             {
-                note = JsonSerializer.Deserialize<PartialSaveNote>(File.ReadAllBytes(path), NoteJsonOptions);
+                note = JsonSerializer.Deserialize<PartialSaveNote>(
+                    JsonColdStoreSafeFiles.ReadAllBytes(options.RootDirectory, path),
+                    NoteJsonOptions);
             }
             catch (Exception exception) when (exception is JsonException or IOException)
             {
@@ -104,15 +105,20 @@ internal static class JsonColdStorePartialSaves
         foreach (var note in notes)
         {
             var failed = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, "_transactions", "failed");
-            var handled = JsonColdStoreDirectoryGuard.CreateDirectory(options.DatabaseDirectory, "_transactions", "handled");
+            var handled = JsonColdStoreDirectoryGuard.CreateDirectory(options, "_transactions", "handled");
             if (JsonColdStoreFileSystem.DirectoryExists(Path.Combine(failed, note.Id)))
-                Directory.Move(Path.Combine(failed, note.Id), Path.Combine(handled, note.Id));
+                Move(note.Id, overwrite: false);
 
-            var manifest = Path.Combine(failed, note.Id + ".json");
-            if (JsonColdStoreFileSystem.FileExists(manifest))
-                File.Move(manifest, Path.Combine(handled, note.Id + ".json"), overwrite: true);
+            if (JsonColdStoreFileSystem.FileExists(Path.Combine(failed, note.Id + ".json")))
+                Move(note.Id + ".json", overwrite: true);
 
-            File.Move(Path.Combine(failed, note.Id + NoteSuffix), Path.Combine(handled, note.Id + NoteSuffix), overwrite: true);
+            Move(note.Id + NoteSuffix, overwrite: true);
+
+            void Move(string name, bool overwrite) => JsonColdStoreSafeFiles.Move(
+                options.RootDirectory,
+                Path.Combine(failed, name),
+                Path.Combine(handled, name),
+                overwrite);
         }
 
         return notes.Count;

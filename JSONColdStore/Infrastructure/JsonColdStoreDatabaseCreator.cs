@@ -117,9 +117,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             writerLock.Dispose();
         }
 
-        RemoveIfEmpty(Path.Combine(databaseDirectory, JsonColdStoreDatabaseLock.LockDirectoryName));
+        RemoveIfEmpty(databaseDirectory, Path.Combine(databaseDirectory, JsonColdStoreDatabaseLock.LockDirectoryName));
         if (deleted)
-            RemoveIfEmpty(databaseDirectory);
+            RemoveIfEmpty(databaseDirectory, databaseDirectory);
 
         return deleted;
     }
@@ -151,20 +151,20 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             }
 
             if (JsonColdStoreFileSystem.DirectoryExists(entry))
-                Directory.Delete(entry, recursive: true);
+                JsonColdStoreSafeFiles.DeleteFolder(databaseDirectory, entry, recursive: true);
             else
-                File.Delete(entry);
+                JsonColdStoreSafeFiles.DeleteFile(databaseDirectory, entry);
         }
 
-        File.Delete(storeFilePath);
+        JsonColdStoreSafeFiles.DeleteFile(databaseDirectory, storeFilePath);
     }
 
     // Another process may have started a new store here since the lock was released: its files stay.
-    private static void RemoveIfEmpty(string directory)
+    private static void RemoveIfEmpty(string root, string directory)
     {
         try
         {
-            Directory.Delete(directory);
+            JsonColdStoreSafeFiles.DeleteFolder(root, directory, recursive: false);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -248,7 +248,7 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         if (markerPending && hasSeedData)
             await SaveSeedDataAsync(designModel, writerLock, cancellationToken).ConfigureAwait(false);
         else if (markerPending)
-            File.Delete(markerFilePath);
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, markerFilePath);
 
         return (existed, brandNew || markerPending);
     }

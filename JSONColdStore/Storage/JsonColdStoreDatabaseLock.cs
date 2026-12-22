@@ -19,13 +19,15 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
     };
 
     private readonly FileStream _stream;
+    private readonly string _root;
     private readonly string _lockPath;
     private readonly string? _ownerPath;
     private bool _disposed;
 
-    private JsonColdStoreDatabaseLock(FileStream stream, string lockPath, string? ownerPath)
+    private JsonColdStoreDatabaseLock(FileStream stream, string root, string lockPath, string? ownerPath)
     {
         _stream = stream;
+        _root = root;
         _lockPath = lockPath;
         _ownerPath = ownerPath;
     }
@@ -36,18 +38,13 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        JsonColdStoreDirectoryGuard.CreateDatabaseRoot(options);
-        JsonColdStoreDirectoryGuard.CreateDirectory(
-            options.DatabaseDirectory,
-            LockDirectoryName);
+        var root = options.RootDirectory;
+        JsonColdStoreDirectoryGuard.CreateDirectory(options, LockDirectoryName);
 
         var lockPath = JsonColdStorePathValidator.GetSafeChildPath(
             options.DatabaseDirectory,
             LockDirectoryName,
             WriterLockFileName);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            lockPath,
-            "The JSONColdStore writer lock file cannot be a reparse point.");
 
         var ownerPath = Path.Combine(Path.GetDirectoryName(lockPath)!, OwnerFileName);
         var stopwatch = Stopwatch.StartNew();
@@ -56,7 +53,7 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var stream = TryOpen(lockPath, out var busy);
+            var stream = TryOpen(root, lockPath, out var busy);
             if (stream is not null)
             {
                 var lockInfo = JsonColdStoreLockInfo.Create();
@@ -69,14 +66,14 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
                     stream.Flush(flushToDisk: true);
 
                     if (OperatingSystem.IsWindows())
-                        return new JsonColdStoreDatabaseLock(stream, lockPath, null);
+                        return new JsonColdStoreDatabaseLock(stream, root, lockPath, null);
 
                     // The exclusive flock also blocks readers, so the owner is
                     // published in a plain side file for lock-failure messages.
-                    if (PathNamesStream(stream, lockPath))
+                    if (PathNamesStream(stream, root, lockPath))
                     {
-                        await File.WriteAllBytesAsync(ownerPath, lockBytes, cancellationToken);
-                        return new JsonColdStoreDatabaseLock(stream, lockPath, ownerPath);
+                        JsonColdStoreAtomicFileWriter.Write(root, ownerPath, lockBytes);
+                        return new JsonColdStoreDatabaseLock(stream, root, lockPath, ownerPath);
                     }
 
                     // The previous holder unlinked the file after we opened it.
@@ -92,13 +89,10 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
 
             // The holder deleted the store and its folder: the next attempt starts a new one.
             if (busy is DirectoryNotFoundException)
-            {
-                JsonColdStoreDirectoryGuard.CreateDatabaseRoot(options);
-                JsonColdStoreDirectoryGuard.CreateDirectory(options.DatabaseDirectory, LockDirectoryName);
-            }
+                JsonColdStoreDirectoryGuard.CreateDirectory(options, LockDirectoryName);
 
             if (stopwatch.Elapsed >= options.WriterLockTimeout)
-                throw CreateLockFailure(lockPath, ownerPath, busy!);
+                throw CreateLockFailure(root, lockPath, ownerPath, busy!);
 
             var remaining = options.WriterLockTimeout - stopwatch.Elapsed;
             await Task.Delay(delay < remaining ? delay : remaining, cancellationToken);
@@ -106,22 +100,18 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
         }
     }
 
-    private static FileStream? TryOpen(string lockPath, out Exception? busy)
+    private static FileStream? TryOpen(string root, string lockPath, out Exception? busy)
     {
         busy = null;
         try
         {
-            // .NET takes an exclusive flock on Unix only for FileShare.None; any
-            // other share mode takes a shared flock that two writers could both hold.
-            return new FileStream(
-                lockPath,
-                FileMode.OpenOrCreate,
-                FileAccess.ReadWrite,
-                OperatingSystem.IsWindows()
-                    ? FileShare.Read | FileShare.Delete
-                    : FileShare.None,
-                bufferSize: 4096,
-                FileOptions.Asynchronous);
+            // On Linux and macOS the same exclusive flock that .NET takes for FileShare.None: the lock of the
+            // releases before this one, which it has to exclude too.
+            return JsonColdStoreSafeFiles.OpenOrCreate(root, lockPath, exclusive: true);
+        }
+        catch (JsonColdStoreUnsafePathException)
+        {
+            throw;
         }
         catch (IOException ex)
         {
@@ -139,14 +129,14 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
     // an already-unlinked inode. The flock blocks reading the path, so identity is
     // proven through metadata instead: stamp a random last-write time through our
     // handle and require the path to report that same time.
-    private static bool PathNamesStream(FileStream stream, string lockPath)
+    private static bool PathNamesStream(FileStream stream, string root, string lockPath)
     {
         var stamp = new DateTime(
             DateTime.UnixEpoch.Ticks + Random.Shared.NextInt64(1, TimeSpan.TicksPerDay * 365),
             DateTimeKind.Utc);
         File.SetLastWriteTimeUtc(stream.SafeFileHandle, stamp);
         // A look that fails is thrown: answered "no", the caller would open the file again and again without a timeout.
-        return JsonColdStoreFileSystem.FileExists(lockPath) && File.GetLastWriteTimeUtc(lockPath) == stamp;
+        return JsonColdStoreSafeFiles.GetLastWriteTimeUtc(root, lockPath) == stamp;
     }
 
     public void Dispose()
@@ -156,17 +146,21 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
 
         _disposed = true;
         if (_ownerPath is not null)
-            TryDeleteFile(_ownerPath);
+            TryDeleteFile(_root, _ownerPath);
 
         // Unlinked while the lock is still held: once it is released, the file of that name can be the next
         // writer's. On Windows the handle shares deletion for this.
-        TryDeleteFile(_lockPath);
+        TryDeleteFile(_root, _lockPath);
         _stream.Dispose();
     }
 
-    private static InvalidOperationException CreateLockFailure(string lockPath, string ownerPath, Exception innerException)
+    private static InvalidOperationException CreateLockFailure(
+        string root,
+        string lockPath,
+        string ownerPath,
+        Exception innerException)
     {
-        var owner = TryReadLockOwner(lockPath) ?? TryReadLockOwner(ownerPath);
+        var owner = TryReadLockOwner(root, lockPath) ?? TryReadLockOwner(root, ownerPath);
         var message = owner is null
             ? "The JSONColdStore database writer lock is already held."
             : $"The JSONColdStore database writer lock is already held by process {owner.ProcessId}.";
@@ -174,21 +168,11 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
         return new InvalidOperationException(message, innerException);
     }
 
-    private static JsonColdStoreLockInfo? TryReadLockOwner(string lockPath)
+    private static JsonColdStoreLockInfo? TryReadLockOwner(string root, string lockPath)
     {
         try
         {
-            if (JsonColdStoreDirectoryWalker.IsReparsePoint(lockPath))
-                return null;
-
-            using var stream = new FileStream(
-                lockPath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite);
-            using var memory = new MemoryStream();
-            stream.CopyTo(memory);
-            var json = memory.ToArray();
+            var json = JsonColdStoreSafeFiles.ReadAllBytes(root, lockPath);
             return JsonSerializer.Deserialize<JsonColdStoreLockInfo>(json, LockJsonOptions);
         }
         catch (IOException)
@@ -205,12 +189,12 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
         }
     }
 
-    private static void TryDeleteFile(string lockPath)
+    private static void TryDeleteFile(string root, string lockPath)
     {
         try
         {
             // Deleting a file that isn't there does nothing, so it isn't looked for first.
-            File.Delete(lockPath);
+            JsonColdStoreSafeFiles.DeleteFile(root, lockPath);
         }
         catch (IOException)
         {

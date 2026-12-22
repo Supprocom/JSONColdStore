@@ -108,7 +108,7 @@ internal sealed class JsonColdStoreEncryptionConversion
             // Only the start of a file that may be a plain record: the header says whether it is worth reading.
             try
             {
-                await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                await using var stream = JsonColdStoreSafeFiles.OpenRead(options.RootDirectory, path);
                 var header = new byte[64];
                 var read = await stream.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false, cancellationToken)
                     .ConfigureAwait(false);
@@ -399,11 +399,8 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         // The stamps of a plain store name its records by their keys, and an encrypted store has no use for them.
         var stampsPath = Path.Combine(entityDirectory, "stamps.json");
-        if (JsonColdStoreFileSystem.FileExists(stampsPath))
-        {
-            JsonColdStoreFileGuard.ThrowIfReparsePoint(stampsPath, "The JSONColdStore stamp document cannot be a reparse point.");
-            File.Delete(stampsPath);
-        }
+        if (JsonColdStoreFileSystem.FileOrLinkExists(stampsPath))
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, stampsPath);
 
         // An interrupted conversion may be finished with RequireEncryptedStore on: the hash files still to be
         // converted are plain.
@@ -608,7 +605,11 @@ internal sealed class JsonColdStoreEncryptionConversion
                 if (folder is null)
                 {
                     // Without its folder no sealed name can be made: the key is left out.
-                    File.Move(path, Path.Combine(directory, prefix + extension), overwrite: false);
+                    JsonColdStoreSafeFiles.Move(
+                        _options.RootDirectory,
+                        path,
+                        Path.Combine(directory, prefix + extension),
+                        overwrite: false);
                     continue;
                 }
 
@@ -619,12 +620,17 @@ internal sealed class JsonColdStoreEncryptionConversion
                 if (Encoding.UTF8.GetByteCount(fileName) > JsonColdStoreNameEncoder.MaxFileNameLength)
                 {
                     fileName = prefix + extension;
-                    File.WriteAllText(
+                    JsonColdStoreAtomicFileWriter.Write(
+                        _options.RootDirectory,
                         Path.Combine(directory, prefix + JsonColdStoreRecordStore.QuarantineNoteExtension),
-                        $"entities/{folder}/records/{sealedName}{extension}");
+                        Encoding.UTF8.GetBytes($"entities/{folder}/records/{sealedName}{extension}"));
                 }
 
-                File.Move(path, Path.Combine(directory, fileName), overwrite: false);
+                JsonColdStoreSafeFiles.Move(
+                    _options.RootDirectory,
+                    path,
+                    Path.Combine(directory, fileName),
+                    overwrite: false);
                 continue;
             }
 
@@ -633,9 +639,16 @@ internal sealed class JsonColdStoreEncryptionConversion
             if (folder is null || !JsonColdStoreFileSystem.FileExists(note))
                 continue;
 
-            var noted = Path.GetFileNameWithoutExtension(File.ReadAllText(note));
+            string noted;
+            using (var reader = new StreamReader(JsonColdStoreSafeFiles.OpenRead(_options.RootDirectory, note)))
+                noted = Path.GetFileNameWithoutExtension(reader.ReadToEnd());
             if (SealedName(folder, noted) is { } renamed)
-                File.WriteAllText(note, $"entities/{folder}/records/{renamed}{extension}");
+            {
+                JsonColdStoreAtomicFileWriter.Write(
+                    _options.RootDirectory,
+                    note,
+                    Encoding.UTF8.GetBytes($"entities/{folder}/records/{renamed}{extension}"));
+            }
         }
     }
 
@@ -694,7 +707,7 @@ internal sealed class JsonColdStoreEncryptionConversion
                 Path.GetRelativePath(_root, path).Split(Path.DirectorySeparatorChar),
                 replacement,
                 cancellationToken,
-                File.GetLastWriteTimeUtc(path)).ConfigureAwait(false);
+                JsonColdStoreSafeFiles.GetLastWriteTimeUtc(_options.RootDirectory, path)).ConfigureAwait(false);
             files++;
         }
 
@@ -775,13 +788,13 @@ internal sealed class JsonColdStoreEncryptionConversion
                 // renamed out of the reader's sight, then deleted. A crash between leaves a folder the next walk deletes.
                 if (childName.StartsWith(ConvertingPrefix, StringComparison.Ordinal))
                 {
-                    Directory.Delete(child, recursive: true);
+                    JsonColdStoreSafeFiles.DeleteFolder(_options.RootDirectory, child, recursive: true);
                 }
                 else if (childName.StartsWith(LegacyIndexPrefix, StringComparison.Ordinal))
                 {
                     var hidden = Path.Combine(directory, ConvertingPrefix + Guid.NewGuid().ToString("N"));
-                    Directory.Move(child, hidden);
-                    Directory.Delete(hidden, recursive: true);
+                    JsonColdStoreSafeFiles.Move(_options.RootDirectory, child, hidden, overwrite: false);
+                    JsonColdStoreSafeFiles.DeleteFolder(_options.RootDirectory, hidden, recursive: true);
                 }
             }
 
@@ -792,8 +805,7 @@ internal sealed class JsonColdStoreEncryptionConversion
                 if (fileName.StartsWith(LegacyIndexPrefix, StringComparison.Ordinal))
                 {
                     // Its keys are values from the records. Without it the reader falls back to the records.
-                    JsonColdStoreFileGuard.ThrowIfReparsePoint(file, "The legacy index shard cannot be a reparse point.");
-                    File.Delete(file);
+                    JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, file);
                     continue;
                 }
 
@@ -865,6 +877,7 @@ internal sealed class JsonColdStoreEncryptionConversion
                 : _options.Encryption with { RequireEncryptedStore = false },
             MinimumFileFormat = 1,
             TakesFilesAsTheyAre = false,
+            OuterDirectory = _options.RootDirectory,
         };
         foreach (var snapshot in Directory.EnumerateDirectories(snapshotsDirectory).Order(StringComparer.Ordinal))
         {
@@ -872,7 +885,7 @@ internal sealed class JsonColdStoreEncryptionConversion
             if (Path.GetFileName(snapshot).StartsWith(JsonColdStoreSnapshotStore.IncompletePrefix, StringComparison.Ordinal))
             {
                 // Under the writer lock a leftover belongs to nobody, and it may hold the plain text.
-                JsonColdStoreSnapshotStore.DeleteSnapshotDirectoryIfSafe(snapshot);
+                JsonColdStoreSnapshotStore.DeleteSnapshotDirectoryIfSafe(_options.RootDirectory, snapshot);
                 if (JsonColdStoreFileSystem.DirectoryExists(snapshot))
                     failures.Add($"'{snapshot}' (an incomplete snapshot that could not be deleted)");
 
@@ -1007,10 +1020,12 @@ internal sealed class JsonColdStoreEncryptionConversion
         var root = JsonColdStorePathValidator.GetSafeChildPath(directory);
         List<string> stores = [root];
         var snapshots = Path.Combine(root, "_snapshots");
-        if (JsonColdStoreFileSystem.DirectoryExists(snapshots))
+        // The conversion doesn't go through a link either.
+        if (JsonColdStoreFileSystem.DirectoryExists(snapshots) && !JsonColdStoreFileSystem.IsReparsePoint(snapshots))
         {
-            stores.AddRange(Directory.EnumerateDirectories(snapshots).Where(snapshot => !Path.GetFileName(snapshot)
-                .StartsWith(JsonColdStoreSnapshotStore.IncompletePrefix, StringComparison.Ordinal)));
+            stores.AddRange(Directory.EnumerateDirectories(snapshots).Where(snapshot =>
+                !Path.GetFileName(snapshot).StartsWith(JsonColdStoreSnapshotStore.IncompletePrefix, StringComparison.Ordinal)
+                && !JsonColdStoreFileSystem.IsReparsePoint(snapshot)));
         }
 
         foreach (var store in stores)
@@ -1026,16 +1041,16 @@ internal sealed class JsonColdStoreEncryptionConversion
 
             plain.AddRange(files
                 .Where(file => JsonColdStoreFileSystem.FileExists(file)
-                    && !IsEncrypted(JsonColdStoreFileReader.ReadAllBytesShared(file))));
+                    && !IsEncrypted(JsonColdStoreSafeFiles.ReadAllBytes(root, file))));
             foreach (var folder in legacyFolders ?? [])
             {
                 var legacy = Path.Combine(store, folder);
-                if (!JsonColdStoreFileSystem.DirectoryExists(legacy))
+                if (!JsonColdStoreFileSystem.DirectoryExists(legacy) || JsonColdStoreFileSystem.IsReparsePoint(legacy))
                     continue;
 
                 plain.AddRange(Directory.EnumerateFiles(legacy, "*.json")
                     .Where(file => !Path.GetFileName(file).StartsWith('_')
-                        && !JsonColdStoreLegacyRecordStore.IsEncrypted(JsonColdStoreFileReader.ReadAllBytesShared(file))));
+                        && !JsonColdStoreLegacyRecordStore.IsEncrypted(JsonColdStoreSafeFiles.ReadAllBytes(root, file))));
             }
         }
 

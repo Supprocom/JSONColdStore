@@ -16,6 +16,17 @@ internal static class JsonColdStoreFileSystem
         return attributes is not null && (attributes.Value & FileAttributes.Directory) == 0;
     }
 
+    /// <summary>
+    /// The same, and yes for a link of any kind: <see cref="JsonColdStoreSafeFiles"/>, which opens or deletes the file
+    /// next, refuses it. Answered "no", a link to a folder would pass for a file that is missing.
+    /// </summary>
+    internal static bool FileOrLinkExists(string path)
+    {
+        var attributes = TryGetAttributes(path);
+        return attributes is not null
+            && ((attributes.Value & FileAttributes.Directory) == 0 || (attributes.Value & FileAttributes.ReparsePoint) != 0);
+    }
+
     /// <summary>Whether a folder is there. A file of that name is not a folder.</summary>
     internal static bool DirectoryExists(string path)
     {

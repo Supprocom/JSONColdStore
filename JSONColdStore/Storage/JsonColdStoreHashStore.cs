@@ -124,14 +124,12 @@ internal sealed class JsonColdStoreHashStore
         else
         {
             var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. segments]);
-            JsonColdStoreFileGuard.ThrowIfReparsePoint(
-                path,
-                "The JSONColdStore hash document cannot be a reparse point.");
+            // Behind a linked folder the document could look like one that isn't there.
             JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, segments);
             var checkedBytes = JsonColdStoreHeads.Applies(_options)
                 ? JsonColdStoreHeads.ReadChecked(_options, segments)
                 : null;
-            if (checkedBytes is null && !JsonColdStoreFileSystem.FileExists(path))
+            if (checkedBytes is null && !JsonColdStoreFileSystem.FileOrLinkExists(path))
                 return new Dictionary<string, string>(StringComparer.Ordinal);
 
             bytes = checkedBytes

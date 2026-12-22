@@ -77,21 +77,19 @@ internal sealed class JsonColdStoreEventLog
         };
         var fileName = DateTimeOffset.UtcNow.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".jsonl";
         var line = CreateLine(entry, fileName);
-        var eventsDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
-            _options.DatabaseDirectory,
-            "_events");
+        var eventsDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(_options, "_events");
 
         var eventFile = JsonColdStorePathValidator.GetSafeChildPath(
             eventsDirectory,
             fileName);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            eventFile,
-            "The JSONColdStore event log file cannot be a reparse point.");
-        await File.AppendAllTextAsync(
-            eventFile,
-            line + Environment.NewLine,
-            Encoding.UTF8,
-            cancellationToken);
+        await using (var stream = JsonColdStoreSafeFiles.OpenOrCreate(_options.RootDirectory, eventFile, exclusive: false))
+        {
+            var text = Encoding.UTF8.GetBytes(line + Environment.NewLine);
+            // A new file starts with the byte order mark, as in the releases before.
+            if (stream.Length == 0)
+                text = [.. Encoding.UTF8.GetPreamble(), .. text];
+            await stream.WriteAsync(text, cancellationToken);
+        }
 
         PruneExpiredLogs(eventsDirectory);
     }
@@ -169,11 +167,9 @@ internal sealed class JsonColdStoreEventLog
         {
             try
             {
-                if (JsonColdStoreFileSystem.IsReparsePoint(file))
-                    continue;
-
-                if (File.GetLastWriteTimeUtc(file) < cutoff)
-                    File.Delete(file);
+                // A link is an error here, and stays.
+                if (JsonColdStoreSafeFiles.GetLastWriteTimeUtc(_options.RootDirectory, file) < cutoff)
+                    JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, file);
             }
             catch (IOException)
             {

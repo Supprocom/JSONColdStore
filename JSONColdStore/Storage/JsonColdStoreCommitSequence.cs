@@ -32,19 +32,16 @@ internal static class JsonColdStoreCommitSequence
         while (true)
         {
             // The counter is replaced by rename at every commit, and on Windows a look during the swap can fail with
-            // "access denied" or a sharing violation. The look, the link check and the read are repeated together, for as
+            // "access denied" or a sharing violation. The look and the read are repeated together, for as
             // long as a writer may be waited for; then the error is thrown with its path. It is never read as "no commits yet".
             // A real link is thrown at once.
             try
             {
-                if (!JsonColdStoreFileSystem.FileExists(path))
+                if (!JsonColdStoreFileSystem.FileOrLinkExists(path))
                     return 0;
 
-                JsonColdStoreFileGuard.ThrowIfReparsePoint(
-                    path,
-                    "The JSONColdStore commit counter cannot be a reparse point.");
                 var counter = JsonSerializer.Deserialize<JsonColdStoreCommitCounter>(
-                    JsonColdStoreFileReader.ReadAllBytesShared(path),
+                    JsonColdStoreSafeFiles.ReadAllBytes(options.RootDirectory, path),
                     CounterJsonOptions);
                 return counter?.Commits ?? 0;
             }

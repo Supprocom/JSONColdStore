@@ -259,8 +259,8 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
     private string? HashOnDisk(string[] target)
     {
         var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. target]);
-        return JsonColdStoreFileSystem.FileExists(path)
-            ? JsonColdStoreHashStore.ComputeHash(JsonColdStoreFileReader.ReadAllBytesShared(path))
+        return JsonColdStoreFileSystem.FileOrLinkExists(path)
+            ? JsonColdStoreHashStore.ComputeHash(JsonColdStoreSafeFiles.ReadAllBytes(_options.RootDirectory, path))
             : null;
     }
 

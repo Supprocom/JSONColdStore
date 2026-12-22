@@ -208,7 +208,7 @@ internal sealed class JsonColdStoreIndexStore
             var checkedBytes = JsonColdStoreHeads.Applies(_options)
                 ? JsonColdStoreHeads.ReadChecked(_options, GetIndexPathSegments(entityName, indexName))
                 : null;
-            if (checkedBytes is null && !IndexDocumentFileExists(entityName, indexName, path))
+            if (checkedBytes is null && !JsonColdStoreFileSystem.FileOrLinkExists(path))
                 return new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
 
             bytes = checkedBytes ?? await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);

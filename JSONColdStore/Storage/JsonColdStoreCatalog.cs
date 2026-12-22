@@ -179,9 +179,9 @@ internal sealed class JsonColdStoreCatalog
     }
 
     // The header says it; the rest of the file is not read.
-    private static bool IsBoundFile(string path)
+    private bool IsBoundFile(string path)
     {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var stream = JsonColdStoreSafeFiles.OpenRead(_options.RootDirectory, path);
         Span<byte> header = stackalloc byte[64];
         var read = stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
         return JsonColdStorePayloadCodec.IsBoundEnvelope(header[..read]);
@@ -226,7 +226,7 @@ internal sealed class JsonColdStoreCatalog
         var encrypted = false;
         foreach (var file in files)
         {
-            var bytes = JsonColdStoreFileReader.ReadAllBytesShared(file);
+            var bytes = JsonColdStoreSafeFiles.ReadAllBytes(_options.RootDirectory, file);
             if (!JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
                 continue;
 
@@ -306,7 +306,7 @@ internal sealed class JsonColdStoreCatalog
 
         foreach (var file in files)
         {
-            var bytes = JsonColdStoreFileReader.ReadAllBytesShared(file);
+            var bytes = JsonColdStoreSafeFiles.ReadAllBytes(_options.RootDirectory, file);
             if (JsonColdStorePayloadCodec.BoundStoreId(bytes) is { } id)
                 return (id, JsonColdStorePayloadCodec.HasKeyedChecksum(bytes));
         }
@@ -342,11 +342,10 @@ internal sealed class JsonColdStoreCatalog
         return false;
     }
 
-    private static bool StartsWithEncryptedEnvelope(string path)
+    private bool StartsWithEncryptedEnvelope(string path)
     {
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(path, "The JSONColdStore file cannot be a reparse point.");
         var header = new byte[64];
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var stream = JsonColdStoreSafeFiles.OpenRead(_options.RootDirectory, path);
         var read = stream.Read(header, 0, header.Length);
         return JsonColdStorePayloadCodec.IsEncryptedEnvelope(header.AsSpan(0, read));
     }
@@ -395,8 +394,6 @@ internal sealed class JsonColdStoreCatalog
     internal async Task<JsonColdStoreStoreMetadata> LoadAndValidateAsync(
         CancellationToken cancellationToken = default)
     {
-        JsonColdStoreDirectoryGuard.ThrowIfExistingDatabaseRootIsReparsePoint(_options.DatabaseDirectory);
-
         var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(
             _options,
             GetStoreFilePath(),

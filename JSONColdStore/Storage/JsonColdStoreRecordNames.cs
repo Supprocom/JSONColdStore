@@ -197,7 +197,7 @@ internal sealed class JsonColdStoreRecordNames
         var segments = _list;
         var ids = new List<string>();
         var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, segments);
-        ids.AddRange(Read(JsonColdStoreHeads.ReadIfExists(path), segments));
+        ids.AddRange(Read(JsonColdStoreHeads.ReadIfExists(_options, path), segments));
         if (_batch?.FindDocument(segments) is JsonColdStoreHeldHashes held)
             ids.AddRange(held.Hashes.Keys);
         else if (_batch is not null && _batch.TryGet(segments, out var staged))
