@@ -1921,7 +1921,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         JsonColdStoreEntityDescriptor descriptor)
     {
         var entityType = descriptor.EntityType!;
-        var properties = entityType.GetProperties().OrderBy(property => property.GetIndex()).ToArray();
+        var plan = JsonColdStoreReadPlan.For(entityType);
+        var properties = plan.Properties;
         var values = new object?[properties.Length];
         var present = new bool[properties.Length];
         for (var index = 0; index < properties.Length; index++)
@@ -1939,25 +1940,28 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
 
         var materializationContext = new MaterializationContext(new ValueBuffer(values), descriptor.Context!);
-        if (entityType.ConstructorBinding?.ParameterBindings.Count > 0)
+        if (plan.UsesConstructor)
+        {
+            // A value the constructor needs that is not in the file (the class got the property after the file
+            // was written) is named, not made 0: a type that allows null gets null.
+            foreach (var index in plan.ConstructorNeedsValueFor)
+            {
+                if (!present[index])
+                {
+                    throw new InvalidDataException(
+                        $"The JSONColdStore record for '{descriptor.EntityName}' has no value for '{properties[index].Name}', "
+                        + "which the constructor of the class needs. Add the value to the record, or make the property nullable.");
+                }
+            }
+
             return descriptor.Materializer!.GetMaterializer(entityType)(materializationContext);
+        }
 
         var entity = descriptor.Materializer!.GetEmptyMaterializer(entityType)(materializationContext);
         for (var index = 0; index < properties.Length; index++)
         {
-            var property = properties[index];
-            if (!present[index] || property.IsShadowProperty())
-                continue;
-
-            switch (property.GetMemberInfo(forMaterialization: true, forSet: true))
-            {
-                case FieldInfo field:
-                    field.SetValue(entity, values[index]);
-                    break;
-                case PropertyInfo clrProperty:
-                    clrProperty.SetValue(entity, values[index]);
-                    break;
-            }
+            if (present[index])
+                plan.Setters[index]?.Invoke(entity, values[index]);
         }
 
         return entity;
@@ -2019,6 +2023,15 @@ internal sealed class JsonColdStoreEntityRecordStore
         return false;
     }
 
+    private static ReadOnlySpan<byte> CompactText(JsonElement value)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+            value.WriteTo(writer);
+
+        return buffer.WrittenSpan;
+    }
+
     internal static object? ConvertJsonValue(
         JsonElement value,
         Type propertyType,
@@ -2039,6 +2052,25 @@ internal sealed class JsonColdStoreEntityRecordStore
         {
             if (targetType == typeof(string))
                 return value.GetString();
+            if (value.ValueKind is JsonValueKind.Number)
+            {
+                if (targetType == typeof(int) && value.TryGetInt32(out var asInt))
+                    return asInt;
+                if (targetType == typeof(long) && value.TryGetInt64(out var asLong))
+                    return asLong;
+                if (targetType == typeof(double))
+                    return value.GetDouble();
+                if (targetType == typeof(decimal) && value.TryGetDecimal(out var asDecimal))
+                    return asDecimal;
+                if (targetType == typeof(short) && value.TryGetInt16(out var asShort))
+                    return asShort;
+                if (targetType == typeof(byte) && value.TryGetByte(out var asByte))
+                    return asByte;
+            }
+            else if (targetType == typeof(bool) && value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                return value.GetBoolean();
+            }
             if (targetType == typeof(Guid))
             {
                 return value.ValueKind == JsonValueKind.String
@@ -2060,7 +2092,9 @@ internal sealed class JsonColdStoreEntityRecordStore
             if (targetType.IsEnum)
                 return JsonSerializer.Deserialize(value.GetRawText(), targetType, EntityReadJsonOptions);
 
-            return JsonSerializer.Deserialize(value.GetRawText(), targetType, EntityReadJsonOptions);
+            // As compact text, the way the record was written before it was read: a value that keeps its raw
+            // text (JsonDocument, JsonElement, JsonNode, object, a class holding one) has no file indentation in it.
+            return JsonSerializer.Deserialize(CompactText(value), targetType, EntityReadJsonOptions);
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or JsonException)
         {

@@ -40,6 +40,7 @@ public class RdColA { public int Id { get; set; } public string[] A { get; priva
 public class RdTwoCase { public int Id { get; set; } public string Name { get; set; } = ""; public string name { get; set; } = ""; public string Other { get; set; } = "o"; }
 public class RdOwnPart { public string Code { get; private set; } = ""; public RdOwnPart() { } public RdOwnPart(string c) { Code = c; } }
 public class RdOwnHost { public int Id { get; set; } public RdOwnPart Part { get; set; } public string Other { get; set; } = "o"; }
+public class RdCtorNeeds { public RdCtorNeeds(int id, int count, string name, int? maybe) { Id = id; Count = count; Name = name; Maybe = maybe; } public int Id { get; private set; } public int Count { get; private set; } public string Name { get; private set; } public int? Maybe { get; private set; } }
 public class RdPlain { public int Id { get; set; } public string Name { get; set; } = ""; public string Other { get; set; } = "o"; }
 
 
@@ -165,4 +166,39 @@ public sealed class JsonColdStoreReadThroughModelTests
         });
 
     [Fact] public Task PlainControl() => Matrix(() => new RdPlain { Name = "x" }, e => e.Name + "/" + e.Other, e => e.Other = "c");
+
+    [Fact]
+    public async Task AValueTheConstructorNeedsThatIsNotInTheFileIsNamedOrNullWhereNullIsAllowed()
+    {
+        RdDb<RdCtorNeeds>.Configure = _ => { };
+        var directory = Path.Combine(Path.GetTempPath(), "jcs-read-" + Guid.NewGuid().ToString("N"));
+        var options = new DbContextOptionsBuilder<RdDb<RdCtorNeeds>>().UseJsonColdStoreDatabase(directory).Options;
+        await using (var context = new RdDb<RdCtorNeeds>(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Add(new RdCtorNeeds(1, 5, "n", 7));
+            await context.SaveChangesAsync();
+        }
+
+        var file = Directory.EnumerateFiles(directory, "1.json", SearchOption.AllDirectories).Single();
+        var text = File.ReadAllText(file);
+        // A class version that had neither Name nor Maybe: null is allowed for both.
+        var withoutNullable = System.Text.RegularExpressions.Regex.Replace(text, "\"(Name|Maybe)\": [^,\\n]*,?", "");
+        File.WriteAllText(file, withoutNullable);
+        await using (var context = new RdDb<RdCtorNeeds>(options))
+        {
+            var read = context.Set<RdCtorNeeds>().AsNoTracking().Single();
+            Assert.Equal(5, read.Count);
+            Assert.Null(read.Name);
+            Assert.Null(read.Maybe);
+        }
+
+        // A class version without Count: 0 would be made up, so the read names it.
+        File.WriteAllText(file, System.Text.RegularExpressions.Regex.Replace(text, "\"Count\": [^,\\n]*,?", ""));
+        await using (var context = new RdDb<RdCtorNeeds>(options))
+        {
+            var ex = Assert.Throws<InvalidDataException>(() => context.Set<RdCtorNeeds>().AsNoTracking().ToList());
+            Assert.Contains("'Count'", ex.Message);
+        }
+    }
 }
