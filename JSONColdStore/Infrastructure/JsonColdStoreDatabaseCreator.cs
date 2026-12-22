@@ -24,6 +24,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
     /// <summary>For tests: called after the creator decided whether the store is new, before it writes the marker.</summary>
     internal static readonly AsyncLocal<Action?> AfterTheLookForTests = new();
 
+    /// <summary>For tests: called when EnsureDeleted has deleted the store's files and still holds the writer lock.</summary>
+    internal static readonly AsyncLocal<Action?> BeforeTheLockIsReleasedForTests = new();
+
     private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
 
     public JsonColdStoreDatabaseCreator(
@@ -72,26 +75,15 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             JsonColdStoreCatalog.StoreFileName);
         if (!JsonColdStoreCatalog.StoreFileExists(storeFilePath))
         {
-            // A creation that was stopped right after the seed marker leaves only that file.
-            var markerFilePath = JsonColdStorePathValidator.GetSafeChildPath(
-                _options.DatabaseDirectory,
-                [.. SeedMarkerPath]);
-            if (JsonColdStoreFileSystem.FileExists(markerFilePath)
-                && Directory.EnumerateFileSystemEntries(databaseDirectory).Count() == 1)
-            {
-                File.Delete(markerFilePath);
+            // Without a store file nothing is deleted but what a creation that was stopped before it leaves.
+            var entries = Directory.GetFileSystemEntries(databaseDirectory);
+            if (!entries.All(IsLeftOfAStoppedCreation) && !JsonColdStoreCatalog.StoreFileExists(storeFilePath))
+                throw NoStoreToDelete();
+            if (entries.Length == 0)
                 return false;
-            }
-
-            if (Directory.EnumerateFileSystemEntries(databaseDirectory).Any())
-            {
-                throw new InvalidOperationException(
-                    "Refusing to delete the configured directory because it does not contain JSONColdStore metadata.");
-            }
-
-            return false;
         }
 
+        var deleted = false;
         var writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(
                 _options,
                 cancellationToken)
@@ -99,11 +91,16 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!JsonColdStoreCatalog.StoreFileExists(storeFilePath))
-                return false;
-
-            var catalog = new JsonColdStoreCatalog(_options);
-            await catalog.LoadAndValidateAsync(cancellationToken).ConfigureAwait(false);
+            if (JsonColdStoreCatalog.StoreFileExists(storeFilePath))
+            {
+                var catalog = new JsonColdStoreCatalog(_options);
+                await catalog.LoadAndValidateAsync(cancellationToken).ConfigureAwait(false);
+                deleted = true;
+            }
+            else if (!Directory.GetFileSystemEntries(databaseDirectory).All(IsLeftOfAStoppedCreation))
+            {
+                throw NoStoreToDelete();
+            }
 
             cancellationToken.ThrowIfCancellationRequested();
             JsonColdStoreDirectoryGuard.ThrowIfContainsReparsePoint(
@@ -112,14 +109,66 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
 
             cancellationToken.ThrowIfCancellationRequested();
             JsonColdStoreRecordWatch.Forget(databaseDirectory);
-            Directory.Delete(databaseDirectory, recursive: true);
+            DeleteStoreFiles(databaseDirectory, storeFilePath);
+            BeforeTheLockIsReleasedForTests.Value?.Invoke();
         }
         finally
         {
             writerLock.Dispose();
         }
 
-        return true;
+        RemoveIfEmpty(Path.Combine(databaseDirectory, JsonColdStoreDatabaseLock.LockDirectoryName));
+        if (deleted)
+            RemoveIfEmpty(databaseDirectory);
+
+        return deleted;
+    }
+
+    private static InvalidOperationException NoStoreToDelete() => new(
+        "Refusing to delete the configured directory because it does not contain JSONColdStore metadata.");
+
+    // The lock folder, the seed marker and temporary files: all that is written before the store file.
+    private static bool IsLeftOfAStoppedCreation(string path)
+    {
+        var name = Path.GetFileName(path);
+        return JsonColdStoreFileSystem.DirectoryExists(path)
+            ? string.Equals(name, JsonColdStoreDatabaseLock.LockDirectoryName, StringComparison.Ordinal)
+            : string.Equals(name, SeedMarkerPath[0], StringComparison.Ordinal)
+                || JsonColdStoreTemporaryFileCleaner.IsTemporaryFile(path);
+    }
+
+    // The store file goes last: while it is there, a deletion that was stopped can be done again, and nobody takes
+    // what is left for a store without one. The lock folder stays, because the lock in it is still held.
+    private static void DeleteStoreFiles(string databaseDirectory, string storeFilePath)
+    {
+        foreach (var entry in Directory.GetFileSystemEntries(databaseDirectory).Order(StringComparer.Ordinal))
+        {
+            var name = Path.GetFileName(entry);
+            if (string.Equals(name, JsonColdStoreDatabaseLock.LockDirectoryName, StringComparison.Ordinal)
+                || string.Equals(name, JsonColdStoreCatalog.StoreFileName, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (JsonColdStoreFileSystem.DirectoryExists(entry))
+                Directory.Delete(entry, recursive: true);
+            else
+                File.Delete(entry);
+        }
+
+        File.Delete(storeFilePath);
+    }
+
+    // Another process may have started a new store here since the lock was released: its files stay.
+    private static void RemoveIfEmpty(string directory)
+    {
+        try
+        {
+            Directory.Delete(directory);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     public bool EnsureCreated()
