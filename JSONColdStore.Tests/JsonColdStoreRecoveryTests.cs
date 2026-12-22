@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging;
 namespace JSONColdStore.Tests;
 
 /// <summary>A save counts from the moment its manifest is in pending/. These tests keep it counted.</summary>
+[Collection("standard error")]
 public sealed class JsonColdStoreRecoveryTests
 {
     private const int FailedSavesKeptEventId = 63011;
@@ -160,6 +161,206 @@ public sealed class JsonColdStoreRecoveryTests
         Assert.False(File.Exists(manifestPath));
     }
 
+    [Fact]
+    public void ReplayAfterTheCommitPointWaitsAboutTwoSecondsByDefault()
+    {
+        var options = new JsonColdStoreOptionsBuilder(NewDirectory()).Build();
+
+        Assert.Equal(40, options.TransactionReplay.MaxRetries);
+        Assert.Equal(TimeSpan.FromMilliseconds(50), options.TransactionReplay.BaseDelay);
+    }
+
+    [Fact]
+    public async Task AFileThatCantBeReplacedAfterTheCommitDoesNotFailTheSaveAndIsFinishedByTheNextAccess()
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+        var logged = new List<EventData>();
+        using var blocker = new ReplaceBlocker(RecordsDirectory(root, "JournalAccount"));
+        try
+        {
+            using (var context = NewContext(root, logged.Add))
+            {
+                context.Accounts.Single(a => a.Id == 1).Name = "after";
+                blocker.Block();
+                Assert.Equal(1, context.SaveChanges());
+            }
+        }
+        finally
+        {
+            blocker.Dispose();
+        }
+
+        var warning = Assert.Single(logged, data => data.EventId.Id == 63012);
+        Assert.Equal(LogLevel.Warning, warning.LogLevel);
+        Assert.Single(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
+        Assert.Equal("a", ReadAccountName(root, 1));
+
+        // The next access finishes it; a query then sees the new value.
+        using (var next = NewContext(root))
+        {
+            next.Accounts.Add(new JournalAccount { Id = 7, Name = "seven", Version = 1 });
+            next.SaveChanges();
+        }
+
+        Assert.Empty(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
+        using var verify = NewContext(root);
+        Assert.Equal("after", verify.Accounts.AsNoTracking().Single(a => a.Id == 1).Name);
+    }
+
+    [Theory]
+    [InlineData("SaveChanges")]
+    [InlineData("ExecuteUpdate")]
+    [InlineData("Transaction")]
+    public async Task ATokenCancelledAfterTheCommitPointDoesNotTurnTheSaveIntoAnException(string path)
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+        using var blocker = new ReplaceBlocker(RecordsDirectory(root, "JournalAccount"));
+        var pending = Path.Combine(root, "_transactions", "pending");
+        using var cancellation = new CancellationTokenSource();
+        var canceller = new Thread(() =>
+        {
+            while (!Directory.Exists(pending) || Directory.GetFiles(pending, "*.json").Length == 0)
+                Thread.Yield();
+
+            cancellation.Cancel();
+            blocker.Dispose();
+        }) { IsBackground = true };
+
+        try
+        {
+            using var context = NewContext(root, defaultReplay: true);
+            Task<int> save;
+            if (path == "SaveChanges")
+            {
+                foreach (var account in context.Accounts.ToList())
+                    account.Name = "after";
+
+                blocker.Block();
+                canceller.Start();
+                save = context.SaveChangesAsync(cancellation.Token);
+            }
+            else if (path == "ExecuteUpdate")
+            {
+                blocker.Block();
+                canceller.Start();
+                save = context.Accounts.Where(a => a.Id > 0).ExecuteUpdateAsync(
+                    setters => setters.SetProperty(a => a.Name, "after"),
+                    cancellation.Token);
+            }
+            else
+            {
+                await using var transaction = await context.Database.BeginTransactionAsync();
+                foreach (var account in context.Accounts.ToList())
+                    account.Name = "after";
+
+                await context.SaveChangesAsync();
+                blocker.Block();
+                canceller.Start();
+                await transaction.CommitAsync(cancellation.Token);
+                save = Task.FromResult(0);
+            }
+
+            await save;
+        }
+        finally
+        {
+            canceller.Join(TimeSpan.FromSeconds(30));
+            blocker.Dispose();
+        }
+
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.Empty(Directory.GetFiles(pending));
+        using var verify = NewContext(root);
+        Assert.All(verify.Accounts.AsNoTracking().ToList(), a => Assert.Equal("after", a.Name));
+    }
+
+    [Fact]
+    public async Task ASecondSaveInTheSameSessionWhileTheFirstIsUnfinishedThrowsAndDoesNotCount()
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+        var options = FastOptionsFor(root);
+        using var blocker = new ReplaceBlocker(RecordsDirectory(root, "JournalAccount"));
+        var before = JsonColdStoreCommitSequence.ReadCount(options);
+        using var context = NewContext(root);
+        try
+        {
+            await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
+            var first = new JsonColdStoreJournalBatch();
+            var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context.Model), first);
+            await store.WriteEntityAsync(new JournalAccount { Id = 1, Name = "first", Version = 1 }, typeof(JournalAccount));
+            blocker.Block();
+            await session.Records.Journal.CommitAsync(first);
+
+            var second = new JsonColdStoreJournalBatch();
+            var secondStore = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context.Model), second);
+            await secondStore.WriteEntityAsync(new JournalAccount { Id = 2, Name = "second", Version = 1 }, typeof(JournalAccount));
+            var exception = await Assert.ThrowsAsync<IOException>(() => session.Records.Journal.CommitAsync(second));
+
+            Assert.Contains("isn't finished", exception.Message, StringComparison.Ordinal);
+            Assert.Single(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
+        }
+        finally
+        {
+            blocker.Dispose();
+        }
+
+        await using var next = await JsonColdStoreDatabaseSession.OpenAsync(options);
+        Assert.Equal(1, next.RecoveryResult.CompletedManifests);
+        Assert.Equal(before + 1, JsonColdStoreCommitSequence.ReadCount(options));
+        using var verify = NewContext(root);
+        Assert.Equal("first", verify.Accounts.AsNoTracking().Single(a => a.Id == 1).Name);
+        Assert.Equal("b", verify.Accounts.AsNoTracking().Single(a => a.Id == 2).Name);
+    }
+
+    [Fact]
+    public async Task ANormalSaveLeavesEverythingInPlaceWhenItReturns()
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+
+        using (var context = NewContext(root))
+        {
+            context.Accounts.Single(a => a.Id == 1).Name = "after";
+            context.Accounts.Add(new JournalAccount { Id = 5, Name = "five", Version = 1 });
+            context.SaveChanges();
+        }
+
+        Assert.Empty(Directory.GetFiles(Path.Combine(root, "_transactions", "pending")));
+        Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(root, "_transactions", "staged")));
+        Assert.Equal("after", ReadAccountName(root, 1));
+        Assert.Equal("five", ReadAccountName(root, 5));
+        await Task.CompletedTask;
+    }
+
+    [Fact]
+    public void AnUnfinishedSaveWithoutAnyLoggingWritesOneLineToStandardErrorOnce()
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+        using var blocker = new ReplaceBlocker(RecordsDirectory(root, "JournalAccount"));
+        var original = Console.Error;
+        using var writer = new StringWriter();
+        Console.SetError(writer);
+        try
+        {
+            using var context = NewContext(root);
+            context.Accounts.Single(a => a.Id == 1).Name = "after";
+            blocker.Block();
+            context.SaveChanges();
+        }
+        finally
+        {
+            Console.SetError(original);
+            blocker.Dispose();
+        }
+
+        var lines = writer.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Where(l => l.Contains("SaveNotFinished", StringComparison.Ordinal)).ToArray();
+        Assert.Single(lines);
+    }
+
     private static async Task OpenAndDisposeAsync(JsonColdStoreOptions options, string hold)
     {
         // A second handle that shares nothing: the manifest can't be read while it is open.
@@ -284,15 +485,17 @@ public sealed class JsonColdStoreRecoveryTests
             .UseTransactionReplay(0)
             .Build();
 
-    private static RecoveryContext NewContext(string root, Action<EventData>? log = null)
+    private static RecoveryContext NewContext(string root, Action<EventData>? log = null, bool defaultReplay = false)
     {
         var builder = new DbContextOptionsBuilder<RecoveryContext>();
         builder.UseJsonColdStoreDatabase(
             root,
-            store => store
-                .UseFsyncOnWrite(false)
-                .UseTransactionReplay(0)
-                .UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
+            store =>
+            {
+                store.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
+                if (!defaultReplay)
+                    store.UseTransactionReplay(0);
+            });
         if (log is not null)
             builder.LogTo((_, level) => level >= LogLevel.Warning, log);
 

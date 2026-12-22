@@ -103,6 +103,7 @@ internal sealed class JsonColdStoreJournal
     private readonly JsonColdStoreOptions _options;
     private readonly bool _protectManifests;
     private readonly JsonColdStoreEventLog _eventLog;
+    private Exception? _unfinished;
 
     internal JsonColdStoreJournal(JsonColdStoreOptions options, bool protectManifests)
     {
@@ -111,7 +112,17 @@ internal sealed class JsonColdStoreJournal
         _eventLog = new JsonColdStoreEventLog(options, protectManifests);
     }
 
-    /// <summary>Stages, commits and publishes the batch, then empties it.</summary>
+    /// <summary>
+    /// Why the last save of this session counted but isn't in place yet, or null. Its manifest stays in
+    /// <c>pending/</c>; the next access to the store finishes it.
+    /// </summary>
+    internal Exception? Unfinished => _unfinished;
+
+    /// <summary>
+    /// Stages, commits and publishes the batch, then empties it. Once the manifest is written the save
+    /// counted: a failure to put its files in place is kept in <see cref="Unfinished"/>, not thrown, and
+    /// the token is no longer looked at.
+    /// </summary>
     internal async Task CommitAsync(
         JsonColdStoreJournalBatch batch,
         CancellationToken cancellationToken = default)
@@ -120,9 +131,25 @@ internal sealed class JsonColdStoreJournal
         if (batch.IsEmpty)
             return;
 
+        if (_unfinished is not null)
+        {
+            throw new IOException(
+                "An earlier save in this session counted but isn't finished yet: "
+                + _unfinished.Message
+                + " This save was not made. The next access to the store finishes the earlier one.",
+                _unfinished);
+        }
+
         var entry = await StageAsync(batch, cancellationToken).ConfigureAwait(false);
         batch.Clear();
-        await PublishAsync(entry, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await PublishAsync(entry, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            _unfinished = exception;
+        }
     }
 
     /// <summary>

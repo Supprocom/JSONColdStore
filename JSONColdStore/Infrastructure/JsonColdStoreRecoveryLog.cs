@@ -16,6 +16,7 @@ namespace JSONColdStore.Infrastructure;
 internal static class JsonColdStoreRecoveryLog
 {
     internal static readonly EventId FailedSavesKept = new(63011, "JsonColdStore.FailedSavesKept");
+    internal static readonly EventId SaveNotFinished = new(63012, "JsonColdStore.SaveNotFinished");
 
     private static readonly ConcurrentDictionary<string, byte> Reported = new(StringComparer.Ordinal);
 
@@ -39,10 +40,33 @@ internal static class JsonColdStoreRecoveryLog
         Warn(
             logger,
             FailedSavesKept,
-            "JSONColdStore kept the files of saves that already counted but could not be finished, in {Directory}. "
+            "JSONColdStore kept the files of saves that already counted but could not be finished, in {Detail}. "
             + "Records of such a save can be old or new. Check them, then delete that folder to end this warning.",
-            failed);
+            failed,
+            folder);
     }
+
+    /// <summary>Warns when a save of this session counted but its files could not be put in place.</summary>
+    internal static void ReportUnfinished(
+        JsonColdStoreDatabaseSession session,
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentNullException.ThrowIfNull(logger);
+
+        if (session.Records.Journal.Unfinished is not { } unfinished)
+            return;
+
+        Warn(
+            logger,
+            SaveNotFinished,
+            "The save counted, but its files can't be put in place yet: {Detail} The next access to the store finishes it.",
+            unfinished.Message,
+            session.Options.DatabaseDirectory);
+    }
+
+    internal static void ReportUnfinished(JsonColdStoreDatabaseSession session, IInfrastructure<IServiceProvider> services) =>
+        ReportUnfinished(session, services.GetService<IDiagnosticsLogger<DbLoggerCategory.Infrastructure>>());
 
     /// <summary>For callers that reach EF's services through the context or the database facade.</summary>
     internal static void ReportFailedSaves(JsonColdStoreDatabaseSession session, IInfrastructure<IServiceProvider> services) =>
@@ -52,7 +76,8 @@ internal static class JsonColdStoreRecoveryLog
         IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger,
         EventId eventId,
         string message,
-        string argument)
+        string argument,
+        string folder)
     {
         var definition = new EventDefinition<string>(
             logger.Options,
@@ -75,7 +100,11 @@ internal static class JsonColdStoreRecoveryLog
         }
 
         // Nobody listens, and the event wasn't ignored on purpose: the app would never see it.
-        if (!heard && logger.Options.WarningsConfiguration.GetBehavior(eventId) is null)
-            Console.Error.WriteLine("warn: " + eventId.Name + ": " + message.Replace("{Directory}", argument, StringComparison.Ordinal));
+        if (!heard
+            && logger.Options.WarningsConfiguration.GetBehavior(eventId) is null
+            && Reported.TryAdd("stderr|" + eventId.Id + "|" + folder, 0))
+        {
+            Console.Error.WriteLine("warn: " + eventId.Name + ": " + message.Replace("{Detail}", argument, StringComparison.Ordinal));
+        }
     }
 }

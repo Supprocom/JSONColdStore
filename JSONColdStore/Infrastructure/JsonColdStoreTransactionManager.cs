@@ -226,6 +226,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                     new JsonColdStoreJournalBatch());
                 await CommitOperationsAsync(entityStore, operations, cancellationToken)
                     .ConfigureAwait(false);
+                JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
             }
 
             Complete();

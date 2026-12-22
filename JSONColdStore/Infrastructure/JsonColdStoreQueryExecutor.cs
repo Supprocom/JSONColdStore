@@ -450,6 +450,7 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
+        JsonColdStoreRecoveryLog.ReportUnfinished(session, queryContext.Context);
         return matched.Count;
     }
 

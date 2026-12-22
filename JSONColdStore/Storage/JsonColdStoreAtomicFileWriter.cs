@@ -90,7 +90,7 @@ internal static class JsonColdStoreAtomicFileWriter
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             targetPath,
             "The JSONColdStore file read target cannot be a reparse point.");
-        return await File.ReadAllBytesAsync(targetPath, cancellationToken);
+        return await JsonColdStoreFileReader.ReadAllBytesSharedAsync(targetPath, cancellationToken);
     }
 
     internal static async Task<byte[]> ReadAsync(

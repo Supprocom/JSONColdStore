@@ -39,7 +39,7 @@ internal static class JsonColdStoreCommitSequence
                     path,
                     "The JSONColdStore commit counter cannot be a reparse point.");
                 var counter = JsonSerializer.Deserialize<JsonColdStoreCommitCounter>(
-                    File.ReadAllBytes(path),
+                    JsonColdStoreFileReader.ReadAllBytesShared(path),
                     CounterJsonOptions);
                 return counter?.Commits ?? 0;
             }

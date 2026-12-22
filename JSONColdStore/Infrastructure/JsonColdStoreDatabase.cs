@@ -148,6 +148,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         }
 
         await entityStore.CommitAsync(cancellationToken);
+        JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
         return saved;
     }
 

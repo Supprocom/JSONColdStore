@@ -29,7 +29,11 @@ public sealed record JsonColdStoreOptions
     /// <summary>Retry behavior for transient atomic write failures.</summary>
     public JsonColdStoreRetryOptions FlushRetry { get; init; } = JsonColdStoreRetryOptions.DefaultFlushRetry;
 
-    /// <summary>Retry behavior for replaying pending transaction manifests.</summary>
+    /// <summary>
+    /// Retry behavior for the steps after a save counted (its files are put in place), and for replaying pending saves.
+    /// The default waits about 2 seconds. If a file stays blocked, <c>SaveChanges</c> still returns, a warning is logged,
+    /// and the next access to the store finishes the save, or throws and says why.
+    /// </summary>
     public JsonColdStoreRetryOptions TransactionReplay { get; init; } = JsonColdStoreRetryOptions.DefaultTransactionReplay;
 
     /// <summary>Retry behavior for transient storage read failures.</summary>
@@ -90,11 +94,14 @@ public sealed record JsonColdStoreRetryOptions
         BaseDelay = TimeSpan.FromMilliseconds(200),
     };
 
-    /// <summary>Default retry policy for transaction replay attempts.</summary>
+    /// <summary>
+    /// Default retry policy for the steps after a save counted: 40 retries 50 ms apart, about 2 seconds.
+    /// If a file is still blocked after that, the save stays counted and is finished by the next access to the store.
+    /// </summary>
     public static JsonColdStoreRetryOptions DefaultTransactionReplay { get; } = new()
     {
-        MaxRetries = 3,
-        BaseDelay = TimeSpan.Zero,
+        MaxRetries = 40,
+        BaseDelay = TimeSpan.FromMilliseconds(50),
     };
 
     /// <summary>Default retry policy for transient storage read failures.</summary>
