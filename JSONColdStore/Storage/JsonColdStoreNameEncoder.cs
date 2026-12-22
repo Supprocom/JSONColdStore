@@ -6,6 +6,9 @@ internal static class JsonColdStoreNameEncoder
 {
     private const int MaxReadableLength = 100;
 
+    // The longest file name the file systems take: NAME_MAX on Linux and macOS, one path component on Windows.
+    internal const int MaxFileNameLength = 255;
+
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(
         encoderShouldEmitUTF8Identifier: false,
         throwOnInvalidBytes: true);

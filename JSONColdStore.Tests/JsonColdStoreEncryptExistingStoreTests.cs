@@ -706,6 +706,56 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
         Assert.False((await GetDiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
 
+    [Fact]
+    public async Task AStoreWithATextKeyOf186BytesIsEncryptedAlsoAfterAStop()
+    {
+        var directory = NewDirectory();
+        var id = new string('K', 186);
+        await using (var context = new StoreContext(directory, Configure(Variant.Plain)))
+        {
+            context.Customers.Add(new Customer { Id = id, Name = Marker("LONG"), City = "city", Code = "code" });
+            context.Customers.Add(NewCustomer(1));
+            await context.SaveChangesAsync();
+        }
+
+        // The longest key whose record file name fits into 255 characters. A quarantined copy is a file the
+        // conversion replaces under its own name, through a temporary file.
+        var record = Assert.Single(
+            Directory.GetFiles(Path.Combine(directory, "entities"), "*", SearchOption.AllDirectories),
+            file => Path.GetFileName(file).Length >= 254);
+        var quarantined = Path.Combine(directory, "_quarantine", "records", Path.GetFileName(record));
+        Directory.CreateDirectory(Path.GetDirectoryName(quarantined)!);
+        File.Copy(record, quarantined);
+        var store = new PlainStore(directory, Variant.Plain, [], new Dictionary<string, DateTime>());
+        using var key = NewKey();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => OpenAsync(
+            store,
+            key,
+            new()
+            {
+                AfterStep = step =>
+                {
+                    if (step == "entities")
+                        throw new OperationCanceledException("stop");
+                },
+            }));
+        // What a process killed while it writes a file with a long name leaves behind.
+        var leftover = Path.Combine(Path.GetDirectoryName(record)!, ".tmp-0123456789abcdef0123456789abcdef");
+        File.WriteAllText(leftover, Marker("LEFTOVER"));
+
+        await using (var context = new StoreContext(directory, Configure(Variant.Plain, key)))
+        {
+            context.Customers.Add(NewCustomer(2));
+            await context.SaveChangesAsync();
+            var read = await context.Database.ReadJsonColdStoreAsync<Customer>(id);
+            Assert.Equal(Marker("LONG"), read!.Name);
+        }
+
+        Assert.False(File.Exists(leftover));
+        Assert.Empty(FindMarkers(directory, [Marker("LONG")]));
+        Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(File.ReadAllBytes(quarantined)));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
