@@ -898,21 +898,46 @@ internal sealed class JsonColdStoreEntityRecordStore
             return false;
 
         var propertyType = index.Properties[0].ClrType;
-        if (!TryConvertRangeOperand(bucketKey, propertyType, out var bucketValue))
+        if (!TryConvertRangeOperand(bucketKey, propertyType, out var bucketValue, exact: false))
             return true;
 
+        var targetType = Nullable.GetUnderlyingType(propertyType) ?? propertyType;
         foreach (var constraint in constraints)
         {
-            if (!TryConvertRangeOperand(constraint.IndexValue, propertyType, out var comparisonValue))
+            if (!TryConvertRangeOperand(constraint.IndexValue, propertyType, out var comparisonValue, exact: true))
                 return true;
 
+            var operatorType = constraint.OperatorType;
+            if (targetType == typeof(DateTime) || targetType == typeof(DateTimeOffset))
+            {
+                // The index text of these types stops at whole seconds, so the bound is cut to them too and
+                // is inclusive; the filter that runs over what is read decides the fractions.
+                comparisonValue = TruncateToSeconds(comparisonValue);
+                operatorType = operatorType switch
+                {
+                    ExpressionType.GreaterThan => ExpressionType.GreaterThanOrEqual,
+                    ExpressionType.LessThan => ExpressionType.LessThanOrEqual,
+                    _ => operatorType,
+                };
+            }
+
             var comparison = bucketValue.CompareTo(comparisonValue);
-            if (!SatisfiesRangeConstraint(comparison, constraint.OperatorType))
+            if (!SatisfiesRangeConstraint(comparison, operatorType))
                 return false;
         }
 
         return true;
     }
+
+    private static IComparable TruncateToSeconds(IComparable value) =>
+        value switch
+        {
+            DateTime dateTime => new DateTime(dateTime.Ticks - dateTime.Ticks % TimeSpan.TicksPerSecond),
+            DateTimeOffset dateTimeOffset => new DateTimeOffset(
+                dateTimeOffset.Ticks - dateTimeOffset.Ticks % TimeSpan.TicksPerSecond,
+                dateTimeOffset.Offset),
+            _ => value,
+        };
 
     private static bool SatisfiesRangeConstraint(int comparison, ExpressionType operatorType) =>
         operatorType switch
@@ -927,7 +952,8 @@ internal sealed class JsonColdStoreEntityRecordStore
     private static bool TryConvertRangeOperand(
         object? value,
         Type propertyType,
-        out IComparable comparable)
+        out IComparable comparable,
+        bool exact)
     {
         comparable = default!;
         if (value is null)
@@ -970,6 +996,11 @@ internal sealed class JsonColdStoreEntityRecordStore
                 converted = value.GetType() == targetType
                     ? value
                     : Convert.ChangeType(value, targetType, CultureInfo.InvariantCulture);
+
+                // A searched number that the property's type can't hold as it is (2.5 for an int) is not
+                // rounded into a bound: that would drop rows. The caller then reads every bucket.
+                if (exact && value is not string && !JsonColdStoreIndexLookup.RoundTrips(converted, value))
+                    return false;
             }
 
             if (converted is not IComparable convertedComparable)
