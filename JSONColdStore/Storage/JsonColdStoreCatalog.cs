@@ -243,7 +243,7 @@ internal sealed class JsonColdStoreCatalog
         && JsonColdStoreDirectoryWalker.EnumerateFiles(
                 _options.DatabaseDirectory,
                 shouldSkipDirectory: directory => Path.GetFileName(directory) == "_locks")
-            .Any(file => !Path.GetFileName(file).Contains(".tmp-", StringComparison.Ordinal));
+            .Any(file => !JsonColdStoreTemporaryFileCleaner.IsTemporaryFile(file));
 
     // Without a store file there is only what the files show, and the minimum format holds for them too.
     private void ThrowIfFoundFilesAreBelowMinimum((Guid StoreId, bool Keyed)? found, bool hasHeads)
