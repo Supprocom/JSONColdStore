@@ -118,7 +118,8 @@ internal sealed class JsonColdStoreSealedNames
     {
         var length = new byte[4];
         BinaryPrimitives.WriteInt32BigEndian(length, id.Length);
-        return HMACSHA256.HashData(_macKey, [.. Encoding.UTF8.GetBytes(folder), .. length, .. id]);
+        byte[] message = [.. Encoding.UTF8.GetBytes(folder), .. length, .. id];
+        return HMACSHA256.HashData(_macKey, message);
     }
 
     private static string ToBase64Url(byte[] bytes) =>
