@@ -401,13 +401,13 @@ internal static class JsonColdStoreQueryExecutor
 
         if (trackEntityResults)
         {
-            ThrowIfTrackingWouldMergeTwoTypes(
+            await ThrowIfTrackingWouldMergeTwoTypes(
                 queryContext,
                 modelDescriptor,
                 entityStore,
                 filtered.Cast<object>().Concat(includedEntities
                     .Where(included => !included.Descriptor.IsSharedType)
-                    .Select(included => included.Entity)));
+                    .Select(included => included.Entity))).ConfigureAwait(false);
         }
 
         return new SequenceRead<TEntity>(filtered, includedEntities, entityDescriptor, trackEntityResults);
@@ -415,7 +415,7 @@ internal static class JsonColdStoreQueryExecutor
 
     // Tracking keeps one instance per key of a hierarchy. A key stored under two types would be answered with
     // one of the two records twice and the other one not at all. The store is only asked when two types meet.
-    private static void ThrowIfTrackingWouldMergeTwoTypes(
+    private static async Task ThrowIfTrackingWouldMergeTwoTypes(
         QueryContext queryContext,
         JsonColdStoreModelDescriptor modelDescriptor,
         JsonColdStoreEntityRecordStore entityStore,
@@ -441,17 +441,21 @@ internal static class JsonColdStoreQueryExecutor
                     var other = modelDescriptor.FindEntity(entry.Metadata);
                     var otherTypes = entityStore.TypesOfHierarchy(other);
                     if (otherTypes.Count > 1)
-                        seen[(otherTypes[0].EntityName, other.CreateRecordIdFromEntity(entry.Entity))] = entry.Entity.GetType();
+                        seen[(otherTypes[0].EntityName, JsonColdStoreKeyNames.Identity(other, entry.Entity))] = entry.Entity.GetType();
                 }
             }
 
-            var recordId = descriptor.CreateRecordIdFromEntity(entity);
-            var key = (types[0].EntityName, recordId);
+            var key = (types[0].EntityName, JsonColdStoreKeyNames.Identity(descriptor, entity));
             if (seen.TryGetValue(key, out var first) && first != entity.GetType())
             {
-                var holding = entityStore.TypesHoldingRecord(descriptor, recordId).Take(2).ToArray();
-                if (holding.Length == 2)
-                    throw JsonColdStoreEntityRecordStore.KeyInTwoTypes(recordId, holding[0].EntityName, holding[1].EntityName);
+                var holding = await entityStore
+                    .TypesHoldingKeyAsync(descriptor, descriptor.Key.GetKeyValues(entity))
+                    .ConfigureAwait(false);
+                if (holding.Count >= 2)
+                {
+                    throw JsonColdStoreEntityRecordStore.KeyInTwoTypes(
+                        descriptor.CreateRecordIdFromEntity(entity), holding[0].Type.EntityName, holding[1].Type.EntityName);
+                }
             }
 
             seen[key] = entity.GetType();
@@ -585,13 +589,15 @@ internal static class JsonColdStoreQueryExecutor
             .ConfigureAwait(false);
 
         // A record is named, checked and written under its own type, which may be derived from the queried one.
-        var updates = matched
-            .Select(entity =>
-            {
-                var descriptor = modelDescriptor.FindEntity(entity.GetType());
-                return (Entity: entity, Descriptor: descriptor, RecordId: descriptor.CreateRecordIdFromEntity(entity));
-            })
-            .ToList();
+        var updates = new List<(TEntity Entity, JsonColdStoreEntityDescriptor Descriptor, string RecordId)>(matched.Count);
+        foreach (var entity in matched)
+        {
+            var descriptor = modelDescriptor.FindEntity(entity.GetType());
+            var recordId = await entityStore.ResolveRecordIdAsync(
+                descriptor, descriptor.Key.GetKeyValues(entity), cancellationToken).ConfigureAwait(false);
+            updates.Add((entity, descriptor, recordId));
+        }
+
         var updatedRecordIds = updates
             .GroupBy(update => update.Descriptor.EntityName, StringComparer.Ordinal)
             .ToDictionary(
@@ -620,7 +626,7 @@ internal static class JsonColdStoreQueryExecutor
 
         if (transaction is not null)
         {
-            transaction.Publish(updateBatch, []);
+            transaction.Publish(updateBatch);
             return matched.Count;
         }
 
@@ -1273,7 +1279,7 @@ internal static class JsonColdStoreQueryExecutor
             if (sourceKeyValue is null)
                 continue;
 
-            var sourceRecordId = sourceDescriptor.CreateRecordId(sourceKeyValue);
+            var sourceRecordId = JsonColdStoreKeyNames.ExactText(sourceDescriptor.Key, sourceDescriptor.Key.ToKeyValues(sourceKeyValue));
             var related = targetEntity;
             if (resolveTrackedEntities)
                 related = FindTrackedEntity(queryContext, targetDescriptor, related) ?? related;
@@ -1302,7 +1308,7 @@ internal static class JsonColdStoreQueryExecutor
                 continue;
             }
 
-            var sourceRecordId = sourceDescriptor.CreateRecordId(sourceKeyValue);
+            var sourceRecordId = JsonColdStoreKeyNames.ExactText(sourceDescriptor.Key, sourceDescriptor.Key.ToKeyValues(sourceKeyValue));
             if (!relatedBySourceRecordId.TryGetValue(sourceRecordId, out var sourceRelatedEntities))
                 sourceRelatedEntities = [];
             else if (namedKeys.Count > 0)
@@ -2181,7 +2187,7 @@ internal static class JsonColdStoreQueryExecutor
                 if (entity is null)
                     continue;
 
-                var recordId = entityDescriptor.CreateRecordIdFromEntity(entity);
+                var recordId = JsonColdStoreKeyNames.Identity(entityDescriptor, entity);
                 if (seenRecordIds.Add(recordId))
                     results.Add(entity);
             }
@@ -2214,7 +2220,7 @@ internal static class JsonColdStoreQueryExecutor
 
             foreach (var entity in indexed)
             {
-                var recordId = entityDescriptor.CreateRecordIdFromEntity(entity);
+                var recordId = JsonColdStoreKeyNames.Identity(entityDescriptor, entity);
                 if (seenRecordIds.Add(recordId))
                     results.Add(entity);
             }

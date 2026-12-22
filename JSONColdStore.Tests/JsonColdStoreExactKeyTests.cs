@@ -1,0 +1,143 @@
+using Microsoft.EntityFrameworkCore;
+
+namespace JSONColdStore.Tests;
+
+// Every key gets its own file: keys that shared a name are both stored and found.
+public sealed class JsonColdStoreExactKeyTests
+{
+    public class Reading
+    {
+        public DateTime Id { get; set; }
+
+        public string Text { get; set; } = "";
+    }
+
+    public class Price
+    {
+        public decimal Id { get; set; }
+
+        public string Text { get; set; } = "";
+    }
+
+    public class Named
+    {
+        public string Id { get; set; } = "";
+
+        public string Text { get; set; } = "";
+    }
+
+    private sealed class Db(DbContextOptions<Db> options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Reading>().Property(e => e.Id).ValueGeneratedNever();
+            modelBuilder.Entity<Price>().Property(e => e.Id).ValueGeneratedNever();
+            modelBuilder.Entity<Named>();
+        }
+    }
+
+    private static async Task<DbContextOptions<Db>> Store()
+    {
+        var options = new DbContextOptionsBuilder<Db>()
+            .UseJsonColdStoreDatabase(
+                Path.Combine(Path.GetTempPath(), "jcs-exact-" + Guid.NewGuid().ToString("N")),
+                store => store.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .Options;
+        await using var context = new Db(options);
+        await context.Database.EnsureCreatedAsync();
+        return options;
+    }
+
+    private static readonly DateTime Whole = new(2026, 1, 1, 15, 30, 10);
+    private static readonly DateTime Half = Whole.AddMilliseconds(500);
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task TwoKeysWithinOneSecondAreBothStoredAndFound(bool oneSave, bool wholeFirst)
+    {
+        var options = await Store();
+        var (first, second) = wholeFirst ? (Whole, Half) : (Half, Whole);
+        await using (var context = new Db(options))
+        {
+            context.Add(new Reading { Id = first, Text = "first" });
+            if (!oneSave)
+                await context.SaveChangesAsync();
+            context.Add(new Reading { Id = second, Text = "second" });
+            await context.SaveChangesAsync();
+        }
+
+        await using (var context = new Db(options))
+        {
+            Assert.Equal("first", (await context.Set<Reading>().FindAsync(first))!.Text);
+            Assert.Equal("second", (await context.Set<Reading>().FindAsync(second))!.Text);
+            Assert.Equal(2, context.Set<Reading>().ToList().Count);
+        }
+    }
+
+    [Fact]
+    public async Task ANameThatBecomesFreeAgainDoesNotHideTheRecordUnderTheExactName()
+    {
+        var options = await Store();
+        await using (var context = new Db(options))
+        {
+            context.Add(new Reading { Id = Half, Text = "half" });
+            await context.SaveChangesAsync();
+            context.Add(new Reading { Id = Whole, Text = "whole" });
+            await context.SaveChangesAsync();
+            context.Remove(context.Set<Reading>().Find(Half)!);
+            await context.SaveChangesAsync();
+        }
+
+        await using (var context = new Db(options))
+            Assert.Equal("whole", (await context.Set<Reading>().FindAsync(Whole))!.Text);
+
+        await using (var context = new Db(options))
+        {
+            context.Add(new Reading { Id = Whole });
+            await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
+        }
+    }
+
+    [Fact]
+    public async Task AnEqualKeyInAnotherSpellingIsTheSameRecord()
+    {
+        var options = await Store();
+        await using (var context = new Db(options))
+        {
+            context.Add(new Price { Id = 1.00m, Text = "a" });
+            await context.SaveChangesAsync();
+        }
+
+        await using (var context = new Db(options))
+            Assert.Equal("a", (await context.Set<Price>().FindAsync(1.0m))!.Text);
+
+        await using (var context = new Db(options))
+        {
+            context.Add(new Price { Id = 1m });
+            await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
+        }
+    }
+
+    [Fact]
+    public async Task AKeyLongerThanAFileNameIsStored()
+    {
+        var options = await Store();
+        var key = new string('k', 1000);
+        await using (var context = new Db(options))
+        {
+            context.Add(new Named { Id = key, Text = "long" });
+            await context.SaveChangesAsync();
+        }
+
+        await using (var context = new Db(options))
+        {
+            Assert.Equal("long", (await context.Set<Named>().FindAsync(key))!.Text);
+            context.Remove(context.Set<Named>().Find(key)!);
+            await context.SaveChangesAsync();
+            Assert.Empty(context.Set<Named>().AsNoTracking().ToList());
+        }
+    }
+}

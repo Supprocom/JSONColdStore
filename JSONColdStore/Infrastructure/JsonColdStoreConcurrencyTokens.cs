@@ -46,7 +46,7 @@ internal static class JsonColdStoreConcurrencyTokens
             if (tokens.Length == 0)
             {
                 // Only that it is there: a record that can't be read can still be replaced or removed.
-                if (await entityStore.IsStoredAsync(descriptor, descriptor.Key.CreateRecordIdFromValues(key), cancellationToken)
+                if (await entityStore.IsStoredAsync(descriptor, key, cancellationToken)
                         .ConfigureAwait(false))
                 {
                     continue;

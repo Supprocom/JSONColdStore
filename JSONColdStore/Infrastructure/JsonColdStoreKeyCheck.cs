@@ -151,55 +151,9 @@ internal static class JsonColdStoreKeyCheck
         return "the file " + path;
     }
 
-    // Different keys with one record name in the same save, or the same transaction: no I/O.
-    // The keys of earlier saves of the transaction are looked up, not gone through again; they are named by key
-    // alone, because their entries are from those saves.
-    internal static void ThrowIfNameIsShared(
-        IEnumerable<JsonColdStoreKeyedOperation> operations,
-        IReadOnlyDictionary<string, JsonColdStoreKeyedOperation>? earlier = null)
-    {
-        var first = new Dictionary<string, JsonColdStoreKeyedOperation>(StringComparer.Ordinal);
-        foreach (var operation in operations)
-        {
-            ThrowIfRecordCannotTellTheKey(operation);
-            var name = NameOf(operation);
-            var fromThisSave = false;
-            if (earlier is null || !earlier.TryGetValue(name, out var other))
-            {
-                if (!first.TryGetValue(name, out other))
-                {
-                    first[name] = operation;
-                    continue;
-                }
-
-                fromThisSave = true;
-            }
-
-            if (operation.Descriptor.Key.KeysEqual(operation.KeyValues, other.KeyValues))
-                continue;
-
-            var entries = new List<IUpdateEntry>();
-            if (fromThisSave && other.Entry is not null)
-                entries.Add(other.Entry);
-            if (operation.Entry is not null)
-                entries.Add(operation.Entry);
-
-            throw new DbUpdateException(
-                $"The JSONColdStore entity '{operation.Descriptor.EntityName}': key "
-                + $"{other.Descriptor.Key.DescribeKey(other.KeyValues)} and key "
-                + $"{operation.Descriptor.Key.DescribeKey(operation.KeyValues)} would share one file. "
-                + "Nothing was saved.",
-                entries);
-        }
-    }
-
-    /// <summary>The record file a key names, as one text: entity and record name.</summary>
-    internal static string NameOf(JsonColdStoreKeyedOperation operation) =>
-        operation.Descriptor.EntityName + "\u001F" + operation.RecordId;
-
     // A key type of one's own whose JSON is empty (a struct with only fields or private members) leaves
     // no trace of the key in the record: every key of the type would look like every other. Never stored.
-    private static void ThrowIfRecordCannotTellTheKey(JsonColdStoreKeyedOperation operation)
+    internal static void ThrowIfRecordCannotTellTheKey(JsonColdStoreKeyedOperation operation)
     {
         if (operation.Descriptor.Key.ReadsBackExactly())
             return;
@@ -220,9 +174,9 @@ internal static class JsonColdStoreKeyCheck
         }
     }
 
-    // Under the writer lock, before anything is written: the file for a key holds that key or nothing.
-    // An update or delete of a key whose file holds another key is a concurrency failure, as with
-    // EF Core's InMemory provider. An insert of it is refused with the reason.
+    // Under the writer lock, before anything is written. An update or delete of a key that no record holds,
+    // while the file of its name holds another key, is a concurrency failure, as with EF Core's InMemory
+    // provider. An insert needs no look: it takes a name of its own.
     internal static async Task EnsureStoredKeysAsync(
         JsonColdStoreEntityRecordStore entityStore,
         IEnumerable<JsonColdStoreKeyedOperation> operations,
@@ -231,32 +185,29 @@ internal static class JsonColdStoreKeyCheck
         foreach (var operation in operations)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (operation.Kind == JsonColdStoreKeyedKind.Insert)
+                continue;
+
+            var (found, _) = await entityStore
+                .FindRecordIdAsync(operation.Descriptor, operation.KeyValues, cancellationToken)
+                .ConfigureAwait(false);
+            if (found is not null)
+                continue;
+
             var stored = await entityStore
                 .ReadStoredKeysAsync(operation.Descriptor, operation.RecordId, cancellationToken)
                 .ConfigureAwait(false);
-            foreach (var storedKey in stored)
-            {
-                if (JsonColdStoreEntityRecordStore.IsKey(operation.Descriptor, storedKey, operation.KeyValues))
-                    continue;
+            if (stored.Count == 0)
+                continue;
 
-                var requested = operation.Descriptor.Key.DescribeKey(operation.KeyValues);
-                var holds = operation.Descriptor.Key.ReadsBackExactly()
-                    ? operation.Descriptor.Key.DescribeKey(storedKey.Values)
-                    : "(" + string.Join(", ", storedKey.Json) + ")";
-                IReadOnlyList<IUpdateEntry> entries = operation.Entry is null ? [] : [operation.Entry];
-                if (operation.Kind == JsonColdStoreKeyedKind.Insert)
-                {
-                    throw new DbUpdateException(
-                        $"The JSONColdStore entity '{operation.Descriptor.EntityName}': the added key {requested} "
-                        + $"would share one file with the stored key {holds}. Nothing was saved.",
-                        entries);
-                }
-
-                throw new DbUpdateConcurrencyException(
-                    $"The JSONColdStore entity '{operation.Descriptor.EntityName}' has no record with key "
-                    + $"{requested}: the file for that key holds key {holds}. Nothing was saved.",
-                    entries);
-            }
+            var requested = operation.Descriptor.Key.DescribeKey(operation.KeyValues);
+            var holds = operation.Descriptor.Key.ReadsBackExactly()
+                ? operation.Descriptor.Key.DescribeKey(stored[0].Values)
+                : "(" + string.Join(", ", stored[0].Json) + ")";
+            throw new DbUpdateConcurrencyException(
+                $"The JSONColdStore entity '{operation.Descriptor.EntityName}' has no record with key "
+                + $"{requested}: the file for that key holds key {holds}. Nothing was saved.",
+                operation.Entry is null ? [] : [operation.Entry]);
         }
     }
 }

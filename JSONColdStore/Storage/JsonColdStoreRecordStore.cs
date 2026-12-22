@@ -1325,10 +1325,18 @@ internal sealed class JsonColdStoreRecordStore
     {
         var entityDirectory = JsonColdStoreNameEncoder.EncodePathSegment(entityName);
         var names = new List<string>(2);
-        if (JsonColdStoreNameEncoder.TryGetReadableRecordName(recordId) is { } readable)
-            names.Add(readable);
+        if (JsonColdStoreNameEncoder.IsExactId(recordId))
+        {
+            names.Add(recordId[1..]);
+        }
+        else
+        {
+            if (JsonColdStoreNameEncoder.TryGetReadableRecordName(recordId) is { } readable)
+                names.Add(readable);
 
-        names.Add(JsonColdStoreNameEncoder.EncodePathSegment(recordId));
+            names.Add(JsonColdStoreNameEncoder.EncodePathSegment(recordId));
+        }
+
         foreach (var name in names)
         {
             yield return ["entities", entityDirectory, "records", name + JsonColdStoreRecordFiles.PlainExtension];

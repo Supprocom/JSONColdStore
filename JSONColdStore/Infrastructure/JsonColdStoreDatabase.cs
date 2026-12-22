@@ -136,29 +136,36 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         {
             // A seed row whose key is already stored, under any type of its hierarchy (the app saved it itself
             // after a stopped creation), stays as it is; only the missing rows are written.
-            entries = [.. entries.Where(entry =>
+            var missing = new List<IUpdateEntry>();
+            foreach (var entry in entries)
             {
                 var descriptor = modelDescriptor.FindEntity(entry.EntityType);
-                return !entityStore.TypesHoldingRecord(
+                var holding = await entityStore.TypesHoldingKeyAsync(
                     descriptor,
-                    descriptor.CreateRecordIdFromEntity(entry.ToEntityEntry().Entity, entry)).Any();
-            })];
+                    descriptor.Key.GetKeyValues(entry.ToEntityEntry().Entity, entry),
+                    cancellationToken);
+                if (holding.Count == 0)
+                    missing.Add(entry);
+            }
+
+            entries = missing;
         }
 
-        ThrowIfKeyTooLong(entries, modelDescriptor);
+        ThrowIfFolderNameTooLong(entries, modelDescriptor);
         // A transaction holds the writer lock from its start to its commit, so comparing here is enough there.
         await JsonColdStoreConcurrencyTokens.ApplyAsync(_options, entries, modelDescriptor, entityStore, cancellationToken);
         ThrowIfRequiredValueMissing(entries);
-        var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
-        entityStore.PendingDeletedRecordIds = pendingChanges.DeletedRecordIdsByEntity;
-        await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
-        // Keys that may share a record name: refused before anything is written.
+        // A key type that leaves no trace in its record, and an update or delete of a key that is not stored
+        // while its name holds another one: refused before anything is written.
         var keyedOperations = JsonColdStoreKeyCheck.Collect(entries, modelDescriptor);
         var checkedOperations = JsonColdStoreKeyCheck.Select(keyedOperations, () => entityStore.FolderIgnoresCase).ToList();
-        // Inside a transaction, keys of earlier saves count as well: they are named by key alone.
-        JsonColdStoreKeyCheck.ThrowIfNameIsShared(checkedOperations, transaction?.KeyedOperations);
+        foreach (var operation in checkedOperations)
+            JsonColdStoreKeyCheck.ThrowIfRecordCannotTellTheKey(operation);
         await JsonColdStoreKeyCheck.EnsureStoredKeysAsync(entityStore, checkedOperations, cancellationToken);
-        EnsureInsertedKeysAreNew(pendingChanges, entityStore);
+        var pendingChanges = await CreatePendingChangesAsync(entries, modelDescriptor, entityStore, cancellationToken);
+        entityStore.PendingDeletedRecordIds = pendingChanges.DeletedRecordIdsByEntity;
+        await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
+        await EnsureInsertedKeysAreNewAsync(pendingChanges, entityStore, cancellationToken);
         await ValidatePendingUniqueIndexesAsync(
             pendingChanges,
             entityStore,
@@ -205,7 +212,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
         if (transaction is not null)
         {
-            transaction.Publish(journalBatch, checkedOperations);
+            transaction.Publish(journalBatch);
             return saved;
         }
 
@@ -217,8 +224,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         return saved;
     }
 
-    // Refused before anything looks at the store for such an entity or key, with the entry that has it.
-    private static void ThrowIfKeyTooLong(IEnumerable<IUpdateEntry> entries, JsonColdStoreModelDescriptor modelDescriptor)
+    // Refused before anything looks at the store for such an entity, with the entry that has it.
+    private static void ThrowIfFolderNameTooLong(IEnumerable<IUpdateEntry> entries, JsonColdStoreModelDescriptor modelDescriptor)
     {
         foreach (var entry in entries)
         {
@@ -233,17 +240,6 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                     $"The name of the JSONColdStore entity '{descriptor.EntityName}' is too long: its folder name would "
                     + $"have {folderLength} characters, and at most {JsonColdStoreNameEncoder.MaxFileNameLength} are "
                     + "possible. Nothing was saved.",
-                    [entry]);
-            }
-
-            var recordId = descriptor.CreateRecordIdFromEntity(entry.ToEntityEntry().Entity, entry);
-            var length = JsonColdStoreNameEncoder.GetRecordFileNameLength(recordId);
-            if (length > JsonColdStoreNameEncoder.MaxFileNameLength)
-            {
-                throw new DbUpdateException(
-                    $"The key of the JSONColdStore entity '{descriptor.EntityName}' is too long: the record's file name would "
-                    + $"have {length} characters, and at most {JsonColdStoreNameEncoder.MaxFileNameLength} are possible. "
-                    + "Nothing was saved.",
                     [entry]);
             }
         }
@@ -319,9 +315,11 @@ internal sealed class JsonColdStoreDatabase : IDatabase
     internal static bool IsInsert(IUpdateEntry entry) =>
         entry.EntityState == EntityState.Added && entry.SharedIdentityEntry is null;
 
-    private static JsonColdStorePendingChanges CreatePendingChanges(
+    private static async Task<JsonColdStorePendingChanges> CreatePendingChangesAsync(
         IEnumerable<IUpdateEntry> entries,
-        JsonColdStoreModelDescriptor modelDescriptor)
+        JsonColdStoreModelDescriptor modelDescriptor,
+        JsonColdStoreEntityRecordStore entityStore,
+        CancellationToken cancellationToken)
     {
         var writes = new List<JsonColdStorePendingWrite>();
         var deletedRecordIdsByEntity = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
@@ -333,7 +331,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
             var entity = entry.ToEntityEntry().Entity;
             var descriptor = modelDescriptor.FindEntity(entry.EntityType);
-            var recordId = descriptor.CreateRecordIdFromEntity(entity, entry);
+            var recordId = await entityStore.ResolveRecordIdAsync(
+                descriptor, descriptor.Key.GetKeyValues(entity, entry), cancellationToken);
 
             if (entry.EntityState == EntityState.Deleted)
             {
@@ -360,9 +359,10 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
     // An Added entry is an insert: a record already stored under its key makes the save fail instead of
     // replacing that record. A record this save deletes may be added back.
-    private static void EnsureInsertedKeysAreNew(
+    private static async Task EnsureInsertedKeysAreNewAsync(
         JsonColdStorePendingChanges pendingChanges,
-        JsonColdStoreEntityRecordStore entityStore)
+        JsonColdStoreEntityRecordStore entityStore,
+        CancellationToken cancellationToken)
     {
         foreach (var write in pendingChanges.Writes)
         {
@@ -370,10 +370,14 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 continue;
 
             // The keys of all types of a hierarchy are one key space.
-            foreach (var type in entityStore.TypesHoldingRecord(write.Descriptor, write.RecordId))
+            var holding = await entityStore.TypesHoldingKeyAsync(
+                write.Descriptor,
+                write.Descriptor.Key.GetKeyValues(write.Entity, write.Entry),
+                cancellationToken);
+            foreach (var (type, recordId) in holding)
             {
                 if (!pendingChanges.DeletedRecordIdsByEntity.TryGetValue(type.EntityName, out var deleted)
-                    || !deleted.Contains(write.RecordId))
+                    || !deleted.Contains(recordId))
                 {
                     throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, write.Entry);
                 }
