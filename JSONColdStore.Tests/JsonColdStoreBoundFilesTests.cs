@@ -44,7 +44,8 @@ public sealed class JsonColdStoreBoundFilesTests
 
         Assert.Equal(["a", "b"], await ReadIdsAsync(directory, keys));
         AssertBound(directory);
-        await using var context = new BoundContext(directory, keys, minimumFormat: 2);
+        Assert.True(File.Exists(Path.Combine(directory, "_heads.json")));
+        await using var context = new BoundContext(directory, keys, minimumFormat: 3);
         Assert.Equal(2, await context.Notes.CountAsync());
     }
 
@@ -81,14 +82,14 @@ public sealed class JsonColdStoreBoundFilesTests
         await AddAsync(directory, Keys.None, "a");
         var storeFile = Path.Combine(directory, "_store.json");
         var json = File.ReadAllText(storeFile).TrimEnd();
-        File.WriteAllText(storeFile, json[..^1].TrimEnd() + ",\"fileFormat\":3}");
+        File.WriteAllText(storeFile, json[..^1].TrimEnd() + ",\"fileFormat\":4}");
         var before = Snapshot(directory);
 
         var read = await Assert.ThrowsAnyAsync<Exception>(() => ReadIdsAsync(directory, Keys.None));
         var save = await Assert.ThrowsAnyAsync<Exception>(() => AddAsync(directory, Keys.None, "b"));
 
-        Assert.Contains("0.2.2", read.ToString(), StringComparison.Ordinal);
-        Assert.Contains("0.2.2", save.ToString(), StringComparison.Ordinal);
+        Assert.Contains("file format 4", read.ToString(), StringComparison.Ordinal);
+        Assert.Contains("file format 4", save.ToString(), StringComparison.Ordinal);
         Assert.Equal(before, Snapshot(directory));
     }
 
@@ -242,6 +243,9 @@ public sealed class JsonColdStoreBoundFilesTests
     {
         var options = Options(directory, Keys.Encryption, checksums: false);
         var storeFile = Path.Combine(directory, "_store.json");
+        File.Delete(Path.Combine(directory, "_heads.json"));
+        foreach (var file in Directory.GetFiles(directory, "hashes.json", SearchOption.AllDirectories))
+            File.Delete(file);
         foreach (var file in Records(directory).Append(Path.Combine(directory, "_model.json")).Append(storeFile))
         {
             var place = JsonColdStoreFilePath.In(directory, file);
