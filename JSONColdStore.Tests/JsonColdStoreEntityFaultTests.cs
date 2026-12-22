@@ -31,6 +31,29 @@ public sealed class JsonColdStoreEntityFaultTests
             options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
     }
 
+    public class Animal
+    {
+        public string Id { get; set; } = "";
+        public string Code { get; set; } = "";
+    }
+
+    public sealed class Cat : Animal;
+
+    public sealed class Dog : Animal;
+
+    private sealed class AnimalContext(string directory) : DbContext
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Animal>().HasIndex(value => value.Code).IsUnique();
+            modelBuilder.Entity<Cat>();
+            modelBuilder.Entity<Dog>();
+        }
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+    }
+
     private static string NewDirectory() =>
         Path.Combine(Path.GetTempPath(), "jsoncoldstore-entity-fault-tests", Guid.NewGuid().ToString("N"));
 
@@ -94,5 +117,39 @@ public sealed class JsonColdStoreEntityFaultTests
         after.Add(next);
         await after.SaveChangesAsync();
         Assert.True(next.Version > stored);
+    }
+
+    [Fact]
+    public async Task ASaveStopsWhenRecordsThatShareItsUniqueIndexCannotBeLookedAt()
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            return;
+
+        var directory = NewDirectory();
+        await using (var db = new AnimalContext(directory))
+        {
+            db.Add(new Cat { Id = "c", Code = "one" });
+            db.Add(new Dog { Id = "d", Code = "two" });
+            await db.SaveChangesAsync();
+        }
+
+        var records = Path.Combine(EntityFolder(directory, typeof(Dog)), "records");
+        await File.WriteAllTextAsync(Path.Combine(records, "d.json"), "{\"Id\":\"d\",\"Code\":\"three\"}");
+        var cat = Path.Combine(EntityFolder(directory, typeof(Cat)), "records", "c.json");
+        var before = await File.ReadAllTextAsync(cat);
+        File.SetUnixFileMode(records, UnixFileMode.None);
+        try
+        {
+            await using var db = new AnimalContext(directory);
+            db.Update(new Cat { Id = "c", Code = "three" });
+            var error = await Record.ExceptionAsync(() => db.SaveChangesAsync());
+            Assert.True(error is IOException or UnauthorizedAccessException, error?.ToString());
+        }
+        finally
+        {
+            File.SetUnixFileMode(records, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        Assert.Equal(before, await File.ReadAllTextAsync(cat));
     }
 }
