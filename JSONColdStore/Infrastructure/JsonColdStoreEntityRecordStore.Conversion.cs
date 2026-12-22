@@ -132,7 +132,11 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         var affected = _modelDescriptor.Entities
             .Where(entity => entity.Properties.Any(property => pending.Contains(property)))
             .ToArray();
+        var exactNames = converted.TryGet([JsonColdStoreCatalog.StoreFileName], out _);
         await _session.Records.Journal.CommitAsync(converted, cancellationToken);
+        // What is written from the session's metadata next keeps the number that the conversion gave the store.
+        if (exactNames)
+            _session.Metadata = _session.Metadata with { FormatVersion = JsonColdStoreCatalog.ExactNamesFormatVersion };
         foreach (var property in pending)
             property.Conversion!.Applied = true;
 

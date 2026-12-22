@@ -187,6 +187,35 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
         Assert.Contains("\"formatVersion\":2", ModelFile());
     }
 
+    // The conversion and the one-time rebuild of the indexes both write the store file, in one save.
+    [Fact]
+    public async Task AnOldStoreWhoseConversionNeedsExactNamesKeepsTheirFormatVersion()
+    {
+        await using (var context = NewContext(Mode.Marked))
+        {
+            context.Add(Sample("long", "first words"));
+            await context.SaveChangesAsync();
+        }
+
+        var catalog = new JsonColdStoreCatalog(new JsonColdStoreOptionsBuilder(_root).UseFsyncOnWrite(false).Build());
+        var written = await catalog.LoadAndValidateAsync();
+        await catalog.WriteMetadataAsync(
+            written with { ProviderVersion = "0.1.3", FormatVersion = JsonColdStoreCatalog.CurrentFormatVersion },
+            CancellationToken.None);
+
+        await using (var context = NewContext(Mode.LongKey))
+        {
+            context.Add(Sample("b", "second words"));
+            await context.SaveChangesAsync();
+        }
+
+        var metadata = await catalog.LoadAndValidateAsync();
+        Assert.NotNull(metadata.IndexesRebuiltAt);
+        Assert.Equal(JsonColdStoreCatalog.ExactNamesFormatVersion, metadata.FormatVersion);
+        await using var read = NewContext(Mode.LongKey);
+        Assert.Equal("first words", (await read.Notes.FindAsync(new Code("long")))!.Text);
+    }
+
     [Fact]
     public async Task WithoutTheModelFileNothingIsChangedUntilTheModelSaysWhatIsStored()
     {
@@ -393,7 +422,7 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
         return new NoteContext(options, mode);
     }
 
-    public enum Mode { Converted, Marked, UpperKey, Failing, RandomKey, StatedConverted, RandomText, FailingUnique }
+    public enum Mode { Converted, Marked, UpperKey, Failing, RandomKey, StatedConverted, RandomText, FailingUnique, LongKey }
 
     public sealed record Code(string Value);
 
@@ -433,6 +462,10 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
             var idConverter = Mode switch
             {
                 Mode.UpperKey => new ValueConverter<Code, string>(c => c.Value.ToUpperInvariant(), v => new Code(v)),
+                // One key becomes longer than a file name can be.
+                Mode.LongKey => new ValueConverter<Code, string>(
+                    c => c.Value == "long" ? new string('k', 300) : c.Value,
+                    v => new Code(v.Length == 300 ? "long" : v)),
                 Mode.RandomKey => new ValueConverter<Code, string>(
                     c => c.Value + Guid.NewGuid().ToString("N"), v => new Code(v)),
                 _ => new ValueConverter<Code, string>(c => c.Value, v => new Code(v)),

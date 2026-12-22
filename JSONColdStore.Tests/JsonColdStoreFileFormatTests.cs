@@ -72,6 +72,36 @@ public sealed class JsonColdStoreFileFormatTests
         Assert.Equal(4, (await context.Items.ToListAsync()).Count);
     }
 
+    // The save that is finished at the open brought a new store file; the key that is added there writes it again.
+    [Fact]
+    public async Task AKeyAddedWhileASaveIsUnfinishedKeepsWhatThatSaveWroteIntoTheStoreFile()
+    {
+        var directory = NewDirectory();
+        Action<JsonColdStoreOptionsBuilder> plain = builder => builder.UseFsyncOnWrite(false);
+        await SaveAsync(directory, plain, "alice");
+        var options = Options(directory, plain);
+        await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(options))
+        {
+            var batch = new JsonColdStoreJournalBatch();
+            batch.Stage(
+                ["_store.json"],
+                new JsonColdStoreCatalog(session.Options).CreateMetadataBytes(
+                    session.Metadata with { FormatVersion = JsonColdStoreCatalog.ExactNamesFormatVersion }));
+            _ = await session.Records.Journal.StageAsync(batch);
+        }
+
+        var configure = Configure(encrypted: true);
+        await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(Options(directory, configure)))
+        {
+            Assert.Equal(1, session.RecoveryResult.CompletedManifests);
+            Assert.Equal(JsonColdStoreCatalog.ExactNamesFormatVersion, session.Metadata.FormatVersion);
+        }
+
+        var stored = await new JsonColdStoreCatalog(Options(directory, configure)).LoadAndValidateAsync();
+        Assert.Equal(JsonColdStoreCatalog.ExactNamesFormatVersion, stored.FormatVersion);
+        Assert.True(stored.Policy.EncryptionEnabled);
+    }
+
     [Theory]
     [InlineData("changed")]
     [InlineData("removed")]
