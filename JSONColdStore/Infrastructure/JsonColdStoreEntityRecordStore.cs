@@ -412,7 +412,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         var results = new List<(string, object)>();
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var recordId in _session.Records.EnumerateRecordIds(descriptor.EntityName).ToList())
+        foreach (var recordId in _session.Records.ListRecordIds(descriptor.EntityName).ToList())
         {
             cancellationToken.ThrowIfCancellationRequested();
             seenRecordIds.Add(recordId);

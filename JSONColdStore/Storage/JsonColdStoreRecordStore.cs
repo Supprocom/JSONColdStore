@@ -257,27 +257,6 @@ internal sealed class JsonColdStoreRecordStore
         return false;
     }
 
-    // The record ids as they will be after the commit of the open transaction (the stored files without the ones
-    // it deleted, plus the ones it wrote), from the file names alone: no file is opened. The same list as
-    // ReadAllNamedRecordsAsync reads.
-    internal IEnumerable<string> EnumerateRecordIds(string entityName)
-    {
-        var recordsDirectory = JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            "entities",
-            JsonColdStoreNameEncoder.EncodePathSegment(entityName),
-            "records");
-
-        var recordPaths = Overlay is null
-            ? CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory)
-                ? JsonColdStoreRecordFiles.Enumerate(recordsDirectory)
-                : []
-            : ListRecordFiles(entityName, recordsDirectory);
-
-        foreach (var recordPath in recordPaths)
-            yield return DecodeCurrentRecordId(recordPath);
-    }
-
     internal bool EntityHasRecords(string entityName)
     {
         var recordsDirectory = JsonColdStorePathValidator.GetSafeChildPath(
