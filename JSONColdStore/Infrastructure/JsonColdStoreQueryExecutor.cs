@@ -391,6 +391,7 @@ internal static class JsonColdStoreQueryExecutor
                 legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor))
             .ConfigureAwait(false);
         JsonColdStoreEncryptionLog.Report(session, queryContext.Context);
+        JsonColdStoreRecoveryLog.ReportFailedSaves(session, queryContext.Context);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             modelDescriptor,
@@ -451,6 +452,7 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
+        JsonColdStoreRecoveryLog.ReportUnfinished(session, queryContext.Context);
         return matched.Count;
     }
 

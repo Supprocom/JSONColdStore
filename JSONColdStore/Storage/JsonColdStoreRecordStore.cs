@@ -556,13 +556,26 @@ internal sealed class JsonColdStoreRecordStore
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            byte[] manifestBytes;
+            try
+            {
+                manifestBytes = await ExecuteReplayAsync(
+                    token => JsonColdStoreFileReader.ReadAllBytesAsync(_options, manifestPath, token),
+                    cancellationToken);
+            }
+            catch (Exception exception) when (IsTransientReplayException(exception))
+            {
+                throw new IOException(
+                    $"A save that already counted is waiting in '{manifestPath}' and can't be read: {exception.Message} "
+                    + "Nothing was changed. Usually another program holds the file, or the app has no permission to read it. "
+                    + "Once that's gone, start again: the save is then finished.",
+                    exception);
+            }
+
             JsonColdStoreWriteManifest? manifest;
             JsonColdStoreJournalManifest? journal;
             try
             {
-                var manifestBytes = await ExecuteReplayAsync(
-                    token => JsonColdStoreFileReader.ReadAllBytesAsync(_options, manifestPath, token),
-                    cancellationToken);
                 // The content decides: a store whose key was just added still holds plain manifests.
                 var manifestJson = _protectManifests && JsonColdStorePayloadCodec.IsEnvelope(manifestBytes)
                     ? JsonColdStorePayloadCodec.Decode(manifestBytes, _options)
@@ -586,7 +599,7 @@ internal sealed class JsonColdStoreRecordStore
             }
             catch
             {
-                await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                await SetAsideAsync(manifestPath, cancellationToken);
                 failed++;
                 continue;
             }
@@ -599,7 +612,7 @@ internal sealed class JsonColdStoreRecordStore
                 }
                 catch (InvalidDataException)
                 {
-                    await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                    await SetAsideAsync(manifestPath, cancellationToken);
                     await _eventLog.AppendAsync(
                         "manifest.failed",
                         manifestId: journal.JournalId,
@@ -620,7 +633,7 @@ internal sealed class JsonColdStoreRecordStore
 
             if (manifest is null)
             {
-                await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                await SetAsideAsync(manifestPath, cancellationToken);
                 failed++;
                 continue;
             }
@@ -671,7 +684,7 @@ internal sealed class JsonColdStoreRecordStore
                     break;
 
                 case JsonColdStoreManifestOperation.Write:
-                    await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                    await SetAsideAsync(manifestPath, cancellationToken);
                     await _eventLog.AppendAsync(
                         "manifest.failed",
                         manifestId: manifest.ManifestId,
@@ -699,7 +712,7 @@ internal sealed class JsonColdStoreRecordStore
                     break;
 
                 default:
-                    await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+                    await SetAsideAsync(manifestPath, cancellationToken);
                     await _eventLog.AppendAsync(
                         "manifest.failed",
                         manifestId: manifest.ManifestId,
@@ -711,6 +724,15 @@ internal sealed class JsonColdStoreRecordStore
         }
 
         var deletedOrphanedStagedWrites = DeleteOrphanedStagedWrites(ReadPendingManifestIds());
+        if (failed > 0)
+        {
+            throw new InvalidDataException(
+                $"{failed} save(s) that already counted can't be finished, because their description is damaged. "
+                + $"Their files were kept in '{Path.Combine(_options.DatabaseDirectory, "_transactions", "failed")}'. "
+                + "Records of such a save can be old or new. The next start works again; "
+                + "check the records, then delete that folder to end this warning.");
+        }
+
         return new JsonColdStoreRecoveryResult(completed, failed, deletedOrphanedStagedWrites);
     }
 
@@ -998,23 +1020,54 @@ internal sealed class JsonColdStoreRecordStore
         DeleteFileIfExists(path);
     }
 
-    private Task MoveManifestToFailedAsync(string manifestPath, CancellationToken cancellationToken)
+    /// <summary>
+    /// Keeps a save that can't be finished: its staged files first, then its manifest, so that a
+    /// kill in between loses nothing and the next run finishes the move.
+    /// </summary>
+    private Task SetAsideAsync(string manifestPath, CancellationToken cancellationToken)
     {
         return ExecuteReplayAsync(
             _ =>
             {
-                MoveManifestToFailed(manifestPath);
+                SetAside(manifestPath);
                 return Task.CompletedTask;
             },
             cancellationToken);
     }
 
-    private void MoveManifestToFailed(string manifestPath)
+    private void SetAside(string manifestPath)
     {
         var failedDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
             _options.DatabaseDirectory,
             "_transactions",
             "failed");
+        var id = Path.GetFileNameWithoutExtension(manifestPath);
+        var keptDirectory = Path.Combine(failedDirectory, id);
+        JsonColdStoreFileGuard.ThrowIfReparsePoint(
+            keptDirectory,
+            "The failed manifest target cannot be a reparse point.");
+
+        if (RecoveryDirectoryExistsAndIsSafe("_transactions", "staged"))
+        {
+            var stagedDirectory = JsonColdStorePathValidator.GetSafeChildPath(
+                _options.DatabaseDirectory,
+                "_transactions",
+                "staged");
+            var stagedForSave = Path.Combine(stagedDirectory, id);
+            if (Directory.Exists(stagedForSave) && !JsonColdStoreDirectoryWalker.IsReparsePoint(stagedForSave))
+            {
+                Directory.Move(stagedForSave, keptDirectory);
+            }
+
+            // An old per-record manifest has one staged file named after it.
+            foreach (var stagedFile in Directory.EnumerateFiles(stagedDirectory)
+                         .Where(file => string.Equals(Path.GetFileNameWithoutExtension(file), id, StringComparison.Ordinal))
+                         .Where(file => !JsonColdStoreDirectoryWalker.IsReparsePoint(file)))
+            {
+                _ = Directory.CreateDirectory(keptDirectory);
+                File.Move(stagedFile, Path.Combine(keptDirectory, Path.GetFileName(stagedFile)), overwrite: true);
+            }
+        }
 
         var failedPath = Path.Combine(failedDirectory, Path.GetFileName(manifestPath));
         JsonColdStoreFileGuard.ThrowIfReparsePoint(

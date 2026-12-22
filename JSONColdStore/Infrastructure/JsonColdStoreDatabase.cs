@@ -99,6 +99,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor));
         JsonColdStoreEncryptionLog.Report(session, _logger);
+        JsonColdStoreRecoveryLog.ReportFailedSaves(session, _logger);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             modelDescriptor,
@@ -149,6 +150,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         }
 
         await entityStore.CommitAsync(cancellationToken);
+        JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
         return saved;
     }
 

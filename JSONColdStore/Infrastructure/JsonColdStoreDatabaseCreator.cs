@@ -121,6 +121,7 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor)).ConfigureAwait(false);
         JsonColdStoreEncryptionLog.Report(session, _logger);
+        JsonColdStoreRecoveryLog.ReportFailedSaves(session, _logger);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.ImportLegacyRecordsAsync(cancellationToken).ConfigureAwait(false);

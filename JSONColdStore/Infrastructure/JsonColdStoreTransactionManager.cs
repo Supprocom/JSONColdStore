@@ -224,12 +224,14 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                         legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(_modelDescriptor))
                     .ConfigureAwait(false);
                 JsonColdStoreEncryptionLog.Report(session, _logger);
+                JsonColdStoreRecoveryLog.ReportFailedSaves(session, _logger);
                 var entityStore = new JsonColdStoreEntityRecordStore(
                     session,
                     _modelDescriptor,
                     new JsonColdStoreJournalBatch());
                 await CommitOperationsAsync(entityStore, operations, cancellationToken)
                     .ConfigureAwait(false);
+                JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
             }
 
             Complete();
