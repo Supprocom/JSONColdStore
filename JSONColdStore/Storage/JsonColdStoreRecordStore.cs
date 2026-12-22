@@ -1093,20 +1093,16 @@ internal sealed class JsonColdStoreRecordStore
             FileAttributes attributes;
             try
             {
-                attributes = File.GetAttributes(directory);
+                var found = JsonColdStoreFileSystem.TryGetAttributes(directory);
+                if (found is null)
+                    return false;
+
+                attributes = found.Value;
             }
-            catch (FileNotFoundException)
-            {
-                return false;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return false;
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            catch (IOException exception)
             {
                 throw new JsonColdStoreUnsafePathException(
-                    $"The JSONColdStore transaction recovery directory cannot be safely inspected: '{directory}': {exception.Message}",
+                    $"The JSONColdStore transaction recovery directory cannot be safely inspected: {exception.Message}",
                     exception);
             }
 

@@ -612,25 +612,15 @@ internal sealed class JsonColdStoreLegacyRecordStore
         FileAttributes attributes;
         try
         {
-            attributes = File.GetAttributes(directory);
+            var found = JsonColdStoreFileSystem.TryGetAttributes(directory);
+            if (found is null)
+                return;
+
+            attributes = found.Value;
         }
-        catch (FileNotFoundException)
+        catch (IOException exception)
         {
-            return;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return;
-        }
-        catch (Exception exception) when (exception is PathTooLongException or ArgumentException or NotSupportedException)
-        {
-            return;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            throw new JsonColdStoreUnsafePathException(
-                $"{message} JSONColdStore cannot look at '{directory}': {exception.Message}",
-                exception);
+            throw new JsonColdStoreUnsafePathException($"{message} {exception.Message}", exception);
         }
 
         if ((attributes & FileAttributes.ReparsePoint) != 0)

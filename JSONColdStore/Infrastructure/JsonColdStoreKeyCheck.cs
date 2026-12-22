@@ -90,7 +90,7 @@ internal static class JsonColdStoreKeyCheck
     }
 
     // Whether the store's folder ignores case: _store.json (which a writer session has made) also exists
-    // as _STORE.JSON. Asked of the folder itself, one File.Exists, no file of its own.
+    // as _STORE.JSON. Asked of the folder itself, one look, no file of its own.
     internal static bool FolderIgnoresCase(JsonColdStoreOptions options)
     {
         if (IgnoresCaseOverride.Value is { } pretended)

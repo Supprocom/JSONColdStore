@@ -666,19 +666,11 @@ internal sealed class JsonColdStoreEncryptionConversion
     /// </summary>
     private bool IsLink(string path)
     {
-        FileAttributes attributes;
-        try
-        {
-            attributes = File.GetAttributes(path);
-        }
-        catch (FileNotFoundException)
-        {
+        var found = JsonColdStoreFileSystem.TryGetAttributes(path);
+        if (found is null)
             return false;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return false;
-        }
+
+        var attributes = found.Value;
 
         if ((attributes & FileAttributes.ReparsePoint) == 0)
             return false;
