@@ -2992,7 +2992,8 @@ internal sealed record JsonColdStoreQueryPlan(
         var builder = Parse(query);
         var model = queryContext.Context.Model;
         if (builder.Projection is not null)
-            builder.Projection = (LambdaExpression)new EfPropertyRewriter(model).Visit(builder.Projection);
+            builder.Projection = (LambdaExpression)new EfPropertyRewriter(model)
+                .Visit(OverEntity(builder.Projection, builder.EntityType));
         var filterPaths = new HashSet<string>(StringComparer.Ordinal);
         var projectionPaths = new HashSet<string>(StringComparer.Ordinal);
         CheckUserExpressions(builder, model, filterPaths, projectionPaths);
@@ -3510,10 +3511,20 @@ internal sealed record JsonColdStoreQueryPlan(
 
     private static void AddFilters(JsonColdStoreQueryPlanBuilder builder, Expression expression)
     {
-        var lambda = UnquoteLambda(expression);
+        var lambda = OverEntity(UnquoteLambda(expression), builder.EntityType);
         var body = new EfPropertyRewriter(null).Visit(lambda.Body)!;
         foreach (var filterBody in SplitConjunction(body))
             builder.Filters.Add(Expression.Lambda(filterBody, lambda.Parameters));
+    }
+
+    // GetDatabaseValues and Reload type the entity as object in their filter and projection.
+    private static LambdaExpression OverEntity(LambdaExpression lambda, Type entityType)
+    {
+        if (lambda.Parameters is not [var parameter] || parameter.Type != typeof(object))
+            return lambda;
+
+        var entity = Expression.Parameter(entityType, parameter.Name);
+        return Expression.Lambda(ReplacingExpressionVisitor.Replace(parameter, entity, lambda.Body), entity);
     }
 
     // DbSet.Find builds its key predicate with EF.Property<T>(entity, "Key"). A mapped CLR property
