@@ -850,7 +850,7 @@ public sealed class JsonColdStoreRecordStoreTests
         var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
             () => store.RecoverPendingManifestsAsync());
 
-        Assert.Contains("file read target", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("file cannot be a reparse point", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(root, exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(pendingManifestPath, exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(outsideManifest, exception.Message, StringComparison.OrdinalIgnoreCase);
