@@ -11,7 +11,7 @@ namespace JSONColdStore.Infrastructure;
 /// </summary>
 internal static class JsonColdStoreHiddenMemberLog
 {
-    internal static readonly EventId HiddenMemberNotStored = new(63051, "JsonColdStore.HiddenMemberNotStored");
+    internal static readonly EventId HiddenMemberNotStored = new(63052, "JsonColdStore.HiddenMemberNotStored");
 
     private static readonly ConcurrentDictionary<(string Folder, JsonColdStoreHiddenMember Member), byte> Reported = new();
 
