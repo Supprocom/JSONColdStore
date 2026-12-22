@@ -21,6 +21,9 @@ internal sealed class JsonColdStoreJournalBatch
     // Per entity folder, the names of the records this batch writes or has written.
     private ImmutableDictionary<string, ImmutableHashSet<string>> _recordNames =
         ImmutableDictionary<string, ImmutableHashSet<string>>.Empty;
+    // The same names without case, for folders that ignore it.
+    private ImmutableDictionary<string, ImmutableHashSet<string>> _recordNamesIgnoringCase =
+        ImmutableDictionary<string, ImmutableHashSet<string>>.Empty;
 
     /// <summary>
     /// With <paramref name="keepsDocuments"/>, as for a transaction, the hash and index documents are held parsed
@@ -72,6 +75,7 @@ internal sealed class JsonColdStoreJournalBatch
         _files = _files.Clear();
         _documents = _documents.Clear();
         _recordNames = _recordNames.Clear();
+        _recordNamesIgnoringCase = _recordNamesIgnoringCase.Clear();
         ModelCatalogInLine = false;
     }
 
@@ -84,6 +88,7 @@ internal sealed class JsonColdStoreJournalBatch
             _files = _files,
             _documents = _documents,
             _recordNames = _recordNames,
+            _recordNamesIgnoringCase = _recordNamesIgnoringCase,
             ModelCatalogInLine = ModelCatalogInLine,
         };
     }
@@ -109,6 +114,9 @@ internal sealed class JsonColdStoreJournalBatch
     internal IEnumerable<string> RecordNames(string entityFolder) =>
         _recordNames.GetValueOrDefault(entityFolder) ?? Enumerable.Empty<string>();
 
+    internal bool HoldsRecordNameIgnoringCase(string entityFolder, string name) =>
+        _recordNamesIgnoringCase.GetValueOrDefault(entityFolder)?.Contains(name) == true;
+
     private void Set(string[] target, byte[]? content)
     {
         // Every step of every save passes here before anything is written. A name the file system can't hold
@@ -123,8 +131,12 @@ internal sealed class JsonColdStoreJournalBatch
         // A delete leaves the name listed: whoever reads the list asks for the record anyway.
         if (content is not null && target.Length == 4 && target[0] == "entities" && target[2] == "records")
         {
+            var name = Path.GetFileNameWithoutExtension(target[3]);
             var names = _recordNames.GetValueOrDefault(target[1]) ?? ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal);
-            _recordNames = _recordNames.SetItem(target[1], names.Add(Path.GetFileNameWithoutExtension(target[3])));
+            _recordNames = _recordNames.SetItem(target[1], names.Add(name));
+            var caseless = _recordNamesIgnoringCase.GetValueOrDefault(target[1])
+                ?? ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase);
+            _recordNamesIgnoringCase = _recordNamesIgnoringCase.SetItem(target[1], caseless.Add(name));
         }
 
         var key = Key(target);

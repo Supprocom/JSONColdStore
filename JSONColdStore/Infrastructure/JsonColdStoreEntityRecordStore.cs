@@ -380,7 +380,6 @@ internal sealed class JsonColdStoreEntityRecordStore
             + "names as the store writes them). Version 0.2.0 allowed this. Delete or move one of the two records "
             + "(list both with AsNoTracking and no filter by the key, or query each type on its own), then call VerifyJsonColdStoreAsync.");
 
-    // Whether the type itself (not a derived one) stores a record of this key, the saves of a transaction included.
     // In the same journal entry as the first record with such a name. Asked of the batch, not remembered in the
     // session: a save that is refused takes its batch with it.
     private void StageExactNamesFormat()
@@ -395,6 +394,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 _session.Metadata with { FormatVersion = JsonColdStoreCatalog.ExactNamesFormatVersion }));
     }
 
+    // Whether the type itself (not a derived one) stores a record of this key, the saves of a transaction included.
     internal async Task<bool> IsStoredAsync(
         JsonColdStoreEntityDescriptor descriptor,
         IReadOnlyList<object?> keyValues,
@@ -490,7 +490,8 @@ internal sealed class JsonColdStoreEntityRecordStore
                 && !_session.Records.RecordExists(descriptor.EntityName, names.OldId!)
                 && !_session.LegacyRecords.RecordExists(descriptor, names.OldId!)
                 && !_claimedNames.Contains(ClaimedName(descriptor, names.OldId!))
-                && !(FolderIgnoresCase && StagedUnderThisName(descriptor, names.OldId!))
+                // On a folder that ignores case an earlier save of the transaction may have the name in another case.
+                && !(FolderIgnoresCase && _session.Records.IsNameStagedIgnoringCase(descriptor.EntityName, names.OldId!))
                     ? names.OldId!
                     : names.ExactId;
         }
@@ -498,14 +499,6 @@ internal sealed class JsonColdStoreEntityRecordStore
         _claimedNames.Add(ClaimedName(descriptor, recordId));
         _resolved[cacheKey] = recordId;
         return recordId;
-    }
-
-    // On a folder that ignores case an earlier save of the transaction may have the name in another case.
-    private bool StagedUnderThisName(JsonColdStoreEntityDescriptor descriptor, string recordId)
-    {
-        var name = ClaimedName(descriptor, recordId);
-        return _session.Records.ListStagedRecordIds(descriptor.EntityName)
-            .Any(staged => ClaimedName(descriptor, staged) == name);
     }
 
     private (string, string) ClaimedName(JsonColdStoreEntityDescriptor descriptor, string recordId)

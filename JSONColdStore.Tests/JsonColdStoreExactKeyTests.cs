@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 
 namespace JSONColdStore.Tests;
 
@@ -24,6 +25,74 @@ public sealed class JsonColdStoreExactKeyTests
         public string Id { get; set; } = "";
 
         public string Text { get; set; } = "";
+    }
+
+    public class Post
+    {
+        public string Id { get; set; } = "";
+
+        public List<Tag> Tags { get; } = [];
+    }
+
+    public class Tag
+    {
+        public string Id { get; set; } = "";
+
+        public List<Post> Posts { get; } = [];
+    }
+
+    public class PostTag
+    {
+        public string PostId { get; set; } = "";
+
+        public string TagId { get; set; } = "";
+    }
+
+    private sealed class TagDb(DbContextOptions<TagDb> options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            var anyCase = new ValueComparer<string>(
+                (left, right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase),
+                value => StringComparer.OrdinalIgnoreCase.GetHashCode(value),
+                value => value);
+            modelBuilder.Entity<Post>().Property(e => e.Id).Metadata.SetValueComparer(anyCase);
+            modelBuilder.Entity<Tag>().Property(e => e.Id).Metadata.SetValueComparer(anyCase);
+            modelBuilder.Entity<Post>().HasMany(e => e.Tags).WithMany(e => e.Posts).UsingEntity<PostTag>();
+            modelBuilder.Entity<PostTag>().Property(e => e.PostId).Metadata.SetValueComparer(anyCase);
+            modelBuilder.Entity<PostTag>().Property(e => e.TagId).Metadata.SetValueComparer(anyCase);
+        }
+    }
+
+    [Fact]
+    public async Task ManyToManyIncludeMatchesAnotherSpellingOfTheKeyUnderAnOwnComparer()
+    {
+        var options = new DbContextOptionsBuilder<TagDb>()
+            .UseJsonColdStoreDatabase(
+                Path.Combine(Path.GetTempPath(), "jcs-exact-" + Guid.NewGuid().ToString("N")),
+                store => store.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .Options;
+        await using (var context = new TagDb(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Add(new Post { Id = "P1" });
+            context.Add(new Tag { Id = "Red" });
+            await context.SaveChangesAsync();
+        }
+
+        await using (var context = new TagDb(options))
+        {
+            context.Add(new PostTag { PostId = "p1", TagId = "RED" });
+            await context.SaveChangesAsync();
+        }
+
+        await using (var context = new TagDb(options))
+        {
+            var post = Assert.Single(context.Set<Post>().Include(e => e.Tags).AsNoTracking().ToList());
+            Assert.Equal("Red", Assert.Single(post.Tags).Id);
+            var tag = Assert.Single(context.Set<Tag>().Include(e => e.Posts).AsNoTracking().ToList());
+            Assert.Equal("P1", Assert.Single(tag.Posts).Id);
+        }
     }
 
     private sealed class Db(DbContextOptions<Db> options) : DbContext(options)

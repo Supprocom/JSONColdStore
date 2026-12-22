@@ -873,21 +873,16 @@ internal sealed record JsonColdStoreSkipCollectionNavigationDescriptor(
     internal bool JoinEntityMatchesSource(
         JsonColdStoreEntityDescriptor joinDescriptor,
         object joinEntity,
-        IReadOnlyList<object?> sourceKeyValues)
+        IReadOnlyList<object?> sourceKeyValues,
+        IEqualityComparer<IReadOnlyList<object?>> sameSourceKey)
     {
         if (JoinSourceForeignKeyPropertyNames.Count != sourceKeyValues.Count)
             return false;
 
-        for (var index = 0; index < JoinSourceForeignKeyPropertyNames.Count; index++)
-        {
-            var joinValue = joinDescriptor
-                .FindProperty(JoinSourceForeignKeyPropertyNames[index])
-                .GetValue(joinEntity);
-            if (!JsonColdStoreValueComparer.ValuesEqual(joinValue, sourceKeyValues[index]))
-                return false;
-        }
-
-        return true;
+        var joinValues = JoinSourceForeignKeyPropertyNames
+            .Select(propertyName => joinDescriptor.FindProperty(propertyName).GetValue(joinEntity))
+            .ToArray();
+        return joinValues.All(value => value is not null) && sameSourceKey.Equals(joinValues, sourceKeyValues);
     }
 
     internal void SetCollection(object entity, IReadOnlyList<object> values)

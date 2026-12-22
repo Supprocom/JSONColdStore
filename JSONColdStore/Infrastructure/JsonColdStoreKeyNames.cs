@@ -58,26 +58,8 @@ internal static class JsonColdStoreKeyNames
             left is not null && right is not null
             && (byComparer ? key.KeysEqual(left, right) : ExactText(key, left) == ExactText(key, right));
 
-        public int GetHashCode(IReadOnlyList<object?> values)
-        {
-            if (!byComparer)
-                return ExactText(key, values).GetHashCode(StringComparison.Ordinal);
-
-            var hash = new HashCode();
-            for (var index = 0; index < values.Count; index++)
-            {
-                var property = key.Properties[index];
-                var value = values[index];
-                var comparer = property.Metadata?.GetKeyValueComparer();
-                hash.Add(value is null
-                    ? 0
-                    : comparer is not null && property.ClrType.IsInstanceOfType(value)
-                        ? comparer.GetHashCode(value)
-                        : System.Collections.StructuralComparisons.StructuralEqualityComparer.GetHashCode(value));
-            }
-
-            return hash.ToHashCode();
-        }
+        public int GetHashCode(IReadOnlyList<object?> values) =>
+            byComparer ? key.KeyHash(values) : ExactText(key, values).GetHashCode(StringComparison.Ordinal);
     }
 
     // Keys of these types are equal under more than one text (1.0 and 1.00, 0.0 and -0.0, a comparer that

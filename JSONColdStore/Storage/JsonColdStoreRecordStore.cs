@@ -346,6 +346,12 @@ internal sealed class JsonColdStoreRecordStore
         return ids;
     }
 
+    /// <summary>Whether a save of the running transaction has written a record under this file name in any case.</summary>
+    internal bool IsNameStagedIgnoringCase(string entityName, string recordId) =>
+        Overlay?.HoldsRecordNameIgnoringCase(
+            JsonColdStoreNameEncoder.EncodePathSegment(entityName),
+            JsonColdStoreNameEncoder.EncodeRecordName(recordId)) == true;
+
     /// <summary>The record ids that the saves of the running transaction have written.</summary>
     internal IEnumerable<string> ListStagedRecordIds(string entityName) =>
         Overlay is null

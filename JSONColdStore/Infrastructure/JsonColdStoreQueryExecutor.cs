@@ -1364,29 +1364,32 @@ internal static class JsonColdStoreQueryExecutor
             joinEntities.Add(joinEntity);
 
         var allRelatedEntities = new List<object>();
-        var targetEntitiesByRecordId = new Dictionary<string, object>(StringComparer.Ordinal);
+        // Keys are matched as the lookups find them, an own comparer's other spellings included.
+        var sameSourceKey = JsonColdStoreKeyNames.Grouping(sourceDescriptor.Key);
+        var sameTargetKey = JsonColdStoreKeyNames.Grouping(targetDescriptor.Key);
+        var targetEntitiesByKey = new Dictionary<IReadOnlyList<object?>, object>(sameTargetKey);
         foreach (var sourceEntity in sourceEntities)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var sourceKeyValues = navigation.CreateSourceKeyValues(sourceDescriptor, sourceEntity);
             var sourceRelatedEntities = new List<object>();
-            var seenTargetRecordIds = new HashSet<string>(StringComparer.Ordinal);
+            var seenTargetKeys = new HashSet<IReadOnlyList<object?>>(sameTargetKey);
 
             foreach (var joinEntity in joinEntities)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!navigation.JoinEntityMatchesSource(joinDescriptor, joinEntity, sourceKeyValues))
+                if (!navigation.JoinEntityMatchesSource(joinDescriptor, joinEntity, sourceKeyValues, sameSourceKey))
                     continue;
 
                 var targetKeyValue = navigation.CreateTargetKeyValue(joinDescriptor, joinEntity);
                 if (targetKeyValue is null)
                     continue;
 
-                var targetRecordId = targetDescriptor.Key.CreateLookupKey(targetKeyValue);
-                if (!seenTargetRecordIds.Add(targetRecordId))
+                var targetKey = targetDescriptor.Key.ToKeyValues(targetKeyValue);
+                if (!seenTargetKeys.Add(targetKey))
                     continue;
 
-                if (!targetEntitiesByRecordId.TryGetValue(targetRecordId, out var related))
+                if (!targetEntitiesByKey.TryGetValue(targetKey, out var related))
                 {
                     related = await entityStore.ReadEntityAsync(
                             targetDescriptor,
@@ -1398,13 +1401,13 @@ internal static class JsonColdStoreQueryExecutor
                     if (targetFilter is not null && !targetFilter(related))
                     {
                         // Remember the rejection so later join rows skip the re-read.
-                        targetEntitiesByRecordId[targetRecordId] = RejectedByFilter;
+                        targetEntitiesByKey[targetKey] = RejectedByFilter;
                         continue;
                     }
 
                     if (resolveTrackedEntities)
                         related = FindTrackedEntity(queryContext, targetDescriptor, related) ?? related;
-                    targetEntitiesByRecordId[targetRecordId] = related;
+                    targetEntitiesByKey[targetKey] = related;
                 }
 
                 if (ReferenceEquals(related, RejectedByFilter))
