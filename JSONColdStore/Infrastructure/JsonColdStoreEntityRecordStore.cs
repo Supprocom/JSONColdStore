@@ -26,13 +26,10 @@ internal sealed class JsonColdStoreEntityRecordStore
     };
 
     /// <summary>The value as a stored record reads it back: written and read with the options of a record.</summary>
-    internal static object? ReadBack(object value) => ReadBack(value, value.GetType());
-
-    /// <summary>The value as a record reads it into a property of the given type (a base type reads a derived value as the base).</summary>
-    internal static object? ReadBack(object value, Type readAs) =>
+    internal static object? ReadBack(object value) =>
         JsonSerializer.Deserialize(
             JsonSerializer.SerializeToUtf8Bytes(value, value.GetType(), EntityWriteJsonOptions),
-            readAs,
+            value.GetType(),
             EntityReadJsonOptions);
 
     private readonly JsonColdStoreDatabaseSession _session;
@@ -1933,6 +1930,10 @@ internal sealed class JsonColdStoreEntityRecordStore
                 values[index] = ConvertJsonValue(json, property.ClrType, descriptor.EntityName, property.Name);
                 present[index] = true;
             }
+            else if (plan.ConstructorDefaults.TryGetValue(index, out var parameterDefault))
+            {
+                values[index] = parameterDefault;
+            }
             else if (property.ClrType.IsValueType && Nullable.GetUnderlyingType(property.ClrType) is null)
             {
                 values[index] = Activator.CreateInstance(property.ClrType);
@@ -1942,15 +1943,14 @@ internal sealed class JsonColdStoreEntityRecordStore
         var materializationContext = new MaterializationContext(new ValueBuffer(values), descriptor.Context!);
         if (plan.UsesConstructor)
         {
-            // A value the constructor needs that is not in the file (the class got the property after the file
-            // was written) is named, not made 0: a type that allows null gets null.
-            foreach (var index in plan.ConstructorNeedsValueFor)
+            // A class that grew a property since the record was written: the constructor gets the default of its
+            // parameter, or of the type, as it does on 0.2.0. Only a key that is not in the file is an error.
+            foreach (var index in plan.ConstructorKeys)
             {
                 if (!present[index])
                 {
                     throw new InvalidDataException(
-                        $"The JSONColdStore record for '{descriptor.EntityName}' has no value for '{properties[index].Name}', "
-                        + "which the constructor of the class needs. Add the value to the record, or make the property nullable.");
+                        $"The JSONColdStore record for '{descriptor.EntityName}' has no value for the key '{properties[index].Name}'.");
                 }
             }
 
@@ -2046,7 +2046,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 return null;
 
             throw new InvalidDataException(
-                $"The shared JSONColdStore record for '{entityName}' has null for non-null '{propertyName}'.");
+                $"The JSONColdStore record for '{entityName}' has null for '{propertyName}', which cannot be null.");
         }
 
         try
@@ -2091,7 +2091,17 @@ internal sealed class JsonColdStoreEntityRecordStore
                     : JsonSerializer.Deserialize<DateTimeOffset>(value.GetRawText(), EntityReadJsonOptions);
             }
             if (targetType.IsEnum)
+            {
+                if (value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var asNumber))
+                    return Enum.ToObject(targetType, asNumber);
+                if (value.ValueKind == JsonValueKind.String
+                    && Enum.TryParse(targetType, value.GetString(), ignoreCase: true, out var named))
+                {
+                    return named;
+                }
+
                 return JsonSerializer.Deserialize(value.GetRawText(), targetType, EntityReadJsonOptions);
+            }
 
             // As compact text, the way the record was written before it was read: a value that keeps its raw
             // text (JsonDocument, JsonElement, JsonNode, object, a class holding one) has no file indentation in it.

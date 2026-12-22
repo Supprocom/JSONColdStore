@@ -41,6 +41,7 @@ public class RdTwoCase { public int Id { get; set; } public string Name { get; s
 public class RdOwnPart { public string Code { get; private set; } = ""; public RdOwnPart() { } public RdOwnPart(string c) { Code = c; } }
 public class RdOwnHost { public int Id { get; set; } public RdOwnPart Part { get; set; } public string Other { get; set; } = "o"; }
 public class RdCtorNeeds { public RdCtorNeeds(int id, int count, string name, int? maybe) { Id = id; Count = count; Name = name; Maybe = maybe; } public int Id { get; private set; } public int Count { get; private set; } public string Name { get; private set; } public int? Maybe { get; private set; } }
+public class RdCtorDefault { public RdCtorDefault(int id, int priority = 3, DateTime? when = null) { Id = id; Priority = priority; When = when; } public int Id { get; private set; } public int Priority { get; private set; } public DateTime? When { get; private set; } public string Other { get; set; } = "o"; }
 public class RdPlain { public int Id { get; set; } public string Name { get; set; } = ""; public string Other { get; set; } = "o"; }
 
 
@@ -193,12 +194,40 @@ public sealed class JsonColdStoreReadThroughModelTests
             Assert.Null(read.Maybe);
         }
 
-        // A class version without Count: 0 would be made up, so the read names it.
+        // A class version without Count: the type's default, as on 0.2.0, and the records stay readable.
         File.WriteAllText(file, System.Text.RegularExpressions.Regex.Replace(text, "\"Count\": [^,\\n]*,?", ""));
+        await using (var context = new RdDb<RdCtorNeeds>(options))
+            Assert.Equal(0, context.Set<RdCtorNeeds>().AsNoTracking().Single().Count);
+
+        // A class version without the key is an error that names it.
+        File.WriteAllText(file, System.Text.RegularExpressions.Regex.Replace(text, "\"Id\": [^,\\n]*,?", ""));
         await using (var context = new RdDb<RdCtorNeeds>(options))
         {
             var ex = Assert.Throws<InvalidDataException>(() => context.Set<RdCtorNeeds>().AsNoTracking().ToList());
-            Assert.Contains("'Count'", ex.Message);
+            Assert.Contains("'Id'", ex.Message);
         }
+    }
+
+    [Fact]
+    public async Task AParameterDefaultOfTheConstructorIsWhatAMissingValueGets()
+    {
+        RdDb<RdCtorDefault>.Configure = _ => { };
+        var directory = Path.Combine(Path.GetTempPath(), "jcs-read-" + Guid.NewGuid().ToString("N"));
+        var options = new DbContextOptionsBuilder<RdDb<RdCtorDefault>>().UseJsonColdStoreDatabase(directory).Options;
+        await using (var context = new RdDb<RdCtorDefault>(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+            context.Add(new RdCtorDefault(1, 9, new DateTime(2020, 1, 2)));
+            await context.SaveChangesAsync();
+        }
+
+        var file = Directory.EnumerateFiles(directory, "1.json", SearchOption.AllDirectories).Single();
+        var text = File.ReadAllText(file);
+        File.WriteAllText(file, System.Text.RegularExpressions.Regex.Replace(text, "\"(Priority|When)\": [^,\\n]*,?", ""));
+        await using var read = new RdDb<RdCtorDefault>(options);
+        var row = read.Set<RdCtorDefault>().AsNoTracking().Single();
+        Assert.Equal(3, row.Priority);
+        Assert.Null(row.When);
+    }
     }
 }

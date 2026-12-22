@@ -269,9 +269,10 @@ internal sealed record JsonColdStoreEntityDescriptor(
             property => property.Name,
             property => property.GetValue(entity, updateEntry),
             StringComparer.Ordinal);
-        JsonColdStoreValueRoundTrip.ThrowIfHalfCharacter(this, payload, updateEntry);
         if (EntityType is not null)
             JsonColdStoreComplexValues.AddTo(EntityType, entity, payload);
+
+        JsonColdStoreHalfCharacters.ThrowIfAny(this, payload, updateEntry);
 
         return payload;
     }

@@ -20,25 +20,33 @@ internal sealed class JsonColdStoreReadPlan
         Setters = Properties
             .Select(property => property.IsShadowProperty() ? null : CreateSetter(property))
             .ToArray();
-        var needed = new HashSet<int>();
+        var defaults = new Dictionary<int, object?>();
+        var keys = new HashSet<int>();
         if (entityType.ConstructorBinding is { } binding)
         {
-            foreach (var parameter in binding.ParameterBindings)
+            var parameters = (binding as ConstructorBinding)?.Constructor.GetParameters();
+            for (var index = 0; index < binding.ParameterBindings.Count; index++)
             {
-                foreach (var consumed in parameter.ConsumedProperties)
+                foreach (var consumed in binding.ParameterBindings[index].ConsumedProperties)
                 {
-                    if (consumed is IProperty bound
-                        && !bound.IsShadowProperty()
-                        && bound.ClrType.IsValueType
-                        && Nullable.GetUnderlyingType(bound.ClrType) is null)
+                    if (consumed is not IProperty bound || bound.IsShadowProperty())
+                        continue;
+
+                    if (bound.IsPrimaryKey())
+                        keys.Add(bound.GetIndex());
+                    if (parameters is not null
+                        && index < parameters.Length
+                        && parameters[index].HasDefaultValue
+                        && parameters[index].DefaultValue is not DBNull)
                     {
-                        needed.Add(bound.GetIndex());
+                        defaults[bound.GetIndex()] = parameters[index].DefaultValue;
                     }
                 }
             }
         }
 
-        ConstructorNeedsValueFor = needed;
+        ConstructorDefaults = defaults;
+        ConstructorKeys = keys;
         UsesConstructor = entityType.ConstructorBinding?.ParameterBindings.Count > 0;
     }
 
@@ -46,7 +54,10 @@ internal sealed class JsonColdStoreReadPlan
 
     internal Action<object, object?>?[] Setters { get; }
 
-    internal IReadOnlySet<int> ConstructorNeedsValueFor { get; }
+    // The default value of a constructor parameter, by the index of the property it takes, and the key properties the constructor takes.
+    internal IReadOnlyDictionary<int, object?> ConstructorDefaults { get; }
+
+    internal IReadOnlySet<int> ConstructorKeys { get; }
 
     internal bool UsesConstructor { get; }
 
