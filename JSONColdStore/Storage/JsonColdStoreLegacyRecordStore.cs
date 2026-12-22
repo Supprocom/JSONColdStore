@@ -269,6 +269,11 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (!JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
             return;
 
+        // Asking whether the record is there would follow a linked folder, and find nothing to refuse.
+        ThrowIfExistingLegacyDirectoryIsReparsePoint(
+            GetEntityDirectory(descriptor),
+            "The legacy entity directory cannot be a reparse point.");
+
         var recordPath = GetRecordPath(descriptor, recordId);
         if (JsonColdStoreFileSystem.FileOrLinkExists(recordPath))
             JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, recordPath);
