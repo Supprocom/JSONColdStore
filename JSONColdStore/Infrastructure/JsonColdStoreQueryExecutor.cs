@@ -317,7 +317,8 @@ internal static class JsonColdStoreQueryExecutor
         var countsOnly = plan.Terminal is JsonColdStoreQueryTerminal.Count
             or JsonColdStoreQueryTerminal.LongCount
             or JsonColdStoreQueryTerminal.Any;
-        IReadOnlyCollection<string> projectionPaths = countsOnly ? [] : plan.ProjectionPaths;
+        // A count sees the projected values only after a Distinct over them.
+        IReadOnlyCollection<string> projectionPaths = countsOnly && plan.ProjectedSteps.Count == 0 ? [] : plan.ProjectionPaths;
         var paths = plan.FilterPaths.Union(projectionPaths, StringComparer.Ordinal).ToArray();
 
         List<TEntity> filtered;
@@ -328,8 +329,7 @@ internal static class JsonColdStoreQueryExecutor
         }
         else
         {
-            // The related records are loaded into these instances, which filter and order. The caller gets
-            // records without navigations it did not ask for, so they are read once more below.
+            // The related records are loaded into these instances, which filter and order.
             var dropped = await LoadRelatedForQueryAsync(
                     entityStore,
                     modelDescriptor,
@@ -343,21 +343,6 @@ internal static class JsonColdStoreQueryExecutor
             filtered = Filter(queryContext, plan, candidates, dropped);
             ApplyOrdering(filtered, queryContext, plan);
             alreadyOrdered = true;
-
-            // A projection over related records reads them; it never returns the record itself (guard).
-            if (!countsOnly && projectionPaths.Count == 0)
-            {
-                filtered = await ReadAgainAsync(
-                        options,
-                        queryContext,
-                        entityStore,
-                        modelDescriptor,
-                        entityDescriptor,
-                        plan,
-                        filtered,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
         }
 
         // A required reference is an inner join in EF: an entity whose required principal is rejected
@@ -386,6 +371,35 @@ internal static class JsonColdStoreQueryExecutor
         if (!alreadyOrdered)
             ApplyOrdering(filtered, queryContext, plan);
         ApplyPaging(filtered, queryContext, plan);
+        await ApplyLaterStepsAsync(
+                entityStore,
+                modelDescriptor,
+                queryContext,
+                plan,
+                projectionPaths,
+                filtered,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        // The caller gets records without navigations it did not ask for, so those that had related records loaded
+        // into them are read once more. A projection over related records reads them; it never returns the record
+        // itself (guard).
+        if (!countsOnly
+            && projectionPaths.Count == 0
+            && (paths.Length > 0 || plan.LaterSteps.Any(step => step.RelatedPaths.Count > 0)))
+        {
+            filtered = await ReadAgainAsync(
+                    options,
+                    queryContext,
+                    entityStore,
+                    modelDescriptor,
+                    entityDescriptor,
+                    plan,
+                    filtered,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         if (loadIncludes && trackEntityResults)
             filtered = ResolveTrackedEntityReferences(queryContext, entityDescriptor, filtered);
         var includedEntities = new List<JsonColdStoreMaterializedEntity>();
@@ -483,6 +497,8 @@ internal static class JsonColdStoreQueryExecutor
             return Task.CompletedTask;
 
         if (plan.Filters.Count == 0
+            && plan.LaterSteps.Count == 0
+            && plan.ProjectedSteps.Count == 0
             && plan.Terminal is JsonColdStoreQueryTerminal.Count or JsonColdStoreQueryTerminal.LongCount)
         {
             return Task.CompletedTask;
@@ -850,7 +866,38 @@ internal static class JsonColdStoreQueryExecutor
 
         var projector = CreateProjection<TEntity, TElement>(queryContext, plan.Projection, plan);
         var projected = results.Select(projector).ToList();
-        return plan.Distinct ? projected.Distinct().ToList() : projected;
+        foreach (var step in plan.ProjectedSteps)
+        {
+            if (step is JsonColdStoreQueryStep.Distinct)
+                projected = projected.Distinct().ToList();
+            else
+                ApplyPageStep(projected, queryContext, step);
+        }
+
+        return projected;
+    }
+
+    // What Count and Any see: the records, or after a Distinct over a projection the projected values.
+    private static int CountResults<TEntity>(
+        List<TEntity> results,
+        QueryContext queryContext,
+        JsonColdStoreQueryPlan plan)
+        where TEntity : class
+    {
+        if (plan.ProjectedSteps.Count == 0)
+            return results.Count;
+
+        try
+        {
+            return ((ICollection)CreateSequenceListMethod
+                .MakeGenericMethod(typeof(TEntity), plan.Projection!.ReturnType)
+                .Invoke(null, [results, queryContext, plan])!).Count;
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+            throw;
+        }
     }
 
     private static object? ApplyTerminal<TEntity, TTerminal>(
@@ -863,11 +910,12 @@ internal static class JsonColdStoreQueryExecutor
             or JsonColdStoreQueryTerminal.LongCount
             or JsonColdStoreQueryTerminal.Any)
         {
+            var count = CountResults(results, queryContext, plan);
             return plan.Terminal switch
             {
-                JsonColdStoreQueryTerminal.Count => results.Count,
-                JsonColdStoreQueryTerminal.LongCount => (long)results.Count,
-                JsonColdStoreQueryTerminal.Any => results.Count > 0,
+                JsonColdStoreQueryTerminal.Count => count,
+                JsonColdStoreQueryTerminal.LongCount => (long)count,
+                JsonColdStoreQueryTerminal.Any => count > 0,
                 _ => throw Unsupported("The LINQ query terminal is not supported."),
             };
         }
@@ -1558,10 +1606,17 @@ internal static class JsonColdStoreQueryExecutor
         List<TEntity> results,
         QueryContext queryContext,
         JsonColdStoreQueryPlan plan)
+        where TEntity : class =>
+        ApplyOrdering(results, queryContext, plan.Orderings);
+
+    private static void ApplyOrdering<TEntity>(
+        List<TEntity> results,
+        QueryContext queryContext,
+        IReadOnlyList<JsonColdStoreQueryOrdering> orderings)
         where TEntity : class
     {
         IOrderedEnumerable<TEntity>? ordered = null;
-        foreach (var ordering in plan.Orderings)
+        foreach (var ordering in orderings)
         {
             var selector = CreateKeySelector<TEntity>(queryContext, ordering.KeySelector);
             ordered = ordered is null
@@ -1598,6 +1653,72 @@ internal static class JsonColdStoreQueryExecutor
         var pagedResults = paged.ToList();
         results.Clear();
         results.AddRange(pagedResults);
+    }
+
+    // The operators written after the first Skip or Take, in the order they were written: they see that page only.
+    // The related records that one of them reads are loaded for what is left then, and a required reference to a
+    // missing one drops its record there. The projection comes last and needs its own paths loaded with every step's,
+    // because loading a navigation again replaces what was loaded below it.
+    private static async Task ApplyLaterStepsAsync<TEntity>(
+        JsonColdStoreEntityRecordStore entityStore,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        QueryContext queryContext,
+        JsonColdStoreQueryPlan plan,
+        IReadOnlyCollection<string> projectionPaths,
+        List<TEntity> results,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        foreach (var step in plan.LaterSteps)
+        {
+            if (step.RelatedPaths.Count > 0)
+            {
+                var dropped = await LoadRelatedForQueryAsync(
+                        entityStore,
+                        modelDescriptor,
+                        queryContext,
+                        plan,
+                        typeof(TEntity),
+                        step.RelatedPaths.Union(projectionPaths, StringComparer.Ordinal).ToArray(),
+                        results,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                results.RemoveAll(dropped.Contains);
+            }
+
+            switch (step)
+            {
+                case JsonColdStoreQueryStep.Filter filter:
+                    var predicate = CreatePredicate<TEntity>(queryContext, filter.Predicate);
+                    results.RemoveAll(entity => !predicate(entity));
+                    break;
+                case JsonColdStoreQueryStep.Order order:
+                    ApplyOrdering(results, queryContext, order.Orderings);
+                    break;
+                default:
+                    ApplyPageStep(results, queryContext, step);
+                    break;
+            }
+        }
+    }
+
+    private static void ApplyPageStep<TElement>(
+        List<TElement> results,
+        QueryContext queryContext,
+        JsonColdStoreQueryStep step)
+    {
+        switch (step)
+        {
+            case JsonColdStoreQueryStep.Skip skip:
+                results.RemoveRange(0, Math.Min(results.Count, EvaluateNonNegativeInt(queryContext, skip.Count, "Skip")));
+                break;
+            case JsonColdStoreQueryStep.Take take:
+                var kept = Math.Min(results.Count, EvaluateNonNegativeInt(queryContext, take.Count, "Take"));
+                results.RemoveRange(kept, results.Count - kept);
+                break;
+            default:
+                throw Unsupported($"The query step '{step.GetType().Name}' is not supported here.");
+        }
     }
 
     private static int EvaluateNonNegativeInt(
@@ -1974,6 +2095,10 @@ internal static class JsonColdStoreQueryExecutor
             ? (int?)null
             : EvaluateNonNegativeInt(queryContext, plan.Take, "Take");
 
+        // What follows the page needs the whole page, whatever the query ends with.
+        if (plan.LaterSteps.Count > 0 || plan.ProjectedSteps.Count > 0)
+            return take;
+
         return plan.Terminal switch
         {
             JsonColdStoreQueryTerminal.Sequence when take is not null => take.Value,
@@ -2000,6 +2125,10 @@ internal static class JsonColdStoreQueryExecutor
         var take = plan.Take is null
             ? (int?)null
             : EvaluateNonNegativeInt(queryContext, plan.Take, "Take");
+
+        // What follows the page needs the whole page, whatever the query ends with.
+        if (plan.LaterSteps.Count > 0 || plan.ProjectedSteps.Count > 0)
+            return take;
 
         return plan.Terminal switch
         {
@@ -2611,7 +2740,6 @@ internal sealed record JsonColdStoreQueryPlan(
     Expression? Take,
     LambdaExpression? Projection,
     IReadOnlyList<JsonColdStoreQueryInclude> Includes,
-    bool Distinct,
     IReadOnlyList<JsonColdStoreUpdateAssignment> UpdateAssignments,
     JsonColdStoreQueryTerminal Terminal,
     QueryTrackingBehavior? TrackingBehavior,
@@ -2624,6 +2752,12 @@ internal sealed record JsonColdStoreQueryPlan(
 
     // Navigation paths that the projection reads.
     internal IReadOnlyCollection<string> ProjectionPaths { get; init; } = [];
+
+    // Filters, Orderings, Skip and Take are the first page of the query. The operators written after it, in their
+    // order; and those written after a Distinct over the projection, which see the projected values.
+    internal IReadOnlyList<JsonColdStoreQueryStep> LaterSteps { get; init; } = [];
+
+    internal IReadOnlyList<JsonColdStoreQueryStep> ProjectedSteps { get; init; } = [];
 
     private static readonly MethodInfo ExplicitScanMethod =
         typeof(JsonColdStoreQueryableExtensions)
@@ -2660,7 +2794,6 @@ internal sealed record JsonColdStoreQueryPlan(
             builder.Take,
             builder.Projection,
             builder.Includes,
-            builder.Distinct,
             builder.UpdateAssignments,
             builder.Terminal,
             builder.TrackingBehavior,
@@ -2670,6 +2803,8 @@ internal sealed record JsonColdStoreQueryPlan(
         {
             FilterPaths = filterPaths,
             ProjectionPaths = projectionPaths,
+            LaterSteps = builder.LaterSteps,
+            ProjectedSteps = builder.ProjectedSteps,
         };
     }
 
@@ -2694,6 +2829,18 @@ internal sealed record JsonColdStoreQueryPlan(
             JsonColdStoreQueryGuard.CheckLambda(model, "The filter", filter, related, mode);
         foreach (var ordering in builder.Orderings)
             JsonColdStoreQueryGuard.CheckLambda(model, "The ordering", ordering.KeySelector, related, mode);
+        foreach (var step in builder.LaterSteps)
+        {
+            var relatedToStep = RelatedTarget(builder, model, step.RelatedPaths);
+            if (step is JsonColdStoreQueryStep.Filter later)
+                JsonColdStoreQueryGuard.CheckLambda(model, "The filter", later.Predicate, relatedToStep, mode);
+            else if (step is JsonColdStoreQueryStep.Order order)
+            {
+                foreach (var ordering in order.Orderings)
+                    JsonColdStoreQueryGuard.CheckLambda(model, "The ordering", ordering.KeySelector, relatedToStep, mode);
+            }
+        }
+
         if (builder.Projection is not null)
         {
             JsonColdStoreQueryGuard.CheckProjection(
@@ -2838,10 +2985,8 @@ internal sealed record JsonColdStoreQueryPlan(
                 var builder = Parse(call.Arguments[0]);
                 if (builder.Projection is not null)
                     throw Unsupported("Filtering after projection is not supported.");
-                if (builder.Skip is not null || builder.Take is not null)
-                    throw Unsupported("Filtering after paging is not supported.");
 
-                AddFilters(builder, call.Arguments[1]);
+                AddUserFilters(builder, call.Arguments[1]);
                 return builder;
             }
 
@@ -2853,34 +2998,41 @@ internal sealed record JsonColdStoreQueryPlan(
                 var builder = Parse(call.Arguments[0]);
                 if (builder.Projection is not null)
                     throw Unsupported("Ordering after projection is not supported.");
-                if (builder.Skip is not null || builder.Take is not null)
-                    throw Unsupported("Ordering after paging is not supported.");
 
-                builder.Orderings.Add(new JsonColdStoreQueryOrdering(
+                var ordering = new JsonColdStoreQueryOrdering(
                     UnquoteLambda(call.Arguments[1]),
-                    methodName is nameof(Queryable.OrderByDescending) or nameof(Queryable.ThenByDescending)));
+                    methodName is nameof(Queryable.OrderByDescending) or nameof(Queryable.ThenByDescending));
+                if (methodName is nameof(Queryable.OrderBy) or nameof(Queryable.OrderByDescending))
+                    builder.AddOrderBy(ordering);
+                else if (!builder.TryAddThenBy(ordering))
+                    throw Unsupported("ThenBy requires an OrderBy directly before it.");
+
                 return builder;
             }
 
             case nameof(Queryable.Skip):
             {
                 var builder = Parse(call.Arguments[0]);
-                if (builder.Skip is not null)
-                    throw Unsupported("Only one Skip operator is supported.");
-                if (builder.Take is not null)
-                    throw Unsupported("Skipping after Take is not supported.");
+                if (builder.ProjectedSteps.Count > 0)
+                    builder.ProjectedSteps.Add(new JsonColdStoreQueryStep.Skip(call.Arguments[1]));
+                else if (builder.IsPaged)
+                    builder.LaterSteps.Add(new JsonColdStoreQueryStep.Skip(call.Arguments[1]));
+                else
+                    builder.Skip = call.Arguments[1];
 
-                builder.Skip = call.Arguments[1];
                 return builder;
             }
 
             case nameof(Queryable.Take):
             {
                 var builder = Parse(call.Arguments[0]);
-                if (builder.Take is not null)
-                    throw Unsupported("Only one Take operator is supported.");
+                if (builder.ProjectedSteps.Count > 0)
+                    builder.ProjectedSteps.Add(new JsonColdStoreQueryStep.Take(call.Arguments[1]));
+                else if (builder.Take is not null || builder.LaterSteps.Count > 0)
+                    builder.LaterSteps.Add(new JsonColdStoreQueryStep.Take(call.Arguments[1]));
+                else
+                    builder.Take = call.Arguments[1];
 
-                builder.Take = call.Arguments[1];
                 return builder;
             }
 
@@ -2941,12 +3093,11 @@ internal sealed record JsonColdStoreQueryPlan(
                     throw Unsupported("Distinct with a custom comparer is not supported.");
 
                 var builder = Parse(call.Arguments[0]);
-                if (builder.Projection is null)
-                    throw Unsupported("Distinct is only supported after projection.");
-                if (builder.Distinct)
-                    throw Unsupported("Only one Distinct operator is supported.");
 
-                builder.Distinct = true;
+                // Records differ by their keys, so without a projection there is nothing to remove.
+                if (builder.Projection is not null)
+                    builder.ProjectedSteps.Add(new JsonColdStoreQueryStep.Distinct());
+
                 return builder;
             }
 
@@ -2959,20 +3110,12 @@ internal sealed record JsonColdStoreQueryPlan(
             case nameof(Queryable.Any):
             {
                 var builder = Parse(call.Arguments[0]);
-                if (builder.Distinct
-                    && methodName is nameof(Queryable.Count) or nameof(Queryable.LongCount))
-                {
-                    throw Unsupported("Count after Distinct is not supported.");
-                }
-
                 if (call.Arguments.Count == 2)
                 {
                     if (builder.Projection is not null)
                         throw Unsupported("Predicate terminals after projection are not supported.");
-                    if (builder.Skip is not null || builder.Take is not null)
-                        throw Unsupported("Predicate filtering after paging is not supported.");
 
-                    AddFilters(builder, call.Arguments[1]);
+                    AddUserFilters(builder, call.Arguments[1]);
                 }
 
                 builder.Terminal = methodName switch
@@ -2997,7 +3140,7 @@ internal sealed record JsonColdStoreQueryPlan(
                     throw Unsupported("ExecuteUpdate after projection is not supported.");
                 if (builder.Orderings.Count > 0)
                     throw Unsupported("ExecuteUpdate after ordering is not supported.");
-                if (builder.Skip is not null || builder.Take is not null)
+                if (builder.IsPaged)
                     throw Unsupported("ExecuteUpdate after paging is not supported.");
                 if (builder.Filters.Count == 0)
                     throw Unsupported("ExecuteUpdate without a filter is not supported.");
@@ -3126,6 +3269,20 @@ internal sealed record JsonColdStoreQueryPlan(
             propertyName,
             valueSelector,
             valueSelector is null ? valueExpression : null));
+    }
+
+    // A Where after Skip or Take sees that page only. A query filter of the model always comes before it (AddFilters).
+    private static void AddUserFilters(JsonColdStoreQueryPlanBuilder builder, Expression expression)
+    {
+        if (!builder.IsPaged)
+        {
+            AddFilters(builder, expression);
+            return;
+        }
+
+        var lambda = UnquoteLambda(expression);
+        builder.LaterSteps.Add(new JsonColdStoreQueryStep.Filter(
+            Expression.Lambda(new EfPropertyRewriter(null).Visit(lambda.Body)!, lambda.Parameters)));
     }
 
     private static void AddFilters(JsonColdStoreQueryPlanBuilder builder, Expression expression)
@@ -3299,11 +3456,47 @@ internal sealed class JsonColdStoreQueryPlanBuilder(Type entityType)
 
     internal Expression? Take { get; set; }
 
+    internal bool IsPaged => Skip is not null || Take is not null;
+
+    internal List<JsonColdStoreQueryStep> LaterSteps { get; } = [];
+
+    internal List<JsonColdStoreQueryStep> ProjectedSteps { get; } = [];
+
+    // Another OrderBy replaces the one before it, as in EF Core, unless a Skip or Take has already used that one.
+    internal void AddOrderBy(JsonColdStoreQueryOrdering ordering)
+    {
+        if (!IsPaged)
+        {
+            Orderings.Clear();
+            Orderings.Add(ordering);
+            return;
+        }
+
+        var unused = LaterSteps.FindLastIndex(step => step is JsonColdStoreQueryStep.Skip or JsonColdStoreQueryStep.Take) + 1;
+        for (var index = LaterSteps.Count - 1; index >= unused; index--)
+        {
+            if (LaterSteps[index] is JsonColdStoreQueryStep.Order)
+                LaterSteps.RemoveAt(index);
+        }
+
+        LaterSteps.Add(new JsonColdStoreQueryStep.Order([ordering]));
+    }
+
+    internal bool TryAddThenBy(JsonColdStoreQueryOrdering ordering)
+    {
+        var orderings = !IsPaged ? Orderings
+            : LaterSteps is [.., JsonColdStoreQueryStep.Order last] ? last.Orderings
+            : [];
+        if (orderings.Count == 0)
+            return false;
+
+        orderings.Add(ordering);
+        return true;
+    }
+
     internal LambdaExpression? Projection { get; set; }
 
     internal List<JsonColdStoreQueryInclude> Includes { get; } = [];
-
-    internal bool Distinct { get; set; }
 
     internal List<JsonColdStoreUpdateAssignment> UpdateAssignments { get; } = [];
 
@@ -3544,6 +3737,23 @@ internal sealed class JsonColdStoreKeyValuesComparer(JsonColdStoreKeyDescriptor 
 }
 
 internal sealed record JsonColdStoreQueryOrdering(LambdaExpression KeySelector, bool Descending);
+
+/// <summary>One operator of a query that works on what the operators before it leave.</summary>
+internal abstract record JsonColdStoreQueryStep
+{
+    // Navigation paths that a filter or ordering reads.
+    internal HashSet<string> RelatedPaths { get; } = new(StringComparer.Ordinal);
+
+    internal sealed record Filter(LambdaExpression Predicate) : JsonColdStoreQueryStep;
+
+    internal sealed record Order(List<JsonColdStoreQueryOrdering> Orderings) : JsonColdStoreQueryStep;
+
+    internal sealed record Skip(Expression Count) : JsonColdStoreQueryStep;
+
+    internal sealed record Take(Expression Count) : JsonColdStoreQueryStep;
+
+    internal sealed record Distinct : JsonColdStoreQueryStep;
+}
 
 internal sealed record JsonColdStoreQueryInclude(IReadOnlyList<string> NavigationPath)
 {
