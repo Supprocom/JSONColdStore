@@ -178,6 +178,99 @@ public sealed class JsonColdStoreQueryGuardTests
         db.SaveChanges();
     }
 
+    // Owned objects are loaded with their owner, so a query may use them; a navigation from one of them to a
+    // record of its own is still not loaded and is still refused.
+    [Fact]
+    public void OwnedObjectsAreUsableAndANavigationFromOneIsStillRefused()
+    {
+        using var directory = new TempDir();
+        using (var seed = new OwnedGuardDb(directory.Path))
+        {
+            seed.Add(new OwnedGuardCountry { Id = 1, Name = "c" });
+            seed.Add(new OwnedGuardHost
+            {
+                Id = 1,
+                Home = new OwnedGuardHome { Street = "a", CountryId = 1 },
+                Items = { new OwnedGuardItem { Sku = "s", Qty = 2 } },
+            });
+            seed.Add(new OwnedGuardHost { Id = 2 });
+            seed.SaveChanges();
+        }
+
+        using var db = new OwnedGuardDb(directory.Path);
+        var hosts = db.Hosts.AsNoTracking();
+
+        Assert.Equal([1], hosts.Where(h => h.Home!.Street == "a").Select(h => h.Id).ToList());
+        Assert.Equal([2], hosts.Where(h => h.Home == null).Select(h => h.Id).ToList());
+        Assert.Equal([1], hosts.Where(h => h.Items.Any(i => i.Qty > 1)).Select(h => h.Id).ToList());
+        Assert.Equal(1, hosts.Count(h => h.Items.Count > 0));
+        Assert.Equal([2, 1], hosts.OrderBy(h => h.Home!.Street).Select(h => h.Id).ToList());
+        Assert.Equal(["a", null], hosts.OrderBy(h => h.Id).Select(h => h.Home!.Street).ToList());
+        Assert.Equal(["a", null], hosts.OrderBy(h => h.Id).Select(h => h.Home).ToList().Select(home => home?.Street));
+
+        var refused = Assert.Throws<NotSupportedException>(
+            () => hosts.Where(h => h.Home!.Country!.Name == "c").ToList());
+        Assert.Contains("navigation", refused.Message);
+        Assert.Contains("Expression:", refused.Message);
+    }
+
+    private sealed class OwnedGuardDb(string path) : DbContext
+    {
+        public DbSet<OwnedGuardHost> Hosts => Set<OwnedGuardHost>();
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(
+                path,
+                store => store.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<OwnedGuardCountry>().Property(c => c.Id).ValueGeneratedNever();
+            modelBuilder.Entity<OwnedGuardHost>(entity =>
+            {
+                entity.Property(h => h.Id).ValueGeneratedNever();
+                entity.OwnsOne(h => h.Home, home => home.HasOne(x => x.Country).WithMany().HasForeignKey(x => x.CountryId));
+                entity.OwnsMany(h => h.Items, items =>
+                {
+                    items.WithOwner().HasForeignKey("HostId");
+                    items.HasKey("HostId", "Sku");
+                });
+            });
+        }
+    }
+
+    private sealed class OwnedGuardCountry
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = "";
+    }
+
+    private sealed class OwnedGuardHost
+    {
+        public int Id { get; set; }
+
+        public OwnedGuardHome? Home { get; set; }
+
+        public List<OwnedGuardItem> Items { get; set; } = [];
+    }
+
+    private sealed class OwnedGuardHome
+    {
+        public string Street { get; set; } = "";
+
+        public int CountryId { get; set; }
+
+        public OwnedGuardCountry? Country { get; set; }
+    }
+
+    private sealed class OwnedGuardItem
+    {
+        public string Sku { get; set; } = "";
+
+        public int Qty { get; set; }
+    }
+
     private sealed class TempDir : IDisposable
     {
         public string Path { get; } = System.IO.Path.Combine(

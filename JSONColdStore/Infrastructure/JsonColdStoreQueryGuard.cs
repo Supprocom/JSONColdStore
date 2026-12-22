@@ -24,11 +24,11 @@ internal static class JsonColdStoreQueryGuard
     // object itself (`x.Part == null`) and an owned collection (`x.Items.Any(...)`) are refused: on
     // 0.2.0 they throw NullReferenceException where EF answers null, or answer wrongly
     // (`Address == null` was true for no row). Complex types are stored and read since b9ab2ed;
-    // owned types are set to true when fix/0.2.1-owned is merged. The rules in Walker then treat
-    // them like loaded records (the uses of the two switches in this file).
+    // owned types are loaded with their owner. The rules in Walker treat them like loaded records
+    // (the uses of the two switches in this file).
     internal static bool ComplexTypesAreLoaded => true;
 
-    internal static bool OwnedTypesAreLoaded => false;
+    internal static bool OwnedTypesAreLoaded => true;
 
     private static bool IsLoadedKind(ITypeBase type) =>
         type is IComplexType ? ComplexTypesAreLoaded : type is IEntityType entity && entity.IsOwned() && OwnedTypesAreLoaded;
@@ -305,6 +305,14 @@ internal static class JsonColdStoreQueryGuard
                 && rootType.FindNavigation(name) is null
                 && rootType.FindSkipNavigation(name) is null
                 && (mode == WalkMode.Projection || !IsStoredUnmapped(node.Member)))
+            {
+                return node;
+            }
+
+            // A projection may return an owned object itself: it is loaded with its owner.
+            if (mode == WalkMode.Projection
+                && OwnedTarget(owner.Type, name) is IEntityType ownedRecord
+                && IsLoadedKind(ownedRecord))
             {
                 return node;
             }
