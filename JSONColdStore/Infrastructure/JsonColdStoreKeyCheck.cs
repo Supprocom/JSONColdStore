@@ -178,6 +178,7 @@ internal static class JsonColdStoreKeyCheck
         for (var index = 0; index < operations.Count; index++)
         {
             var operation = operations[index];
+            ThrowIfRecordCannotTellTheKey(operation);
             var name = operation.Descriptor.EntityName + "\u001F" + operation.RecordId;
             if (!first.TryGetValue(name, out var firstIndex))
             {
@@ -204,6 +205,29 @@ internal static class JsonColdStoreKeyCheck
                 + $"{operation.Descriptor.Key.DescribeKey(operation.KeyValues)} would share one file. "
                 + "Nothing was saved.",
                 entries);
+        }
+    }
+
+    // A key type of one's own whose JSON is empty (a struct with only fields or private members) leaves
+    // no trace of the key in the record: every key of the type would look like every other. Never stored.
+    private static void ThrowIfRecordCannotTellTheKey(JsonColdStoreKeyedOperation operation)
+    {
+        if (operation.Descriptor.Key.ReadsBackExactly())
+            return;
+
+        for (var index = 0; index < operation.KeyValues.Count; index++)
+        {
+            if (operation.KeyValues[index] is { } value
+                && !JsonColdStoreKeyDescriptor.ReadsBackExactly(value.GetType())
+                && JsonColdStoreEntityRecordStore.ToJson(value) is "{}" or "[]")
+            {
+                throw new DbUpdateException(
+                    $"The JSONColdStore entity '{operation.Descriptor.EntityName}' has a key of type "
+                    + $"'{value.GetType().FullName}' whose JSON holds nothing of the key, so the record could "
+                    + "not tell which key it holds. Nothing was saved. Give the key type public properties "
+                    + "that hold its value, or use a key of a built-in type.",
+                    operation.Entry is null ? [] : [operation.Entry]);
+            }
         }
     }
 

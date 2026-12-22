@@ -293,7 +293,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 descriptor.EntityName,
                 recordId,
                 cancellationToken);
-            var entity = DeserializeEntity(record, descriptor);
+            var entity = DeserializeEntity(record, descriptor, checkFileName: !mustHoldKey);
             return !mustHoldKey || HoldsKey(descriptor, entity, record.Payload, keyValues) ? entity : null;
         }
 
@@ -343,7 +343,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             ? descriptor.Key.KeysEqual(stored.Values, requested)
             : Enumerable.Range(0, stored.Json.Count).All(i => ToJson(requested[i]) == stored.Json[i]);
 
-    private static string ToJson(object? value) =>
+    internal static string ToJson(object? value) =>
         value is null ? "null" : JsonSerializer.Serialize(value, value.GetType(), EntityWriteJsonOptions);
 
     // The keys the files under this record name hold: the current file and a legacy file, if stored.
@@ -360,7 +360,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 descriptor.EntityName,
                 recordId,
                 cancellationToken);
-            keys.Add(ReadKey(descriptor, DeserializeEntity(record, descriptor)!, record.Payload));
+            keys.Add(ReadKey(descriptor, DeserializeEntity(record, descriptor, checkFileName: false)!, record.Payload));
         }
 
         if (_session.LegacyRecords.RecordExists(descriptor, recordId))
@@ -1638,12 +1638,15 @@ internal sealed class JsonColdStoreEntityRecordStore
             indexKey,
             StringComparison.Ordinal);
 
+    // checkFileName is false where the key a file holds is being compared with another key: on a folder
+    // that ignores case the file asked for can be the file of another key.
     private static object? DeserializeEntity(
         JsonColdStoreRecord record,
-        JsonColdStoreEntityDescriptor descriptor) =>
+        JsonColdStoreEntityDescriptor descriptor,
+        bool checkFileName = true) =>
         record.PlainFilePath is null
             ? DeserializeEntity(record.Payload, descriptor)
-            : DeserializePlainEntity(record, descriptor);
+            : DeserializePlainEntity(record, descriptor, checkFileName);
 
     /// <summary>
     /// Reads a record from a plain text file that may have been edited by hand. Every
@@ -1651,7 +1654,8 @@ internal sealed class JsonColdStoreEntityRecordStore
     /// </summary>
     private static object? DeserializePlainEntity(
         JsonColdStoreRecord record,
-        JsonColdStoreEntityDescriptor descriptor)
+        JsonColdStoreEntityDescriptor descriptor,
+        bool checkFileName = true)
     {
         var filePath = record.PlainFilePath!;
         var positions = new Lazy<Dictionary<string, (int Line, int Column)>>(
@@ -1734,7 +1738,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 throw JsonColdStorePlainRecord.Error(filePath, PositionOf(string.Empty), ex.Message);
             }
 
-            if (!string.Equals(computedRecordId, record.RecordId, StringComparison.Ordinal))
+            if (checkFileName && !string.Equals(computedRecordId, record.RecordId, StringComparison.Ordinal))
             {
                 throw JsonColdStorePlainRecord.Error(
                     filePath,

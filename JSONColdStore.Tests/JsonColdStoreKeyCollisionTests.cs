@@ -85,6 +85,30 @@ public class KeyPlainMeas
     public string Val { get; set; } = "";
 }
 
+public readonly struct FieldId(int v) : IEquatable<FieldId>
+{
+    private readonly int _v = v;
+
+    public int Value() => _v;
+
+    public bool Equals(FieldId other) => _v == other._v;
+
+    public override bool Equals(object? obj) => obj is FieldId other && Equals(other);
+
+    public override int GetHashCode() => _v;
+}
+
+public struct PublicFieldId : IEquatable<PublicFieldId>
+{
+    public int V;
+
+    public readonly bool Equals(PublicFieldId other) => V == other.V;
+
+    public override readonly bool Equals(object? obj) => obj is PublicFieldId other && Equals(other);
+
+    public override readonly int GetHashCode() => V;
+}
+
 public sealed class KeyDb<T>(DbContextOptions<KeyDb<T>> options) : DbContext(options) where T : class
 {
     internal static Action<ModelBuilder> Configure = _ => { };
@@ -693,5 +717,42 @@ public sealed class JsonColdStoreKeyCollisionTests
 
         await using var read = new KeyDb<KeyRow<DateTime>>(options);
         Assert.Empty(read.Set<KeyRow<DateTime>>().AsNoTracking().ToList());
+    }
+
+    [Fact]
+    public async Task AKeyWhoseJsonHoldsNothingOfTheKeyIsRefusedAndNeverOverwrites()
+    {
+        KeyDb<KeyRow<FieldId>>.Configure = m =>
+        {
+            m.Entity<KeyRow<FieldId>>().HasKey(x => x.Key);
+            m.Entity<KeyRow<FieldId>>().Property(x => x.Key).ValueGeneratedNever()
+                .HasConversion(v => v.Value(), v => new FieldId(v));
+        };
+        KeyDb<KeyRow<PublicFieldId>>.Configure = m =>
+        {
+            m.Entity<KeyRow<PublicFieldId>>().HasKey(x => x.Key);
+            m.Entity<KeyRow<PublicFieldId>>().Property(x => x.Key).ValueGeneratedNever()
+                .HasConversion(v => v.V, v => new PublicFieldId { V = v });
+        };
+        var privateField = new DbContextOptionsBuilder<KeyDb<KeyRow<FieldId>>>()
+            .UseJsonColdStoreDatabase(Path.Combine(Path.GetTempPath(), "jcs-keys-" + Guid.NewGuid().ToString("N")))
+            .Options;
+        await using (var context = new KeyDb<KeyRow<FieldId>>(privateField))
+        {
+            context.Add(new KeyRow<FieldId> { Key = new FieldId(1), Val = "A" });
+            var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
+            Assert.Contains("could not tell which key it holds", ex.Message);
+            Assert.Contains("FieldId", ex.Message);
+        }
+
+        var publicField = new DbContextOptionsBuilder<KeyDb<KeyRow<PublicFieldId>>>()
+            .UseJsonColdStoreDatabase(Path.Combine(Path.GetTempPath(), "jcs-keys-" + Guid.NewGuid().ToString("N")))
+            .Options;
+        await using (var context = new KeyDb<KeyRow<PublicFieldId>>(publicField))
+        {
+            context.Add(new KeyRow<PublicFieldId> { Key = new PublicFieldId { V = 1 }, Val = "A" });
+            var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
+            Assert.Contains("could not tell which key it holds", ex.Message);
+        }
     }
 }

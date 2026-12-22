@@ -149,6 +149,9 @@ public sealed class JsonColdStoreCaseInsensitiveNamesTests
             }
         }
 
+        // A scan names a file that is under the name of another key, so it is put back first.
+        var moved = Path.Combine(Path.GetDirectoryName(file)!, lowFile + Path.GetExtension(file));
+        File.Move(moved, file);
         Assert.Equal([High], Keys(options));
     }
 
