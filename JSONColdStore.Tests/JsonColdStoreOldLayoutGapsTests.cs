@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
@@ -29,6 +30,37 @@ public sealed class JsonColdStoreOldLayoutGapsTests
 
         await using var reader = new GapsContext(directory, key);
         Assert.Equal("plainTag", (await reader.Database.ReadJsonColdStoreAsync<_Invoice>("a"))?.Tag);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"buckets":null}""")]
+    [InlineData("""{"buckets":{"t":null}}""")]
+    public async Task AnIndexFileWithNullIsDamagedAndCanBeReplaced(string content)
+    {
+        var directory = NewDirectory();
+        var index = Write(
+            directory,
+            [
+                "entities",
+                JsonColdStoreNameEncoder.EncodePathSegment("Entity"),
+                "indexes",
+                JsonColdStoreNameEncoder.EncodePathSegment("Value") + ".json",
+            ],
+            content);
+        var options = new JsonColdStoreOptionsBuilder(directory).UseFsyncOnWrite(false).Build();
+        var store = new JsonColdStoreIndexStore(options, protectDocuments: false);
+
+        var exception = await Assert.ThrowsAsync<InvalidDataException>(() => store.ReadRecordIdsAsync("Entity", "Value", "t"));
+        Assert.Contains(Path.GetFileName(index), exception.Message, StringComparison.Ordinal);
+
+        // What a rebuild does: the file is replaced without being read.
+        await store.ReplaceAsync(
+            "Entity",
+            "Value",
+            new Dictionary<string, IReadOnlyList<string>> { ["t"] = ["a"] });
+        Assert.Equal("a", Assert.Single(await store.ReadRecordIdsAsync("Entity", "Value", "t")));
     }
 
     // ----- fixtures ----------------------------------------------------------------------------
