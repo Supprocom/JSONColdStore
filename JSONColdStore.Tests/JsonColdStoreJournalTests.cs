@@ -380,43 +380,47 @@ public sealed class JsonColdStoreJournalTests
             seed.SaveChanges();
         }
 
-        var deadline = Stopwatch.StartNew();
-        var readsDone = false;
+        const int Needed = 50;
         var saves = 0;
+        var reads = 0;
+        var mixed = 0;
+        var stop = false;
         var writer = Task.Run(() =>
         {
             using var context = NewContext(root);
             var accounts = context.Accounts.OrderBy(a => a.Id).ToList();
-            for (var version = 1; !Volatile.Read(ref readsDone) && deadline.Elapsed < TimeSpan.FromSeconds(15); version++)
+            for (var version = 1; !Volatile.Read(ref stop) && !(Volatile.Read(ref saves) >= Needed && Volatile.Read(ref reads) >= Needed); version++)
             {
                 foreach (var account in accounts)
                     account.Version = version;
 
                 context.SaveChanges();
-                saves++;
+                Interlocked.Increment(ref saves);
             }
         });
 
-        var reads = 0;
-        var mixed = 0;
-        using (var reader = NewContext(root))
+        try
         {
-            while (reads < 250 && deadline.Elapsed < TimeSpan.FromSeconds(15))
+            using var reader = NewContext(root);
+            while (!writer.IsFaulted && !(Volatile.Read(ref saves) >= Needed && Volatile.Read(ref reads) >= Needed))
             {
                 var versions = reader.Accounts.AsNoTracking().Select(a => a.Version).ToList();
                 if (versions.Count != 6 || versions.Distinct().Count() != 1)
-                    mixed++;
+                    Interlocked.Increment(ref mixed);
 
-                reads++;
+                Interlocked.Increment(ref reads);
             }
         }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+        }
 
-        Volatile.Write(ref readsDone, true);
         await writer;
 
-        Assert.Equal(0, mixed);
-        Assert.True(reads >= 200, $"only {reads} reads completed");
-        Assert.True(saves >= 3, $"only {saves} saves completed");
+        Assert.Equal(0, Volatile.Read(ref mixed));
+        Assert.True(Volatile.Read(ref reads) >= Needed, $"only {reads} reads completed");
+        Assert.True(Volatile.Read(ref saves) >= Needed, $"only {saves} saves completed");
     }
 
     [Fact]
