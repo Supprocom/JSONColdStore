@@ -116,7 +116,8 @@ internal sealed class JsonColdStoreQueryNormalizer(IModel model) : ExpressionVis
     }
 
     private static T? ReadShadow<T>(object entity, string name) =>
-        JsonColdStoreShadowPropertyStore.TryGet(entity, name, out var value) && value is T typed
-            ? typed
+        // A stored value of another type than the one asked for is an error, never the default.
+        JsonColdStoreShadowPropertyStore.TryGet(entity, name, out var value) && value is not null
+            ? (T)value
             : default;
 }

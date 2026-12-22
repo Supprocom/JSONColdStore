@@ -194,6 +194,27 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         _batches.Add(batch);
     }
 
+    // A session under the writer lock that the transaction holds.
+    internal Task<JsonColdStoreDatabaseSession> OpenSessionAsync(
+        JsonColdStoreModelDescriptor modelDescriptor,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfCompleted();
+        return JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(
+            _options,
+            _writerLock,
+            cancellationToken,
+            JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor));
+    }
+
+    // What the saves of the transaction so far leave of a record, or null when none of them touched it.
+    internal JsonColdStoreTransactionalOperation? FindQueued(string entityName, string recordId) =>
+        _batches
+            .SelectMany(batch => batch.Operations)
+            .LastOrDefault(operation =>
+                string.Equals(operation.Descriptor.EntityName, entityName, StringComparison.Ordinal)
+                && string.Equals(operation.RecordId, recordId, StringComparison.Ordinal));
+
     public void Commit() => CommitAsync().GetAwaiter().GetResult();
 
     public async Task CommitAsync(CancellationToken cancellationToken = default)

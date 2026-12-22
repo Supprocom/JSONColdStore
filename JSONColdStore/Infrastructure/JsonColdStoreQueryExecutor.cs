@@ -402,6 +402,9 @@ internal static class JsonColdStoreQueryExecutor
                 apply(entity);
         }
 
+        await JsonColdStoreConcurrencyTokens.RenewAsync(options, matched, entityDescriptor, cancellationToken)
+            .ConfigureAwait(false);
+
         var updatedRecordIds = matched
             .Select(entity => entityDescriptor.CreateRecordIdFromEntity(entity))
             .ToHashSet(StringComparer.Ordinal);
@@ -2051,6 +2054,15 @@ internal sealed record JsonColdStoreQueryPlan(
         var builder = Parse(query);
         var ignoredFilters = ResolveIgnoredFilters(queryContext, builder);
         AddModelQueryFilters(builder, queryContext, ignoredFilters);
+        // EntityEntry.GetDatabaseValues and Reload ask for every property with EF.Property in a projection.
+        if (builder.Projection is { } projection)
+        {
+            builder.Projection = Expression.Lambda(
+                projection.Type,
+                JsonColdStoreQueryNormalizer.Normalize(projection.Body, queryContext.Context.Model),
+                projection.Parameters);
+        }
+
         return new JsonColdStoreQueryPlan(
             builder.EntityType,
             builder.Filters,

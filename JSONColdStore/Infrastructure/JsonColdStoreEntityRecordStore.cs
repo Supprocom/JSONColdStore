@@ -1442,7 +1442,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             indexKey,
             StringComparison.Ordinal);
 
-    private static object? DeserializeEntity(
+    internal static object? DeserializeEntity(
         byte[] payload,
         JsonColdStoreEntityDescriptor descriptor)
     {

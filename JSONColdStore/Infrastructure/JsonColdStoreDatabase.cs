@@ -81,8 +81,21 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             return 0;
 
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(entries[0].Context);
-        if (_transactionManager.CurrentJsonColdStoreTransaction is not null)
+        if (_transactionManager.CurrentJsonColdStoreTransaction is { } transaction)
         {
+            // The transaction holds the writer lock from its start to its commit, so comparing here is enough.
+            if (JsonColdStoreConcurrencyTokens.AreAnyIn(entries))
+            {
+                await using var reading = await transaction.OpenSessionAsync(modelDescriptor, cancellationToken);
+                await JsonColdStoreConcurrencyTokens.ApplyAsync(
+                    _options,
+                    entries,
+                    modelDescriptor,
+                    new JsonColdStoreEntityRecordStore(reading, modelDescriptor),
+                    transaction,
+                    cancellationToken);
+            }
+
             var batch = CreateTransactionalSaveBatch(entries, modelDescriptor);
             _transactionManager.EnqueueSaveBatch(batch);
             return batch.Operations.Count;
@@ -95,6 +108,13 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
                 modelDescriptor));
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
+        await JsonColdStoreConcurrencyTokens.ApplyAsync(
+            _options,
+            entries,
+            modelDescriptor,
+            entityStore,
+            transaction: null,
+            cancellationToken);
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
         EnsureInsertedKeysAreNew(pendingChanges, entityStore);
         await entityStore.CheckIndexDocumentsAsync(
