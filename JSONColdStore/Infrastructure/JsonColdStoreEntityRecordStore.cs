@@ -276,7 +276,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         var hash = _session.Records.StageRecordWrite(_batch, descriptor.EntityName, recordId, payload);
         await _hashStore.SetAsync(descriptor.EntityName, recordId, hash, cancellationToken);
         await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry, cancellationToken);
-        StageLegacyRecordDelete(descriptor, recordId);
+        await DeleteOldFileOfKeyAsync(descriptor, recordId, cancellationToken);
         await CommitIfStandaloneAsync(cancellationToken);
     }
 
@@ -1015,12 +1015,6 @@ internal sealed class JsonColdStoreEntityRecordStore
         foreach (var legacyRecord in legacyRecords)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (currentRecordIds.Contains(legacyRecord.RecordId))
-            {
-                _session.LegacyRecords.DeleteRecordIfExists(descriptor, legacyRecord.RecordId);
-                continue;
-            }
-
             var entity = DeserializeEntity(legacyRecord.Payload, descriptor);
             if (entity is null)
                 throw new InvalidDataException(
@@ -1537,14 +1531,46 @@ internal sealed class JsonColdStoreEntityRecordStore
         _session.Records.StageRecordDelete(_batch, descriptor.EntityName, recordId);
         await _hashStore.RemoveAsync(descriptor.EntityName, recordId, cancellationToken);
         await RemoveIndexesAsync(descriptor, recordId, cancellationToken);
-        StageLegacyRecordDelete(descriptor, recordId);
+        await DeleteOldFileOfKeyAsync(descriptor, recordId, cancellationToken);
         await CommitIfStandaloneAsync(cancellationToken);
     }
 
-    private void StageLegacyRecordDelete(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
-        _session.Records.StageDeleteIfExists(
-            _batch,
-            _session.LegacyRecords.GetExistingRecordPath(descriptor, recordId));
+    // The old layout's file of a record goes in the same save that replaces or deletes the record.
+    private async Task DeleteOldFileOfKeyAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        CancellationToken cancellationToken)
+    {
+        if (!await OldFileHoldsAnotherKeyAsync(descriptor, recordId, cancellationToken))
+        {
+            _session.Records.StageDeleteIfExists(
+                _batch,
+                _session.LegacyRecords.GetExistingRecordPath(descriptor, recordId));
+        }
+    }
+
+    // A file of the old layout goes with the record of its key: one under the same name that holds another key
+    // is a record of its own. A file that can't be read as a record goes, as before.
+    private async Task<bool> OldFileHoldsAnotherKeyAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        CancellationToken cancellationToken)
+    {
+        if (descriptor.IsSharedType || !_session.LegacyRecords.RecordExists(descriptor, recordId))
+            return false;
+
+        try
+        {
+            var payload = await _session.LegacyRecords.ReadRecordAsync(descriptor, recordId, cancellationToken);
+            return DeserializeEntity(payload, descriptor) is { } entity
+                && !string.Equals(descriptor.CreateRecordIdFromEntity(entity), recordId, StringComparison.Ordinal);
+        }
+        catch (Exception exception) when (exception is JsonException or InvalidDataException
+            or InvalidOperationException or NotSupportedException or FormatException)
+        {
+            return false;
+        }
+    }
 
     internal Task LoadModelStateAsync(CancellationToken cancellationToken = default) =>
         EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
