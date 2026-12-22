@@ -287,7 +287,12 @@ internal sealed class JsonColdStoreEncryptionConversion
             return 0;
         }
 
-        var hashStore = new JsonColdStoreHashStore(_options, protectDocuments: true, _batch);
+        // An interrupted conversion may be finished with RequireEncryptedStore on: the hash files still to be
+        // converted are plain.
+        var hashStore = new JsonColdStoreHashStore(
+            _options with { Encryption = _options.Encryption! with { RequireEncryptedStore = false } },
+            protectDocuments: true,
+            _batch);
         var hashesPath = Path.Combine(entityDirectory, "hashes.json");
         var hashesWerePlain = JsonColdStoreFileSystem.PathExists(hashesPath) && !IsEncrypted(
             await JsonColdStoreFileReader.ReadAllBytesAsync(_options, hashesPath, cancellationToken)
