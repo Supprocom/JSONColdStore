@@ -71,6 +71,98 @@ internal sealed class JsonColdStoreEntityRecordStore
             _batch);
     }
 
+    /// <summary>Whether the store's indexes still wait for their one-time rebuild (a store written before 0.2.0).</summary>
+    internal bool IndexesNeedRebuild => _session.Metadata.IndexesNeedRebuild;
+
+    /// <summary>
+    /// For a store written before 0.2.0, which has no journal and may hold an index without a record after a
+    /// crash: rebuilds every index of the model from the records and sets <c>indexesRebuiltAt</c> in
+    /// <c>_store.json</c>, all in one journal entry. A kill leaves either nothing of it or all of it. A record that
+    /// can't be read is left out and named in the warning, a duplicate in a unique index stays in it.
+    /// </summary>
+    internal async Task RebuildIndexesOfOldStoreAsync(CancellationToken cancellationToken)
+    {
+        var metadata = _session.Metadata;
+        if (!metadata.IndexesNeedRebuild)
+            return;
+
+        var logger = _session.Logger;
+        if (logger is not null)
+            JsonColdStoreOldIndexes.ReportStarting(logger, _session.Options.DatabaseDirectory, metadata.ProviderVersion);
+
+        var batch = new JsonColdStoreJournalBatch();
+        var target = new JsonColdStoreIndexStore(_session.Options, metadata.Policy.EncryptionEnabled, batch);
+        var report = new JsonColdStoreIndexRebuildReport();
+        var records = 0;
+        var indexes = 0;
+        foreach (var descriptor in _modelDescriptor.Entities)
+        {
+            var unreadableBefore = report.Unreadable.Count;
+            var readable = await BuildIndexesAsync(
+                descriptor,
+                descriptor.Indexes,
+                enforceUnique: false,
+                cancellationToken,
+                target,
+                report);
+
+            // Records of one type exist and none of them can be read: a wrong key or setting, or a class that fails
+            // for every row. Its index files are deleted in the same entry (an empty index marked as rebuilt would hide
+            // the records once that is fixed); the next use of such an index says it is missing, and the other types go on.
+            if (readable == 0 && report.Unreadable.Count > unreadableBefore)
+            {
+                foreach (var index in descriptor.Indexes)
+                {
+                    batch.Delete(
+                    [
+                        "entities",
+                        JsonColdStoreNameEncoder.EncodePathSegment(descriptor.EntityName),
+                        "indexes",
+                        JsonColdStoreNameEncoder.EncodePathSegment(index.StorageName) + ".json",
+                    ]);
+                }
+
+                report.TypesWithoutReadableRecords.Add(
+                    $"{descriptor.EntityName}, first: {report.Unreadable.Items[unreadableBefore]}");
+            }
+
+            records += readable;
+            indexes += descriptor.Indexes.Count;
+        }
+
+        // Index files of folders the model doesn't know (another context on this store, a removed class) can't be
+        // trusted either, and nobody rebuilds them: they go in the same entry.
+        var known = _modelDescriptor.Entities
+            .Select(entity => JsonColdStoreNameEncoder.EncodePathSegment(entity.EntityName))
+            .ToHashSet(StringComparer.Ordinal);
+        var entitiesDirectory = JsonColdStorePathValidator.GetSafeChildPath(_session.Options.DatabaseDirectory, "entities");
+        if (Directory.Exists(entitiesDirectory))
+        {
+            foreach (var folder in Directory.EnumerateDirectories(entitiesDirectory).Order(StringComparer.Ordinal))
+            {
+                var name = Path.GetFileName(folder);
+                var indexFolder = Path.Combine(folder, "indexes");
+                if (known.Contains(name) || !Directory.Exists(indexFolder))
+                    continue;
+
+                foreach (var file in Directory.EnumerateFiles(indexFolder, "*.json").Order(StringComparer.Ordinal))
+                    batch.Delete(["entities", name, "indexes", Path.GetFileName(file)]);
+
+                report.UnknownTypesCleared.Add(name);
+            }
+        }
+
+        var marked = metadata with { IndexesRebuiltAt = DateTimeOffset.UtcNow };
+        batch.Stage(
+            [JsonColdStoreCatalog.StoreFileName],
+            new JsonColdStoreCatalog(_session.Options).CreateMetadataBytes(marked));
+        await _session.Records.Journal.CommitAsync(batch, cancellationToken);
+        _session.Metadata = marked;
+
+        if (logger is not null)
+            JsonColdStoreOldIndexes.ReportDone(logger, _session.Options.DatabaseDirectory, records, indexes, report);
+    }
+
     /// <summary>Applies everything staged so far as one journal entry.</summary>
     internal Task CommitAsync(CancellationToken cancellationToken = default)
     {
@@ -683,7 +775,9 @@ internal sealed class JsonColdStoreEntityRecordStore
         JsonColdStoreEntityDescriptor descriptor,
         IReadOnlyList<JsonColdStoreIndexDescriptor> indexes,
         bool enforceUnique,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        JsonColdStoreIndexStore? target = null,
+        JsonColdStoreIndexRebuildReport? report = null)
     {
         var bucketsByIndex = indexes.ToDictionary(
             index => index,
@@ -691,28 +785,71 @@ internal sealed class JsonColdStoreEntityRecordStore
         var records = 0;
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
 
-        await foreach (var record in _session.Records.ReadAllNamedRecordsAsync(
-            descriptor.EntityName,
-            cancellationToken))
+        // With a report a record that can't be read or decoded is listed and doesn't keep the store from
+        // opening; without one the first such file is an error. Its values are unknown, so its ids are kept
+        // to take over what the old index files say about it.
+        var unreadableIds = new HashSet<string>(StringComparer.Ordinal);
+        var currentRecords = report is null
+            ? _session.Records.ReadAllNamedRecordsAsync(descriptor.EntityName, cancellationToken)
+            : _session.Records.ReadAllNamedRecordsSkippingUnreadableAsync(
+                descriptor.EntityName,
+                (path, exception) =>
+                {
+                    report.Unreadable.Add(path, exception);
+                    try
+                    {
+                        unreadableIds.Add(JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(path)));
+                    }
+                    catch (InvalidDataException)
+                    {
+                        // A file name that is no record name: no index can name it.
+                    }
+                },
+                cancellationToken);
+        await foreach (var record in currentRecords)
         {
-            var entity = DeserializeEntity(record, descriptor);
+            object? entity;
+            string recordId;
+            try
+            {
+                entity = DeserializeEntity(record, descriptor);
+                recordId = entity is null ? string.Empty : descriptor.CreateRecordIdFromEntity(entity);
+            }
+            catch (Exception exception) when (report is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
+            {
+                report.Unreadable.Add(record.RecordId, exception);
+                unreadableIds.Add(record.RecordId);
+                continue;
+            }
+
             if (entity is null)
                 continue;
 
-            var recordId = descriptor.CreateRecordIdFromEntity(entity);
             seenRecordIds.Add(recordId);
             records++;
             AddEntityToIndexBuckets(bucketsByIndex, entity, recordId);
         }
 
-        await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(
+        // Every query reads all legacy files, so a damaged one stays an error there without any index entry.
+        await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsSkippingUnreadableAsync(
             descriptor,
+            report is null ? null : report.Unreadable.Add,
             cancellationToken))
         {
             if (!seenRecordIds.Add(legacyRecord.RecordId))
                 continue;
 
-            var entity = DeserializeEntity(legacyRecord.Payload, descriptor);
+            object? entity;
+            try
+            {
+                entity = DeserializeEntity(legacyRecord.Payload, descriptor);
+            }
+            catch (Exception exception) when (report is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
+            {
+                report.Unreadable.Add(legacyRecord.RecordId, exception);
+                continue;
+            }
+
             if (entity is null)
                 continue;
 
@@ -730,7 +867,16 @@ internal sealed class JsonColdStoreEntityRecordStore
                     + $"'{duplicate.Key}' in records {string.Join(", ", duplicate.Value.Order(StringComparer.Ordinal))}.");
             }
 
-            await _indexStore.ReplaceAsync(
+            if (report is not null && index.IsUnique)
+            {
+                foreach (var (_, ids) in buckets.Where(pair => pair.Value.Count > 1))
+                    report.Duplicates.Add($"{descriptor.EntityName}.{index.StorageName}: records {string.Join(", ", ids.Order(StringComparer.Ordinal))} hold the same value");
+            }
+
+            if (unreadableIds.Count > 0)
+                await TakeOverOldEntriesAsync(target ?? _indexStore, descriptor.EntityName, index, unreadableIds, buckets, cancellationToken);
+
+            await (target ?? _indexStore).ReplaceAsync(
                 descriptor.EntityName,
                 index.StorageName,
                 buckets.ToDictionary(
@@ -741,6 +887,39 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
 
         return records;
+    }
+
+    // A record that can't be read stays in the new index under every value the old index file has it under. A
+    // filter on such a value then still reads the record and says that it is damaged, instead of finding nothing.
+    private static async Task TakeOverOldEntriesAsync(
+        JsonColdStoreIndexStore indexStore,
+        string entityName,
+        JsonColdStoreIndexDescriptor index,
+        HashSet<string> unreadableIds,
+        Dictionary<string, List<string>> buckets,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyDictionary<string, IReadOnlyList<string>> old;
+        try
+        {
+            old = await indexStore.ReadBucketsAsync(entityName, index.StorageName, cancellationToken);
+        }
+        catch (Exception exception) when (JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
+        {
+            // The old index file is damaged too: there is nothing to take over.
+            return;
+        }
+
+        foreach (var (indexKey, oldIds) in old)
+        {
+            foreach (var recordId in oldIds.Where(unreadableIds.Contains))
+            {
+                if (!buckets.TryGetValue(indexKey, out var recordIds))
+                    buckets[indexKey] = recordIds = [];
+                if (!recordIds.Contains(recordId, StringComparer.Ordinal))
+                    recordIds.Add(recordId);
+            }
+        }
     }
 
     internal async Task<int> ImportLegacyRecordsAsync(
@@ -1352,10 +1531,21 @@ internal sealed class JsonColdStoreEntityRecordStore
         {
             if (_modelCatalogValidatedForWrites)
                 return;
+
+            await RebuildIndexesOfOldStoreAsync(cancellationToken);
         }
         else if (_modelCatalogValidatedForReads || _modelCatalogValidatedForWrites)
         {
             return;
+        }
+        else if (_session.Metadata.IndexesNeedRebuild)
+        {
+            // Not rebuilt yet: no index of this store is used, queries read the records.
+            foreach (var entity in _modelDescriptor.Entities)
+            {
+                foreach (var index in entity.Indexes)
+                    _staleIndexes.Add(StaleKey(entity, index));
+            }
         }
 
         var live = JsonColdStoreModelSnapshot.FromDescriptor(_modelDescriptor);

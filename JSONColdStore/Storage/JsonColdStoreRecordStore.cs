@@ -322,6 +322,44 @@ internal sealed class JsonColdStoreRecordStore
             : [];
     }
 
+    /// <summary>
+    /// Like <see cref="ReadAllNamedRecordsAsync"/>, but a record file that can't be read or decoded is passed to
+    /// <paramref name="onUnreadable"/> with its path and skipped.
+    /// </summary>
+    internal async IAsyncEnumerable<JsonColdStoreRecord> ReadAllNamedRecordsSkippingUnreadableAsync(
+        string entityName,
+        Action<string, Exception> onUnreadable,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        foreach (var recordPath in CurrentRecordFiles(entityName))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            JsonColdStoreRecord record;
+            try
+            {
+                var recordId = DecodeCurrentRecordId(recordPath);
+                var payload = Overlay is not null && TryGetStaged(recordPath, out var staged) && staged is not null
+                    ? staged
+                    : await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
+                record = DecodeRecordFile(recordId, recordPath, payload, _options);
+            }
+            catch (Exception exception) when (IsProblemOfTheRecord(exception))
+            {
+                onUnreadable(recordPath, exception);
+                continue;
+            }
+
+            yield return record;
+        }
+    }
+
+    /// <summary>
+    /// Whether an exception from reading or turning a record into an entity comes from that record's content. Not a
+    /// cancellation and not the disk or the permissions, which say nothing about the record.
+    /// </summary>
+    internal static bool IsProblemOfTheRecord(Exception exception) =>
+        exception is not (OperationCanceledException or IOException or UnauthorizedAccessException or OutOfMemoryException);
+
     // The record files of an entity as they will be after the commit of the transaction: the stored files without
     // the ones the transaction deleted, plus the ones it wrote, in the order of the stored store.
     private IEnumerable<string> ListRecordFiles(string entityName, string recordsDirectory)

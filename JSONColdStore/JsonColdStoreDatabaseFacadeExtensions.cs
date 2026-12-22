@@ -61,13 +61,13 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             storeOptions,
             async token =>
             {
-                await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+                var modelDescriptor = JsonColdStoreModelDescriptor.Create(context);
+                await using var session = await JsonColdStoreOldIndexes.OpenReaderAsync(
                     storeOptions,
-                    acquireWriterLock: false,
+                    modelDescriptor,
+                    database,
                     token);
-                return await read(
-                    new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context)),
-                    token);
+                return await read(new JsonColdStoreEntityRecordStore(session, modelDescriptor), token);
             },
             cancellationToken);
     }
@@ -126,7 +126,18 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             database,
             context,
             storeOptions,
-            (entityStore, token) => entityStore.ReadEntitiesByIndexAsync<TEntity>(propertyName, indexValue, token),
+            (entityStore, token) =>
+            {
+                if (entityStore.IndexesNeedRebuild)
+                {
+                    throw new InvalidOperationException(
+                        "The indexes of this JSONColdStore store were written before 0.2.0 and have not been rebuilt yet, "
+                        + "so they may lack records. Save once from a process that may write to the folder, "
+                        + "or call RebuildJsonColdStoreIndexesAsync, then read the index again. Queries through LINQ read the records meanwhile.");
+                }
+
+                return entityStore.ReadEntitiesByIndexAsync<TEntity>(propertyName, indexValue, token);
+            },
             cancellationToken);
     }
 

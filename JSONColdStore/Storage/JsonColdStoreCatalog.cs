@@ -42,6 +42,10 @@ internal sealed class JsonColdStoreCatalog
 
         var metadata = JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
 
+        // Files without a _store.json: who wrote them is not known, so their indexes are rebuilt once.
+        if (HoldsEntityFiles())
+            metadata = metadata with { ProviderVersion = "unknown (no _store.json)" };
+
         // A key with files already in the folder (a lost _store.json, or the old layout): they were not
         // written with this key, so the store starts out with the conversion still to do.
         if (metadata.Policy.EncryptionEnabled && !wasEncrypted && FolderHoldsFilesBesidesLocks())
@@ -88,6 +92,10 @@ internal sealed class JsonColdStoreCatalog
         return JsonColdStorePayloadCodec.IsEncryptedEnvelope(header.AsSpan(0, read));
     }
 
+    private bool HoldsEntityFiles() =>
+        JsonColdStoreDirectoryWalker.EnumerateFiles(
+            JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "entities")).Any();
+
     private bool FolderHoldsFilesBesidesLocks() =>
         JsonColdStoreDirectoryWalker.EnumerateFiles(
             _options.DatabaseDirectory,
@@ -127,6 +135,10 @@ internal sealed class JsonColdStoreCatalog
         Validate(metadata);
         return metadata;
     }
+
+    /// <summary>The bytes of <c>_store.json</c> as <see cref="WriteMetadataAsync"/> would write them, for a journal entry.</summary>
+    internal byte[] CreateMetadataBytes(JsonColdStoreStoreMetadata metadata) =>
+        EncodeMetadata(JsonSerializer.SerializeToUtf8Bytes(metadata, StoreJsonOptions));
 
     internal async Task WriteMetadataAsync(
         JsonColdStoreStoreMetadata metadata,
@@ -243,6 +255,26 @@ internal sealed record JsonColdStoreStoreMetadata
     /// <summary>How many files the conversion of an existing plain store encrypted.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int EncryptedExistingFiles { get; init; }
+
+    /// <summary>
+    /// Set once all indexes of a store written before 0.2.0 were rebuilt from its records. Only those
+    /// stores ever get it; a version that doesn't know it ignores it.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? IndexesRebuiltAt { get; init; }
+
+    /// <summary>
+    /// A store created before 0.2.0 has no journal: a kill during a save could leave a record without its index
+    /// entry. Until its indexes were rebuilt once, they are not trusted. A version that can't be read counts as old.
+    /// </summary>
+    internal bool IndexesNeedRebuild => IndexesRebuiltAt is null && CreatedBeforeJournal(ProviderVersion);
+
+    internal static bool CreatedBeforeJournal(string providerVersion)
+    {
+        var end = providerVersion.IndexOfAny(['-', '+']);
+        var number = end < 0 ? providerVersion : providerVersion[..end];
+        return !Version.TryParse(number, out var version) || version < new Version(0, 2, 0);
+    }
 
     internal static JsonColdStoreStoreMetadata CreateNew(
         JsonColdStoreOptions options,

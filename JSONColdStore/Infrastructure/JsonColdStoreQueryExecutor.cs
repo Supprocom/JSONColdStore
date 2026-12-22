@@ -282,15 +282,16 @@ internal static class JsonColdStoreQueryExecutor
         CancellationToken cancellationToken)
         where TEntity : class
     {
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context);
         await using var ownedSession = transaction?.Session is not null
             ? null
-            : await JsonColdStoreDatabaseSession.OpenAsync(
+            : await JsonColdStoreOldIndexes.OpenReaderAsync(
                     options,
-                    acquireWriterLock: false,
+                    modelDescriptor,
+                    queryContext.Context,
                     cancellationToken)
                 .ConfigureAwait(false);
         var session = ownedSession ?? transaction!.Session!;
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context);
         // The transaction's own saves are in its batch; what this read stages (a missing index) is dropped with the copy.
         var entityStore = transaction is null
             ? new JsonColdStoreEntityRecordStore(session, modelDescriptor)

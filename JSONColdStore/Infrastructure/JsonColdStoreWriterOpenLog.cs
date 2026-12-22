@@ -27,6 +27,7 @@ internal static class JsonColdStoreWriterOpenLog
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(logger);
 
+        session.Logger = logger;
         JsonColdStoreEncryptionLog.Report(session, logger);
         JsonColdStoreRecoveryLog.ReportFailedSaves(session, logger);
 
