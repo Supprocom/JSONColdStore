@@ -1,7 +1,9 @@
 using JSONColdStore.Infrastructure;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.Extensions.Logging;
 using Keys = JSONColdStore.Tests.JsonColdStoreSavedFilesTests.Keys;
 
 namespace JSONColdStore.Tests;
@@ -200,21 +202,45 @@ public sealed class JsonColdStoreKeyedJournalTests
     }
 
     [Theory]
-    [InlineData(Keys.Encryption)]
-    [InlineData(Keys.Integrity)]
-    public async Task ASaveWhoseFilesCantBePutInPlaceCountsAndIsFinishedByTheNextAccess(Keys keys)
+    [InlineData(Keys.Encryption, "save")]
+    [InlineData(Keys.Integrity, "save")]
+    [InlineData(Keys.Encryption, "transaction")]
+    [InlineData(Keys.Encryption, "ExecuteUpdate")]
+    public async Task ASaveWhoseFilesCantBePutInPlaceCountsWarnsAndIsFinishedByTheNextAccess(Keys keys, string how)
     {
         var root = await SeedAsync(keys);
         var records = Directory.EnumerateDirectories(root, "records", SearchOption.AllDirectories).Single();
+        var logged = new List<EventData>();
         using (var blocker = new FolderBlocker(records))
         {
-            await using var context = new KeyedContext(root, keys);
-            (await context.Items.SingleAsync(item => item.Id == 1)).Name = "after";
+            await using var context = new KeyedContext(root, keys, logged.Add);
+            var item = await context.Items.SingleAsync(item => item.Id == 1);
             blocker.Block();
-            Assert.Equal(1, await context.SaveChangesAsync());
+            if (how == "ExecuteUpdate")
+            {
+                Assert.Equal(1, await context.Items
+                    .Where(other => other.Id == 1)
+                    .ExecuteUpdateAsync(set => set.SetProperty(other => other.Name, "after")));
+            }
+            else if (how == "transaction")
+            {
+                await using var transaction = await context.Database.BeginTransactionAsync();
+                item.Name = "after";
+                await context.SaveChangesAsync();
+                await transaction.CommitAsync();
+            }
+            else
+            {
+                item.Name = "after";
+                Assert.Equal(1, await context.SaveChangesAsync());
+            }
+
             Assert.Single(PendingManifests(root));
         }
 
+        var warning = Assert.Single(logged, data => data.EventId.Id == 63012);
+        Assert.Equal(LogLevel.Warning, warning.LogLevel);
+        Assert.Contains("The save counted, but its files can't be put in place yet", warning.ToString(), StringComparison.Ordinal);
         Assert.Equal(["after", "two"], await NamesAsync(root, keys));
         await using (var context = new KeyedContext(root, keys))
         {
@@ -422,13 +448,16 @@ public sealed class JsonColdStoreKeyedJournalTests
         }
     }
 
-    private sealed class KeyedContext(string directory, Keys keys) : DbContext
+    private sealed class KeyedContext(string directory, Keys keys, Action<EventData>? log = null) : DbContext
     {
         public DbSet<Item> Items => Set<Item>();
 
         public DbSet<Other> Others => Set<Other>();
 
-        protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
+        protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+        {
+            if (log is not null)
+                optionsBuilder.LogTo((_, level) => level >= LogLevel.Warning, log);
             optionsBuilder.UseJsonColdStoreDatabase(directory, builder =>
             {
                 builder.UseFsyncOnWrite(false).UseReadRetry(0, TimeSpan.Zero).UseTransactionReplay(0);
@@ -439,6 +468,7 @@ public sealed class JsonColdStoreKeyedJournalTests
                 else
                     builder.UseIntegrityKey(JsonColdStoreIntegrityKey.FromBytes(key));
             });
+        }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {

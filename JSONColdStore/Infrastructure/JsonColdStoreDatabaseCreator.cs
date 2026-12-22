@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 
@@ -128,6 +130,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             cancellationToken).ConfigureAwait(false);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         await entityStore.ImportLegacyRecordsAsync(cancellationToken).ConfigureAwait(false);
+        JsonColdStoreRecoveryLog.ReportUnfinished(
+            session,
+            _currentDbContext.Context.GetService<IDiagnosticsLogger<DbLoggerCategory.Infrastructure>>());
 
         return !existed;
     }

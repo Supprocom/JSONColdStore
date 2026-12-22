@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
@@ -448,6 +449,9 @@ internal static class JsonColdStoreQueryExecutor
         }
 
         await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
+        JsonColdStoreRecoveryLog.ReportUnfinished(
+            session,
+            queryContext.Context.GetService<IDiagnosticsLogger<DbLoggerCategory.Infrastructure>>());
         return matched.Count;
     }
 

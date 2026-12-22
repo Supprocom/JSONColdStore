@@ -9,6 +9,7 @@ using JSONColdStore;
 using JSONColdStore.Infrastructure;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 
 namespace JSONColdStore.Tests;
@@ -631,7 +632,11 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         var verification = await context.Database.VerifyJsonColdStoreAsync();
 
         Assert.False(File.Exists(rowsPath));
-        Assert.True(File.Exists(CurrentRecordPath(directory, sharedDescriptor.EntityName, sharedRecordId)));
+        var options = context.GetService<IDbContextOptions>().FindExtension<JsonColdStoreOptionsExtension>()!.Options;
+        await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options, acquireWriterLock: false);
+        var sealedName = JsonColdStoreRecordNames.ForEntity(session.Options, sharedDescriptor.EntityName).Name(sharedRecordId);
+        var records = CurrentRecordsDirectory(directory, sharedDescriptor.EntityName);
+        Assert.True(File.Exists(Path.Combine(records, sealedName + ".jcs")));
         Assert.Equal(3, verification.VerifiedRecords);
         Assert.Equal(0, verification.VerifiedLegacyRecords);
     }

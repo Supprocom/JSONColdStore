@@ -1,6 +1,8 @@
 using System.Data;
 using System.Data.Common;
 using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 
@@ -13,8 +15,15 @@ internal sealed class JsonColdStoreTransactionManager :
     private readonly JsonColdStoreOptions _options;
     private JsonColdStoreTransaction? _currentTransaction;
 
-    public JsonColdStoreTransactionManager(IDbContextOptions contextOptions, ICurrentDbContext currentDbContext)
+    private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
+
+    public JsonColdStoreTransactionManager(
+        IDbContextOptions contextOptions,
+        ICurrentDbContext currentDbContext,
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
     {
+        ArgumentNullException.ThrowIfNull(logger);
+        _logger = logger;
         ArgumentNullException.ThrowIfNull(contextOptions);
         ArgumentNullException.ThrowIfNull(currentDbContext);
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
@@ -23,6 +32,8 @@ internal sealed class JsonColdStoreTransactionManager :
         // BeginTransaction never reads the model, so the model's checks run here, at first use.
         JsonColdStoreConverterCheck.CheckOnce(currentDbContext.Context.Model);
     }
+
+    internal IDiagnosticsLogger<DbLoggerCategory.Infrastructure> Logger => _logger;
 
     public IDbContextTransaction? CurrentTransaction => _currentTransaction;
 
@@ -238,6 +249,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                 await CommitOperationsAsync(entityStore, operations, cancellationToken)
                     .ConfigureAwait(false);
                 await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
+                JsonColdStoreRecoveryLog.ReportUnfinished(session, _manager.Logger);
             }
 
             Complete();
