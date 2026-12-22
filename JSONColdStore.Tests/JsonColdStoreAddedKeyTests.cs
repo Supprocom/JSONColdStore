@@ -555,8 +555,11 @@ public sealed class JsonColdStoreAddedKeyTests
     {
         public DbSet<Person> People => Set<Person>();
 
-        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Person>().Property(person => person.Id).ValueGeneratedNever();
             modelBuilder.Entity<Person>().HasIndex(person => person.Name);
+        }
     }
 
     private sealed class Person

@@ -58,6 +58,7 @@ public sealed class JsonColdStoreRefusedConverterTests
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.Entity<Note>().Property(note => note.Id).ValueGeneratedNever();
             var text = modelBuilder.Entity<Note>().Property(note => note.Text);
             if (convert)
             {
