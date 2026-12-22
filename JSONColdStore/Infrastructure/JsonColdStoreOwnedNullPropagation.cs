@@ -1,0 +1,197 @@
+using System.Linq.Expressions;
+using Microsoft.EntityFrameworkCore.Metadata;
+
+namespace JSONColdStore.Infrastructure;
+
+// EF Core answers null for `x.Part.Code` when the owned object `Part` is missing, where compiled C# throws.
+// A member of an owned reference navigation is read as null (a lifted value for a value type) when the
+// object is missing, so that a comparison with it is false, as in EF Core.
+internal sealed class JsonColdStoreOwnedNullPropagation : ExpressionVisitor
+{
+    private readonly HashSet<(Type Owner, string Name)> _ownedReferences;
+    private readonly HashSet<Expression> _guarded = new(ReferenceEqualityComparer.Instance);
+
+    private JsonColdStoreOwnedNullPropagation(HashSet<(Type Owner, string Name)> ownedReferences) =>
+        _ownedReferences = ownedReferences;
+
+    internal static Expression Rewrite(Expression body, IModel model)
+    {
+        var references = new HashSet<(Type, string)>();
+        foreach (var entityType in model.GetEntityTypes())
+        {
+            foreach (var navigation in entityType.GetNavigations())
+            {
+                if (!navigation.IsCollection && !navigation.IsOnDependent && navigation.ForeignKey.IsOwnership)
+                    references.Add((entityType.ClrType, navigation.Name));
+            }
+        }
+
+        return references.Count == 0 ? body : new JsonColdStoreOwnedNullPropagation(references).Visit(body);
+    }
+
+    private bool IsOwnedReference(Expression? expression) =>
+        expression is MemberExpression { Expression: { } owner } member
+        && _ownedReferences.Contains((owner.Type, member.Member.Name));
+
+    private static Type Lift(Type type) =>
+        type.IsValueType && Nullable.GetUnderlyingType(type) is null ? typeof(Nullable<>).MakeGenericType(type) : type;
+
+    private Expression Guard(Expression owner, Func<Expression, Expression> access)
+    {
+        var variable = Expression.Variable(owner.Type);
+        var value = access(variable);
+        var lifted = Lift(value.Type);
+        if (value.Type != lifted)
+            value = Expression.Convert(value, lifted);
+
+        var block = Expression.Block(
+            lifted,
+            [variable],
+            Expression.Assign(variable, owner),
+            Expression.Condition(
+                Expression.Equal(variable, Expression.Constant(null, owner.Type)),
+                Expression.Default(lifted),
+                value));
+        _guarded.Add(block);
+        return block;
+    }
+
+    // A value that came out of a guarded member and may be missing: a reference, or a nullable value type.
+    private bool MayBeMissing(Expression expression) =>
+        _guarded.Contains(expression) && (!expression.Type.IsValueType || Nullable.GetUnderlyingType(expression.Type) is not null);
+
+    protected override Expression VisitMember(MemberExpression node)
+    {
+        if (IsOwnedReference(node.Expression))
+        {
+            var owner = Visit(node.Expression)!;
+            return Guard(owner, variable => Expression.MakeMemberAccess(variable, node.Member));
+        }
+
+        if (node.Expression is not null)
+        {
+            var visited = Visit(node.Expression)!;
+            if (!ReferenceEquals(visited, node.Expression) && MayBeMissing(visited))
+            {
+                // A member of something that may be missing: a reference is read null-safe, and so is a
+                // nullable value (except its own HasValue, Value and GetValueOrDefault, which are the answer).
+                if (!visited.Type.IsValueType)
+                    return Guard(visited, variable => Expression.MakeMemberAccess(variable, node.Member));
+
+                if (node.Member.DeclaringType != visited.Type)
+                {
+                    return Guard(
+                        visited,
+                        variable => Expression.MakeMemberAccess(Expression.Property(variable, "Value"), node.Member));
+                }
+            }
+
+            return ReferenceEquals(visited, node.Expression) ? node : node.Update(visited);
+        }
+
+        return base.VisitMember(node);
+    }
+
+    protected override Expression VisitMethodCall(MethodCallExpression node)
+    {
+        var target = node.Object is null ? null : Visit(node.Object);
+        var parameters = node.Method.GetParameters();
+        var arguments = node.Arguments.Select(Visit).ToArray();
+        for (var index = 0; index < arguments.Length; index++)
+        {
+            if (arguments[index]!.Type != parameters[index].ParameterType
+                && Nullable.GetUnderlyingType(arguments[index]!.Type) == parameters[index].ParameterType)
+            {
+                // The value is missing: as in EF Core, that stops the query (a nullable value has no value).
+                arguments[index] = Expression.Convert(arguments[index]!, parameters[index].ParameterType);
+            }
+        }
+
+        if (target is not null && !target.Type.IsValueType && MayBeMissing(target))
+            return Guard(target, variable => Expression.Call(variable, node.Method, arguments!));
+
+        return target is null && arguments.SequenceEqual(node.Arguments)
+            ? node
+            : Expression.Call(target, node.Method, arguments!);
+    }
+
+    protected override Expression VisitUnary(UnaryExpression node)
+    {
+        var operand = Visit(node.Operand)!;
+        if (operand.Type == node.Operand.Type)
+            return node.Update(operand);
+
+        return node.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked
+            ? Expression.MakeUnary(node.NodeType, operand, node.Type, node.Method)
+            : Expression.MakeUnary(node.NodeType, operand, null!);
+    }
+
+    protected override Expression VisitConditional(ConditionalExpression node)
+    {
+        var test = Visit(node.Test)!;
+        var ifTrue = Visit(node.IfTrue)!;
+        var ifFalse = Visit(node.IfFalse)!;
+        if (test.Type == typeof(bool?))
+            test = Expression.Coalesce(test, Expression.Constant(false));
+
+        if (ifTrue.Type != ifFalse.Type)
+        {
+            if (Nullable.GetUnderlyingType(ifTrue.Type) == ifFalse.Type)
+                ifFalse = Expression.Convert(ifFalse, ifTrue.Type);
+            else if (Nullable.GetUnderlyingType(ifFalse.Type) == ifTrue.Type)
+                ifTrue = Expression.Convert(ifTrue, ifFalse.Type);
+        }
+
+        return Expression.Condition(test, ifTrue, ifFalse, ifTrue.Type);
+    }
+
+    // EF Core's answer for a condition that is unknown (null) is the same as for false: the row is not chosen.
+    private static bool? And3(bool? left, bool? right) =>
+        left == false || right == false ? false : left is null || right is null ? null : true;
+
+    private static bool? Or3(bool? left, bool? right) =>
+        left == true || right == true ? true : left is null || right is null ? null : false;
+
+    protected override Expression VisitBinary(BinaryExpression node)
+    {
+        if (node.NodeType == ExpressionType.Coalesce || node.NodeType == ExpressionType.Assign)
+            return base.VisitBinary(node);
+
+        var left = Visit(node.Left)!;
+        var right = Visit(node.Right)!;
+        if (node.NodeType is ExpressionType.AndAlso or ExpressionType.OrElse
+            && (left.Type == typeof(bool?) || right.Type == typeof(bool?)))
+        {
+            // Three-valued, and the right side is only evaluated when the left one does not decide: a false
+            // left side of && (a true one of ||) never reaches an expression that would throw for a missing object.
+            var isAnd = node.NodeType == ExpressionType.AndAlso;
+            var decisive = Expression.Constant(!isAnd, typeof(bool?));
+            var variable = Expression.Variable(typeof(bool?));
+            var rest = Expression.Call(
+                typeof(JsonColdStoreOwnedNullPropagation).GetMethod(
+                    isAnd ? nameof(And3) : nameof(Or3),
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!,
+                variable,
+                Expression.Convert(right, typeof(bool?)));
+            return Expression.Block(
+                typeof(bool?),
+                [variable],
+                Expression.Assign(variable, Expression.Convert(left, typeof(bool?))),
+                Expression.Condition(Expression.Equal(variable, decisive), decisive, rest));
+        }
+
+        if (left.Type != right.Type)
+        {
+            if (Nullable.GetUnderlyingType(left.Type) == right.Type)
+                right = Expression.Convert(right, left.Type);
+            else if (Nullable.GetUnderlyingType(right.Type) == left.Type)
+                left = Expression.Convert(left, right.Type);
+            else
+                return node.Update(left, node.Conversion, right);
+
+            return Expression.MakeBinary(node.NodeType, left, right, false, null);
+        }
+
+        return node.Update(left, node.Conversion, right);
+    }
+}

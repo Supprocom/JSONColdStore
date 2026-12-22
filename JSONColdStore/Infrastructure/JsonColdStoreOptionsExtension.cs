@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.ValueGeneration;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata.Conventions.Infrastructure;
@@ -37,6 +38,7 @@ internal sealed class JsonColdStoreOptionsExtension(JsonColdStoreOptions options
             .TryAdd<IModelValidator, JsonColdStoreModelValidator>()
             .TryAdd<IModelRuntimeInitializer, JsonColdStoreModelRuntimeInitializer>()
             .TryAdd<ITypeMappingSource, JsonColdStoreTypeMappingSource>()
+            .TryAdd<IValueGeneratorSelector, JsonColdStoreValueGeneratorSelector>()
             .TryAdd<IExecutionStrategyFactory, JsonColdStoreExecutionStrategyFactory>()
             .TryAddCoreServices();
     }

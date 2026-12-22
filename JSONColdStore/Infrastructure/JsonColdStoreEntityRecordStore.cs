@@ -175,6 +175,8 @@ internal sealed class JsonColdStoreEntityRecordStore
 
     private bool? _folderIgnoresCase;
 
+    internal JsonColdStoreModelDescriptor ModelDescriptor => _modelDescriptor;
+
     /// <summary>Asked once per store instance, and only when a key with an encoded name needs it.</summary>
     internal bool FolderIgnoresCase => _folderIgnoresCase ??= JsonColdStoreKeyCheck.FolderIgnoresCase(_session.Options);
 
@@ -691,6 +693,46 @@ internal sealed class JsonColdStoreEntityRecordStore
         var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
         await foreach (var entity in ScanEntitiesAsync(descriptor, cancellationToken))
             yield return (TEntity)entity;
+    }
+
+    // Only the records whose name starts with one of the given key texts (the first `parts` parts of the key) are
+    // opened; the names are read from the folder. Legacy records have no such names and are all read.
+    internal async IAsyncEnumerable<object> ScanEntitiesByKeyPrefixAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlySet<string> keyTexts,
+        int parts,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+        var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var recordId in _session.Records.ListRecordIds(descriptor.EntityName).ToArray())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var end = -1;
+            for (var part = 0; part < parts && end < recordId.Length; part++)
+                end = recordId.IndexOf('\u001F', end + 1) is var next and >= 0 ? next : recordId.Length;
+
+            if (!keyTexts.Contains(recordId[..Math.Min(end, recordId.Length)]))
+                continue;
+
+            var record = await _session.Records.ReadNamedRecordAsync(descriptor.EntityName, recordId, cancellationToken);
+            var entity = DeserializeEntity(record, descriptor);
+            if (entity is not null)
+            {
+                seenRecordIds.Add(descriptor.CreateRecordIdFromEntity(entity));
+                yield return entity;
+            }
+        }
+
+        await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(descriptor, cancellationToken))
+        {
+            if (seenRecordIds.Contains(legacyRecord.RecordId))
+                continue;
+
+            var entity = DeserializeEntity(legacyRecord.Payload, descriptor);
+            if (entity is not null)
+                yield return entity;
+        }
     }
 
     internal async IAsyncEnumerable<object> ScanEntitiesAsync(
@@ -1473,14 +1515,15 @@ internal sealed class JsonColdStoreEntityRecordStore
     internal async Task DeleteEntityAsync(
         object entity,
         JsonColdStoreEntityDescriptor descriptor,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IUpdateEntry? updateEntry = null)
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(descriptor);
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
         await BuildMissingIndexFilesAsync(descriptor, cancellationToken);
-        var recordId = descriptor.CreateRecordIdFromEntity(entity);
+        var recordId = descriptor.CreateRecordIdFromEntity(entity, updateEntry);
 
         _session.Records.StageRecordDelete(_batch, descriptor.EntityName, recordId);
         await _hashStore.RemoveAsync(descriptor.EntityName, recordId, cancellationToken);

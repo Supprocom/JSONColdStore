@@ -40,12 +40,11 @@ internal static class JsonColdStoreKeyCheck
                 descriptor,
                 entry.ToEntityEntry().Entity,
                 entry,
-                entry.EntityState switch
-                {
-                    EntityState.Added => JsonColdStoreKeyedKind.Insert,
-                    EntityState.Deleted => JsonColdStoreKeyedKind.Delete,
-                    _ => JsonColdStoreKeyedKind.Update,
-                });
+                entry.EntityState == EntityState.Deleted
+                    ? JsonColdStoreKeyedKind.Delete
+                    : JsonColdStoreDatabase.IsInsert(entry)
+                        ? JsonColdStoreKeyedKind.Insert
+                        : JsonColdStoreKeyedKind.Update);
             if (operation is not null)
                 operations.Add(operation);
         }

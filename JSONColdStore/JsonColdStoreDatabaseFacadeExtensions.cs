@@ -32,9 +32,29 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             database,
             context,
             storeOptions,
-            (entityStore, token) => entityStore.ReadEntityAsync<TEntity>(keyValue, token),
+            async (entityStore, token) =>
+            {
+                var entity = await entityStore.ReadEntityAsync<TEntity>(keyValue, token);
+                if (entity is not null)
+                    await LoadOwnedAsync(entityStore, [entity], typeof(TEntity), token);
+
+                return entity;
+            },
             cancellationToken);
     }
+
+    // Owned objects belong to their owner: the direct reads load them as a query does.
+    private static Task LoadOwnedAsync(
+        JsonColdStoreEntityRecordStore entityStore,
+        IReadOnlyList<object> owners,
+        Type entityType,
+        CancellationToken cancellationToken) =>
+        JsonColdStoreOwnedLoader.LoadAsync(
+            entityStore,
+            entityStore.ModelDescriptor,
+            entityStore.ModelDescriptor.FindEntity(entityType),
+            owners,
+            cancellationToken);
 
     // Read between saves: a save being applied is waited for, one applied during the read repeats it. A context with
     // a transaction that has saved reads through the transaction, which sees its own saves and nobody else's.
@@ -98,6 +118,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                 await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(token))
                     results.Add(entity);
 
+                await LoadOwnedAsync(entityStore, results.Cast<object>().ToList(), typeof(TEntity), token);
                 return results;
             },
             cancellationToken);
@@ -126,7 +147,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             database,
             context,
             storeOptions,
-            (entityStore, token) =>
+            async (entityStore, token) =>
             {
                 if (entityStore.IndexesNeedRebuild)
                 {
@@ -136,7 +157,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                         + "or call RebuildJsonColdStoreIndexesAsync, then read the index again. Queries through LINQ read the records meanwhile.");
                 }
 
-                return entityStore.ReadEntitiesByIndexAsync<TEntity>(propertyName, indexValue, token);
+                var indexed = await entityStore.ReadEntitiesByIndexAsync<TEntity>(propertyName, indexValue, token);
+                await LoadOwnedAsync(entityStore, indexed.Cast<object>().ToList(), typeof(TEntity), token);
+                return indexed;
             },
             cancellationToken);
     }

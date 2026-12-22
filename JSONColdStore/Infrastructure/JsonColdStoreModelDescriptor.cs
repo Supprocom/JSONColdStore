@@ -160,12 +160,32 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             indexes,
             referenceNavigations,
             collectionNavigations,
-            skipCollectionNavigations)
+            skipCollectionNavigations,
+            CreateOwnedNavigationDescriptors(entityType))
         {
             DerivedEntityNames = entityType.GetDerivedTypes().Select(GetStorageEntityName).ToArray(),
             HierarchyEntityNames = entityType.GetRootType().GetDerivedTypesInclusive().Select(GetStorageEntityName).ToArray(),
+            HasOwnedNavigationsHereOrBelow = entityType.GetDerivedTypesInclusive()
+                .Any(type => CreateOwnedNavigationDescriptors(type).Length > 0),
         };
     }
+
+    // The owner's side of an ownership: the reference of an OwnsOne or the collection of an OwnsMany.
+    private static JsonColdStoreOwnedNavigationDescriptor[] CreateOwnedNavigationDescriptors(IEntityType entityType) =>
+        entityType.GetNavigations()
+            .Where(navigation => !navigation.IsOnDependent
+                && navigation.ForeignKey.IsOwnership
+                && !navigation.IsShadowProperty())
+            .Select(navigation => new JsonColdStoreOwnedNavigationDescriptor(
+                navigation.Name,
+                GetStorageEntityName(navigation.TargetEntityType),
+                navigation.TargetEntityType.ClrType,
+                navigation,
+                navigation.IsCollection,
+                navigation.ForeignKey.Properties.Select(property => property.Name).ToArray(),
+                navigation.ForeignKey.PrincipalKey.Properties.Select(property => property.Name).ToArray()))
+            .OrderBy(navigation => navigation.Name, StringComparer.Ordinal)
+            .ToArray();
 
     private static JsonColdStorePropertyDescriptor CreatePropertyDescriptor(
         IEntityType entityType,
@@ -263,8 +283,20 @@ internal sealed record JsonColdStoreEntityDescriptor(
     IReadOnlyList<JsonColdStoreIndexDescriptor> Indexes,
     IReadOnlyList<JsonColdStoreReferenceNavigationDescriptor> ReferenceNavigations,
     IReadOnlyList<JsonColdStoreCollectionNavigationDescriptor> CollectionNavigations,
-    IReadOnlyList<JsonColdStoreSkipCollectionNavigationDescriptor> SkipCollectionNavigations)
+    IReadOnlyList<JsonColdStoreSkipCollectionNavigationDescriptor> SkipCollectionNavigations,
+    IReadOnlyList<JsonColdStoreOwnedNavigationDescriptor>? OwnedNavigationList = null)
 {
+    internal IReadOnlyList<JsonColdStoreOwnedNavigationDescriptor> OwnedNavigations =>
+        OwnedNavigationList ?? [];
+
+    // Whether this type or a type derived from it has owned navigations: an instance read as this type may be of
+    // a derived type.
+    internal bool HasOwnedNavigationsHereOrBelow { get; init; }
+
+    internal JsonColdStoreOwnedNavigationDescriptor? FindOwnedNavigation(string navigationName) =>
+        OwnedNavigations.FirstOrDefault(navigation =>
+            string.Equals(navigation.Name, navigationName, StringComparison.Ordinal));
+
     // The storage names of the entity types derived from this one, and of every type of its hierarchy
     // (the root, and all types derived from the root). A record is stored under the name of its own type.
     internal IReadOnlyList<string> DerivedEntityNames { get; init; } = [];
@@ -582,6 +614,12 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
 
     internal string CreateRecordIdFromValues(IReadOnlyList<object?> keyValues) => CreateRecordIdCore(keyValues);
 
+    // The record name starts with these key parts: the text of the first values of the key.
+    internal string CreateRecordIdPrefix(IReadOnlyList<object?> firstKeyValues) =>
+        string.Join(
+            "\u001F",
+            firstKeyValues.Select((value, index) => CreateRecordIdPart(Properties[index].Name, value)));
+
     // The same key means what EF Core's key comparer says, not equal text.
     internal bool KeysEqual(IReadOnlyList<object?> left, IReadOnlyList<object?> right)
     {
@@ -847,7 +885,12 @@ internal static class JsonColdStoreCollectionAccessor
             propertyInfo.SetValue(entity, collection);
         }
 
-        if (collection is IList list)
+        Fill(collection, name, targetClrType, values);
+    }
+
+    internal static void Fill(object collection, string name, Type targetClrType, IReadOnlyList<object> values)
+    {
+        if (collection is IList list && !list.IsReadOnly && !list.IsFixedSize)
         {
             list.Clear();
             foreach (var value in values)
