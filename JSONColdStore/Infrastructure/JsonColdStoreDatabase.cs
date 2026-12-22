@@ -401,7 +401,21 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
             foreach (var index in write.Descriptor.Indexes.Where(index => index.IsUnique))
             {
-                var indexKey = index.CreateIndexKeyFromEntity(write.Entity, write.Entry);
+                string indexKey;
+                try
+                {
+                    indexKey = index.CreateIndexKeyFromEntity(write.Entity, write.Entry);
+                }
+                catch (InvalidOperationException exception) when (exception.InnerException is not null)
+                {
+                    var key = string.Join(
+                        ", ",
+                        write.Descriptor.Key.GetKeyValues(write.Entity, write.Entry)
+                            .Select(value => Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)));
+                    throw new InvalidOperationException(
+                        $"{exception.Message} The record of '{write.Descriptor.EntityName}' with key ({key}).",
+                        exception);
+                }
                 var pendingKey = string.Join(
                     '\u001F',
                     index.DeclaringEntityName,

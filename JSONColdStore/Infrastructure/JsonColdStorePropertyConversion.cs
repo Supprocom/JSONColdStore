@@ -7,7 +7,14 @@ namespace JSONColdStore.Infrastructure;
 /// <summary>The value converter of one property, and whether the stored values of its type are in its form.</summary>
 internal sealed class JsonColdStorePropertyConversion(ValueConverter converter, string displayName)
 {
+    /// <summary>
+    /// Says what the stored values are when <c>_model.json</c> is missing: true, converted; false, not yet.
+    /// </summary>
+    internal const string StoredAnnotationName = "JSONColdStore:StoredValuesConverted";
+
     internal ValueConverter Converter { get; } = converter;
+
+    internal bool? StatedConverted { get; init; }
 
     // False while the store still holds this property's values as they are (written before converters were
     // applied). Reads then take them as they are, and the first save converts them.
@@ -22,7 +29,10 @@ internal sealed class JsonColdStorePropertyConversion(ValueConverter converter, 
         var converter = property.GetValueConverter() ?? property.FindTypeMapping()?.Converter;
         return converter is null
             ? null
-            : new JsonColdStorePropertyConversion(converter, property.DeclaringType.DisplayName() + "." + property.Name);
+            : new JsonColdStorePropertyConversion(converter, property.DeclaringType.DisplayName() + "." + property.Name)
+            {
+                StatedConverted = property.FindAnnotation(StoredAnnotationName)?.Value as bool?,
+            };
     }
 
     internal object? ToProvider(object? value)
@@ -55,7 +65,8 @@ internal sealed class JsonColdStorePropertyConversion(ValueConverter converter, 
 
     internal InvalidOperationException Unstable(string use) => new(
         $"The value converter of '{displayName}' gives another value each time it converts the same one, so it "
-        + $"can't be used on {use}. Nothing was saved.");
+        + $"can't be used on {use}. Nothing was saved. Remove the key or index from the property, or use a converter "
+        + "that gives the same result each time.");
 
     internal object? FromStored(JsonElement json, Type modelType, string entityName, string propertyName)
     {

@@ -849,8 +849,9 @@ internal sealed record JsonColdStoreIndexDescriptor(
             values.Select((value, position) =>
             {
                 var property = Properties[position];
-                if (IsUnique && property.IsConverted && !property.Conversion!.IsStable(value))
-                    throw property.Conversion!.Unstable("a unique index");
+                // An index of such values would find nothing and never match the records.
+                if (property.IsConverted && !property.Conversion!.IsStable(value))
+                    throw property.Conversion!.Unstable("an index");
 
                 return IndexText(property, value);
             }));

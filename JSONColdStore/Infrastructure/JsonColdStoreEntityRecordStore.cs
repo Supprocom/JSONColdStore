@@ -1902,17 +1902,19 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         var stored = await _modelCatalog.ReadStoredAsync(cancellationToken);
         var catalogExists = stored is not null;
         if (stored is not null)
-            ThrowIfConvertedValuesLostTheirConverter(stored.Model);
+            ThrowIfConvertedValuesLostTheirConverter(stored);
         if (stored is null)
         {
             if (createIfMissing)
             {
-                _batch.Stage(JsonColdStoreModelCatalog.ModelFileSegments, _modelCatalog.CreateDocumentBytes(live));
+                _batch.Stage(JsonColdStoreModelCatalog.ModelFileSegments, _modelCatalog.CreateDocumentBytes(live, converted: MarksToWrite(stored)));
                 await CommitIfStandaloneAsync(cancellationToken);
                 catalogExists = true;
             }
         }
-        else if (!string.Equals(stored.ModelHash, JsonColdStoreModelCatalog.ComputeHash(live), StringComparison.Ordinal))
+        else if (!string.Equals(stored.ModelHash, JsonColdStoreModelCatalog.ComputeHash(live), StringComparison.Ordinal)
+            // A type that got its first converted value changes no model, only the marks.
+            || (createIfMissing && !MarksToWrite(stored).ToHashSet().SetEquals(stored.ConvertedProperties ?? [])))
         {
             if (createIfMissing)
                 await SynchronizeIndexesAsync(stored, live, cancellationToken);
@@ -2000,7 +2002,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
 
         _batch.Stage(
             JsonColdStoreModelCatalog.ModelFileSegments,
-            _modelCatalog.CreateDocumentBytes(live, stored.CreatedAt));
+            _modelCatalog.CreateDocumentBytes(live, stored.CreatedAt, MarksToWrite(stored)));
         await CommitIfStandaloneAsync(cancellationToken);
     }
 

@@ -8,6 +8,10 @@ namespace JSONColdStore.Infrastructure;
 internal sealed class JsonColdStoreModelCatalog
 {
     private const int CurrentFormatVersion = 1;
+
+    // A store whose records hold converted values. 0.2.0 and 0.2.1 compare the version exactly, so they refuse
+    // it instead of reading those values as they are and dropping the marks.
+    private const int ConvertedFormatVersion = 2;
     internal const string ModelFileName = "_model.json";
 
     private static readonly JsonSerializerOptions CatalogJsonOptions = new()
@@ -91,11 +95,19 @@ internal sealed class JsonColdStoreModelCatalog
     /// <summary>The bytes of <c>_model.json</c> for the given model, as plain indented JSON.</summary>
     internal byte[] CreateDocumentBytes(
         JsonColdStoreModelSnapshot snapshot,
-        DateTimeOffset? createdAt = null)
+        DateTimeOffset? createdAt = null,
+        IReadOnlyCollection<JsonColdStoreConvertedProperty>? converted = null)
     {
+        var marks = converted is { Count: > 0 }
+            ? converted
+                .OrderBy(mark => mark.Entity, StringComparer.Ordinal)
+                .ThenBy(mark => mark.Property, StringComparer.Ordinal)
+                .ToArray()
+            : null;
         var document = new JsonColdStoreModelDocument
         {
-            FormatVersion = CurrentFormatVersion,
+            FormatVersion = marks is null ? CurrentFormatVersion : ConvertedFormatVersion,
+            ConvertedProperties = marks,
             CreatedAt = createdAt ?? DateTimeOffset.UtcNow,
             ProviderVersion = JsonColdStoreProviderInfo.Version,
             ModelHash = ComputeHash(snapshot),
@@ -162,7 +174,9 @@ internal sealed class JsonColdStoreModelCatalog
 
     private static void Validate(JsonColdStoreModelDocument stored)
     {
-        if (stored.FormatVersion != CurrentFormatVersion)
+        if (stored.FormatVersion != (stored.ConvertedProperties is { Length: > 0 }
+            ? ConvertedFormatVersion
+            : CurrentFormatVersion))
         {
             throw new NotSupportedException(
                 $"JSONColdStore model catalog format version {stored.FormatVersion} is not supported.");
@@ -331,6 +345,13 @@ internal sealed record JsonColdStoreModelDocument
 {
     public int FormatVersion { get; init; }
 
+    /// <summary>
+    /// The properties whose stored values are converted. Kept outside the model and its hash, so that a change of
+    /// the model never drops a mark. Left out when there is none.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonColdStoreConvertedProperty[]? ConvertedProperties { get; init; }
+
     public DateTimeOffset CreatedAt { get; init; }
 
     public required string ProviderVersion { get; init; }
@@ -367,7 +388,6 @@ internal sealed record JsonColdStoreModelSnapshot
                         {
                             Name = property.Name,
                             ClrTypeName = property.ClrType.FullName ?? property.ClrType.Name,
-                            Converted = property.IsConverted,
                         })
                         .ToArray(),
                     Indexes = entity.Indexes
@@ -411,10 +431,6 @@ internal sealed record JsonColdStorePropertySnapshot
     public required string Name { get; init; }
 
     public required string ClrTypeName { get; init; }
-
-    /// <summary>Whether the records hold the property's values converted. Left out when false, as in older stores.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public bool Converted { get; init; }
 }
 
 internal sealed record JsonColdStoreIndexSnapshot
@@ -425,3 +441,5 @@ internal sealed record JsonColdStoreIndexSnapshot
 
     public bool IsUnique { get; init; }
 }
+
+internal sealed record JsonColdStoreConvertedProperty(string Entity, string Property);

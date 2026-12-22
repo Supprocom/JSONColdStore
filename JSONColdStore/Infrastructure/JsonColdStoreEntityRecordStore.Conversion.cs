@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using JSONColdStore.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace JSONColdStore.Infrastructure;
 
@@ -13,50 +14,100 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         object?[] Key,
         object?[][] IndexValues);
 
+    // The marks of the _model.json this store object started from.
+    private IReadOnlyList<JsonColdStoreConvertedProperty> _storedMarks = [];
+
     // Says for every converted property whether the files already hold its provider values. It runs when the
-    // store object is made, before any record name or index key is built from a value.
+    // store object is made, before any record name or index key is built from a value. A read makes a new store
+    // object each time it is repeated, so the answer and the records it reads come from the same commit.
     private void ResolveStoredForms()
     {
         var stored = _batch.TryGet(JsonColdStoreModelCatalog.ModelFileSegments, out var staged) && staged is not null
             ? _modelCatalog.ReadStaged(staged)
             : Task.Run(() => _modelCatalog.ReadStoredAsync()).GetAwaiter().GetResult();
+        _storedMarks = stored?.ConvertedProperties ?? [];
 
+        var unknown = new List<string>();
         foreach (var descriptor in _modelDescriptor.Entities)
         {
-            var recorded = stored?.Model.Entities.FirstOrDefault(entity =>
-                string.Equals(entity.EntityName, descriptor.EntityName, StringComparison.Ordinal));
             bool? hasRecords = null;
             foreach (var property in descriptor.Properties)
             {
-                if (property.Conversion is null)
+                if (property.Conversion is not { } conversion)
                     continue;
 
-                if (recorded?.Properties.Any(candidate => candidate.Converted
-                    && string.Equals(candidate.Name, property.Name, StringComparison.Ordinal)) == true)
+                if (_storedMarks.Any(mark => IsMarkOf(mark, descriptor, property.Name)))
                 {
-                    property.Conversion.Applied = true;
+                    conversion.Applied = true;
                     continue;
                 }
 
-                hasRecords ??= _session.Records.EntityHasRecords(descriptor.EntityName)
-                    || _session.LegacyRecords.EntityHasRecords(descriptor);
-                property.Conversion.Applied = !hasRecords.Value;
+                if (stored is not null)
+                {
+                    hasRecords ??= _session.Records.EntityHasRecords(descriptor.EntityName)
+                        || _session.LegacyRecords.EntityHasRecords(descriptor);
+                    conversion.Applied = !hasRecords.Value;
+                    continue;
+                }
+
+                // Without _model.json nobody can tell what current records hold. Records that are only in the
+                // old folder layout were written before converters were applied.
+                if (!_session.Records.EntityHasRecords(descriptor.EntityName))
+                    conversion.Applied = !_session.LegacyRecords.EntityHasRecords(descriptor);
+                else if (conversion.StatedConverted is { } converted)
+                    conversion.Applied = converted;
+                else
+                    unknown.Add(descriptor.EntityName + "." + property.Name);
             }
+        }
+
+        if (unknown.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "_model.json is missing while records are stored, so nothing says whether these values are stored "
+                + "converted:\n  " + string.Join("\n  ", unknown)
+                + "\nNothing was changed. Restore _model.json from a copy of the store, or state it on each property: "
+                + ".HasAnnotation(\"" + JsonColdStorePropertyConversion.StoredAnnotationName + "\", true) when the stored "
+                + "values are already converted, false when they are not yet. Remove the line once the store has "
+                + "saved again.");
         }
     }
 
+    private static bool IsMarkOf(
+        JsonColdStoreConvertedProperty mark,
+        JsonColdStoreEntityDescriptor descriptor,
+        string propertyName) =>
+        string.Equals(mark.Entity, descriptor.EntityName, StringComparison.Ordinal)
+        && string.Equals(mark.Property, propertyName, StringComparison.OrdinalIgnoreCase);
+
+    // The marks a new _model.json gets: those it had, and those of the model. A mark goes only when the model
+    // stores the property unconverted now, which is allowed only while its type has no record.
+    private IReadOnlyList<JsonColdStoreConvertedProperty> MarksToWrite(JsonColdStoreModelDocument? stored)
+    {
+        var marks = (stored?.ConvertedProperties ?? []).Concat(_storedMarks)
+            .Where(mark => !_modelDescriptor.Entities.Any(descriptor => descriptor.Properties.Any(property =>
+                property.Conversion is null && IsMarkOf(mark, descriptor, property.Name))))
+            .ToHashSet();
+        foreach (var descriptor in _modelDescriptor.Entities)
+        {
+            foreach (var property in descriptor.Properties.Where(property => property.IsConverted))
+            {
+                if (!marks.Any(mark => IsMarkOf(mark, descriptor, property.Name)))
+                    marks.Add(new JsonColdStoreConvertedProperty(descriptor.EntityName, property.Name));
+            }
+        }
+
+        return marks.ToArray();
+    }
+
     // A property whose stored values are converted can't be read without its converter.
-    private void ThrowIfConvertedValuesLostTheirConverter(JsonColdStoreModelSnapshot stored)
+    private void ThrowIfConvertedValuesLostTheirConverter(JsonColdStoreModelDocument stored)
     {
         foreach (var descriptor in _modelDescriptor.Entities)
         {
-            var recorded = stored.Entities.FirstOrDefault(entity =>
-                string.Equals(entity.EntityName, descriptor.EntityName, StringComparison.Ordinal));
-            var lost = recorded?.Properties.FirstOrDefault(candidate => candidate.Converted
-                && descriptor.Properties.Any(property => property.Conversion is null
-                    && string.Equals(property.Name, candidate.Name, StringComparison.Ordinal)));
-            if (lost is not null
-                && (_session.Records.EntityHasRecords(descriptor.EntityName)))
+            var lost = descriptor.Properties.FirstOrDefault(property => property.Conversion is null
+                && (stored.ConvertedProperties ?? []).Any(mark => IsMarkOf(mark, descriptor, property.Name)));
+            if (lost is not null && _session.Records.EntityHasRecords(descriptor.EntityName))
             {
                 throw new InvalidOperationException(
                     $"The stored values of '{descriptor.EntityName}.{lost.Name}' are converted, but the model has no "
@@ -73,9 +124,25 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     /// </summary>
     internal async Task ConvertStoredValuesAsync(CancellationToken cancellationToken)
     {
-        if (await BuildConversionBatchAsync(cancellationToken) is { } converted)
-            await _session.Records.Journal.CommitAsync(converted, cancellationToken);
+        var pending = UnconvertedProperties();
+        if (await BuildConversionBatchAsync(cancellationToken) is not { } converted)
+            return;
+
+        var affected = _modelDescriptor.Entities
+            .Where(entity => entity.Properties.Any(property => pending.Contains(property)))
+            .ToArray();
+        await _session.Records.Journal.CommitAsync(converted, cancellationToken);
+        foreach (var property in pending)
+            property.Conversion!.Applied = true;
+
+        WarnAboutReadableCopies(affected);
     }
+
+    private JsonColdStorePropertyDescriptor[] UnconvertedProperties() =>
+        _modelDescriptor.Entities
+            .SelectMany(entity => entity.Properties)
+            .Where(property => property.Conversion is { Applied: false })
+            .ToArray();
 
     /// <summary>The whole conversion as one journal batch, or null when nothing is to convert.</summary>
     internal async Task<JsonColdStoreJournalBatch?> BuildConversionBatchAsync(CancellationToken cancellationToken)
@@ -93,7 +160,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             {
                 throw new NotSupportedException(
                     $"JSONColdStore can't convert the values of '{descriptor.EntityName}' while it has records in the "
-                    + "old folder layout. Nothing was changed.");
+                    + "old folder layout. Nothing was changed. Call Database.EnsureCreated() once: it moves them "
+                    + "into the current layout as they are. Then save again.");
             }
 
             await foreach (var record in _session.Records.ReadAllNamedRecordsAsync(descriptor.EntityName, cancellationToken))
@@ -112,13 +180,27 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             }
         }
 
-        // From here on every value is turned into its provider form.
-        foreach (var property in pending.SelectMany(entity => entity.Properties))
+        // The batch is built as the store will be after it. The descriptor goes back to what the files hold
+        // now, whether building fails or not: only the commit changes it.
+        var unconverted = UnconvertedProperties();
+        foreach (var property in unconverted)
+            property.Conversion!.Applied = true;
+        try
         {
-            if (property.Conversion is not null)
-                property.Conversion.Applied = true;
+            return await StageConversionAsync(records, pending, cancellationToken);
         }
+        finally
+        {
+            foreach (var property in unconverted)
+                property.Conversion!.Applied = false;
+        }
+    }
 
+    private async Task<JsonColdStoreJournalBatch> StageConversionAsync(
+        List<ConvertedRecord> records,
+        JsonColdStoreEntityDescriptor[] pending,
+        CancellationToken cancellationToken)
+    {
         var batch = new JsonColdStoreJournalBatch();
         var encrypted = _session.Metadata.Policy.EncryptionEnabled;
         var indexStore = new JsonColdStoreIndexStore(_session.Options, encrypted, batch);
@@ -188,11 +270,73 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             JsonColdStoreModelCatalog.ModelFileSegments,
             _modelCatalog.CreateDocumentBytes(
                 JsonColdStoreModelSnapshot.FromDescriptor(_modelDescriptor),
-                stored?.CreatedAt));
+                stored?.CreatedAt,
+                MarksToWrite(stored)));
         if (FolderIgnoresCase)
             JsonColdStoreKeyCheck.ThrowIfPathsDifferOnlyInCase(batch.Files);
 
         return batch;
+    }
+
+    private static readonly EventId ReadableOldValues = new(63041, "JsonColdStore.ReadableOldValues");
+
+    // The conversion rewrites the store, not its snapshots and quarantine: records there stay as they were.
+    private void WarnAboutReadableCopies(IReadOnlyList<JsonColdStoreEntityDescriptor> converted)
+    {
+        var root = _session.Options.DatabaseDirectory;
+        var (folders, files) = CountReadableCopies(root, converted);
+        if (files == 0 || _session.Logger is not { } logger)
+            return;
+
+        JsonColdStoreWarnings.Warn(
+            logger,
+            ReadableOldValues,
+            "{Detail}",
+            root,
+            $"The stored values were converted. {files} record files in these folders still hold them as they were: "
+            + string.Join(", ", folders)
+            + ". Delete them if the values must not stay readable. Backups made outside the store hold them too.",
+            afterCommit: true);
+    }
+
+    internal static (IReadOnlyList<string> Folders, int Files) CountReadableCopies(
+        string root,
+        IReadOnlyList<JsonColdStoreEntityDescriptor> converted)
+    {
+        var names = converted
+            .Select(entity => JsonColdStoreNameEncoder.EncodePathSegment(entity.EntityName))
+            .ToHashSet(StringComparer.Ordinal);
+        var folders = new SortedSet<string>(StringComparer.Ordinal);
+        var files = 0;
+        var walk = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+        };
+        foreach (var top in new[] { "_snapshots", "_quarantine" })
+        {
+            var directory = Path.Combine(root, top);
+            if (!Directory.Exists(directory))
+                continue;
+
+            foreach (var file in Directory.EnumerateFiles(directory, "*", walk))
+            {
+                // _snapshots/<name>/entities/<type>/records/<file>; _quarantine/<kind>/<type>/<file>
+                var parts = Path.GetRelativePath(root, file).Split(Path.DirectorySeparatorChar);
+                var holds = top == "_snapshots"
+                    ? parts.Length >= 6
+                        && parts[2] == "entities" && names.Contains(parts[3]) && parts[4] == "records"
+                    : parts.Length >= 4 && names.Contains(parts[2])
+                        && !file.EndsWith(JsonColdStoreRecordStore.QuarantineNoteExtension, StringComparison.Ordinal);
+                if (!holds)
+                    continue;
+
+                files++;
+                folders.Add(Path.GetDirectoryName(file)!);
+            }
+        }
+
+        return (folders.ToArray(), files);
     }
 
     // Reads one record into its model values, and puts the provider values into the document.

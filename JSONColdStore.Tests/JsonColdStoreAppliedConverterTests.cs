@@ -12,6 +12,8 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
     private readonly string _root = Path.Combine(
         Path.GetTempPath(), "jsoncoldstore-tests", "applied-" + Guid.NewGuid().ToString("N")[..10]);
 
+    private readonly List<string> _log = [];
+
     public void Dispose()
     {
         if (Directory.Exists(_root))
@@ -170,6 +172,156 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
         Assert.Contains("another value each time", exception.ToString());
     }
 
+    [Fact]
+    public async Task OnlyAStoreWithConvertedValuesGetsTheHigherFormatVersion()
+    {
+        await SeedUnconverted();
+        Assert.Contains("\"formatVersion\":1", ModelFile());
+
+        await using (var context = NewContext(Mode.Converted))
+        {
+            context.Add(Sample("c", "third words"));
+            await context.SaveChangesAsync();
+        }
+
+        Assert.Contains("\"formatVersion\":2", ModelFile());
+    }
+
+    [Fact]
+    public async Task WithoutTheModelFileNothingIsChangedUntilTheModelSaysWhatIsStored()
+    {
+        await using (var context = NewContext(Mode.Converted))
+        {
+            context.Add(Sample("a", "first words"));
+            await context.SaveChangesAsync();
+        }
+
+        File.Delete(Path.Combine(_root, "_model.json"));
+        var before = Files();
+        await using (var context = NewContext(Mode.Converted))
+        {
+            context.Add(Sample("b", "second words"));
+            var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+            Assert.Contains("_model.json is missing", exception.ToString());
+            Assert.Contains("Note.Text", exception.ToString());
+            await Assert.ThrowsAnyAsync<Exception>(() => context.Notes.ToListAsync());
+            await Assert.ThrowsAnyAsync<Exception>(() => context.Database.EnsureCreatedAsync());
+        }
+
+        Assert.Equal(before, Files());
+        Assert.False(File.Exists(Path.Combine(_root, "_model.json")));
+
+        await using (var context = NewContext(Mode.StatedConverted))
+        {
+            context.Add(Sample("b", "second words"));
+            await context.SaveChangesAsync();
+        }
+
+        await AssertConverted("a", "b");
+    }
+
+    [Fact]
+    public async Task AfterAFailedConversionInATransactionTheNextSaveWritesNothingEither()
+    {
+        await using (var context = NewContext(Mode.Marked))
+        {
+            context.Add(Sample("x", "one"));
+            context.Add(Sample("X", "two"));
+            await context.SaveChangesAsync();
+        }
+
+        var before = Files();
+        await using var converting = NewContext(Mode.UpperKey);
+        await using var transaction = await converting.Database.BeginTransactionAsync();
+        converting.Add(Sample("y", "three"));
+
+        await Assert.ThrowsAnyAsync<Exception>(() => converting.SaveChangesAsync());
+        var second = await Assert.ThrowsAnyAsync<Exception>(() => converting.SaveChangesAsync());
+
+        Assert.Contains("one key", second.ToString());
+        await transaction.CommitAsync();
+        Assert.Equal(before, Files());
+    }
+
+    [Fact]
+    public async Task AReadThatDecidedBeforeAConversionIsRepeatedWithTheNewAnswer()
+    {
+        await SeedUnconverted();
+        var options = new JsonColdStoreOptionsBuilder(_root).UseFsyncOnWrite(false).Build();
+        var attempts = 0;
+
+        var text = await JsonColdStoreCommitSequence.ReadConsistentAsync(
+            options,
+            async token =>
+            {
+                attempts++;
+                await using var context = NewContext(Mode.Converted);
+                var descriptor = JsonColdStoreModelDescriptor.Create(context);
+                await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+                    options, acquireWriterLock: false, token);
+                var store = new JsonColdStoreEntityRecordStore(session, descriptor);
+                if (attempts == 1)
+                {
+                    await using var writer = NewContext(Mode.Converted);
+                    writer.Add(Sample("c", "third words"));
+                    await writer.SaveChangesAsync(token);
+                }
+
+                return (await store.ReadEntityAsync<Note>(new Code("a"), token))?.Text;
+            },
+            CancellationToken.None);
+
+        Assert.Equal(2, attempts);
+        Assert.Equal("first words", text);
+    }
+
+    [Fact]
+    public async Task AConverterThatGivesAnotherValueEachTimeIsRefusedOnAnOrdinaryIndex()
+    {
+        await using var context = NewContext(Mode.RandomText);
+        context.Add(Sample("a", "x"));
+
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+
+        Assert.Contains("another value each time", exception.ToString());
+        Assert.Contains("Remove the key or index", exception.ToString());
+    }
+
+    [Fact]
+    public async Task AFailingConverterOnAUniqueIndexNamesTheKey()
+    {
+        await using var context = NewContext(Mode.FailingUnique);
+        context.Add(Sample("bad", "boom"));
+
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+
+        Assert.Contains("Note.Text", exception.ToString());
+        Assert.Contains("with key (", exception.ToString());
+        Assert.Contains("bad", exception.ToString());
+    }
+
+    [Fact]
+    public async Task ReadableCopiesInSnapshotsAreNamedInAWarning()
+    {
+        await SeedUnconverted();
+        await using (var context = NewContext(Mode.Marked))
+        {
+            await context.Database.CreateJsonColdStoreSnapshotAsync();
+        }
+
+        await using (var context = NewContext(Mode.Converted))
+        {
+            context.Add(Sample("c", "third words"));
+            await context.SaveChangesAsync();
+        }
+
+        var warning = Assert.Single(_log, line => line.Contains("still hold them as they were"));
+        Assert.Contains("2 record files", warning);
+        Assert.Contains("_snapshots", warning);
+    }
+
+    private string ModelFile() => File.ReadAllText(Path.Combine(_root, "_model.json"));
+
     private async Task SeedUnconverted()
     {
         await using var context = NewContext(Mode.Marked);
@@ -231,13 +383,16 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
     private NoteContext NewContext(Mode mode)
     {
         var options = new DbContextOptionsBuilder<NoteContext>()
-            .UseJsonColdStoreDatabase(_root, store => store.UseFsyncOnWrite(false))
+            .UseJsonColdStoreDatabase(
+                _root,
+                store => store.UseFsyncOnWrite(false).UseSnapshots(true, TimeSpan.FromHours(1), 3))
+            .LogTo(_log.Add, Microsoft.Extensions.Logging.LogLevel.Warning)
             .ReplaceService<IModelCacheKeyFactory, ModeKeyFactory>()
             .Options;
         return new NoteContext(options, mode);
     }
 
-    public enum Mode { Converted, Marked, UpperKey, Failing, RandomKey }
+    public enum Mode { Converted, Marked, UpperKey, Failing, RandomKey, StatedConverted, RandomText, FailingUnique }
 
     public sealed record Code(string Value);
 
@@ -270,7 +425,9 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
             var id = note.Property(n => n.Id);
             var text = note.Property(n => n.Text);
             var optional = note.Property(n => n.Optional);
-            note.HasIndex(n => n.Text);
+            var index = note.HasIndex(n => n.Text);
+            if (Mode == Mode.FailingUnique)
+                index.IsUnique();
 
             var idConverter = Mode switch
             {
@@ -280,11 +437,20 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
                 _ => new ValueConverter<Code, string>(c => c.Value, v => new Code(v)),
             };
             id.HasConversion(idConverter);
-            if (Mode == Mode.Failing)
+            if (Mode is Mode.Failing or Mode.FailingUnique)
                 text.HasConversion(v => Fail(v), v => v);
+            else if (Mode == Mode.RandomText)
+                text.HasConversion(v => v + Guid.NewGuid().ToString("N"), v => v.Substring(0, v.Length - 32));
             else
                 text.HasConversion(v => Reverse(v), v => Reverse(v));
             optional.HasConversion(v => Reverse(v!), v => Reverse(v));
+
+            if (Mode == Mode.StatedConverted)
+            {
+                id.HasAnnotation("JSONColdStore:StoredValuesConverted", true);
+                text.HasAnnotation("JSONColdStore:StoredValuesConverted", true);
+                optional.HasAnnotation("JSONColdStore:StoredValuesConverted", true);
+            }
 
             if (Mode == Mode.Marked)
             {
