@@ -1478,7 +1478,7 @@ internal sealed class JsonColdStoreRecordStore
         return keptPath;
     }
 
-    private const string QuarantineNoteExtension = ".name";
+    internal const string QuarantineNoteExtension = ".name";
 
     // The kept name is the time, a unique part and the record's file name. A long record file name leaves no room
     // for the first two: the kept file then gets a short name, and a note beside it says which file it was.
