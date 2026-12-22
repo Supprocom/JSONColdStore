@@ -466,11 +466,15 @@ internal sealed class JsonColdStoreEncryptionConversion
         foreach (var snapshot in Directory.EnumerateDirectories(snapshotsDirectory).Order(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (JsonColdStoreDirectoryWalker.IsReparsePoint(snapshot)
-                || Path.GetFileName(snapshot).StartsWith(JsonColdStoreSnapshotStore.IncompletePrefix, StringComparison.Ordinal))
+            if (Path.GetFileName(snapshot).StartsWith(JsonColdStoreSnapshotStore.IncompletePrefix, StringComparison.Ordinal))
             {
+                // Under the writer lock a leftover belongs to nobody, and it may hold the plain text.
+                JsonColdStoreSnapshotStore.DeleteSnapshotDirectoryIfSafe(snapshot);
                 continue;
             }
+
+            if (JsonColdStoreDirectoryWalker.IsReparsePoint(snapshot))
+                continue;
 
             await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
                 _options with { DatabaseDirectory = snapshot },

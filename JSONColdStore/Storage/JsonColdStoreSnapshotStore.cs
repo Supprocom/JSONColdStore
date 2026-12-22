@@ -163,7 +163,7 @@ internal sealed class JsonColdStoreSnapshotStore
         DeleteSnapshotDirectoryIfSafe(snapshotDirectory);
     }
 
-    private static bool DeleteSnapshotDirectoryIfSafe(string snapshotDirectory)
+    internal static bool DeleteSnapshotDirectoryIfSafe(string snapshotDirectory)
     {
         try
         {
