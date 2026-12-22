@@ -32,9 +32,23 @@ internal sealed class JsonColdStoreCatalog
             return await LoadAndValidateAsync(cancellationToken);
 
         var metadata = JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
+
+        // A key with files already in the folder (a lost _store.json, or the old layout): they were not
+        // written with this key, so the store starts out with the conversion still to do.
+        if (metadata.Policy.EncryptionEnabled && FolderHoldsFilesBesidesLocks())
+            metadata = metadata with { EncryptionPending = true };
+
         await WriteMetadataAsync(metadata, cancellationToken);
         return metadata;
     }
+
+    private bool FolderHoldsFilesBesidesLocks() =>
+        JsonColdStoreDirectoryWalker.EnumerateFiles(
+            _options.DatabaseDirectory,
+            shouldSkipDirectory: directory => string.Equals(
+                Path.GetFileName(directory),
+                "_locks",
+                StringComparison.Ordinal)).Any();
 
     internal async Task<JsonColdStoreStoreMetadata> LoadIfExistsOrCreateTransientAsync(
         CancellationToken cancellationToken = default)
@@ -68,7 +82,7 @@ internal sealed class JsonColdStoreCatalog
         return metadata;
     }
 
-    private async Task WriteMetadataAsync(
+    internal async Task WriteMetadataAsync(
         JsonColdStoreStoreMetadata metadata,
         CancellationToken cancellationToken)
     {
@@ -167,6 +181,22 @@ internal sealed record JsonColdStoreStoreMetadata
     public required string ProviderVersion { get; init; }
 
     public required JsonColdStoreStorePolicySnapshot Policy { get; init; }
+
+    /// <summary>
+    /// Set when a key was added to a store that was written without one and the conversion is not
+    /// finished. A store that always had its key never writes these three fields, and a version
+    /// that doesn't know them ignores them.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool EncryptionPending { get; init; }
+
+    /// <summary>When the conversion of an existing plain store finished.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? EncryptedExistingStoreAt { get; init; }
+
+    /// <summary>How many files the conversion of an existing plain store encrypted.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int EncryptedExistingFiles { get; init; }
 
     internal static JsonColdStoreStoreMetadata CreateNew(
         JsonColdStoreOptions options,

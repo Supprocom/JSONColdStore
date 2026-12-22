@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 
@@ -10,11 +12,14 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
 {
     private readonly JsonColdStoreOptions _options;
     private readonly ICurrentDbContext _currentDbContext;
+    private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
 
     public JsonColdStoreDatabaseCreator(
         IDbContextOptions contextOptions,
-        ICurrentDbContext currentDbContext)
+        ICurrentDbContext currentDbContext,
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
     {
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         ArgumentNullException.ThrowIfNull(contextOptions);
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
@@ -109,11 +114,13 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         var existed = JsonColdStoreCatalog.StoreFileExists(storeFilePath)
             && JsonColdStoreModelCatalog.ModelFileExists(modelFilePath);
 
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model);
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             _options,
             acquireWriterLock: true,
-            cancellationToken).ConfigureAwait(false);
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor)).ConfigureAwait(false);
+        JsonColdStoreEncryptionLog.Report(session, _logger);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.ImportLegacyRecordsAsync(cancellationToken).ConfigureAwait(false);

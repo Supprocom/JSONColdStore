@@ -1,0 +1,657 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace JSONColdStore.Storage;
+
+/// <summary>Limits of one conversion, and a hook that tests use to stop it at a chosen point.</summary>
+internal sealed record JsonColdStoreEncryptionConversionSettings
+{
+    /// <summary>Files per journal batch.</summary>
+    internal int BatchFiles { get; init; } = 256;
+
+    /// <summary>Bytes per journal batch; a batch ends when either limit is reached.</summary>
+    internal long BatchBytes { get; init; } = 16 * 1024 * 1024;
+
+    /// <summary>Called after the switch, after every batch and after every step; an exception stops the conversion there.</summary>
+    internal Action<string>? AfterStep { get; init; }
+}
+
+/// <summary>What one open of a store did to turn a plain store into an encrypted one.</summary>
+internal sealed record JsonColdStoreEncryptionConversionResult(
+    int Files,
+    string Directory,
+    IReadOnlyList<string> NotEncrypted);
+
+internal sealed record JsonColdStoreEncryptionOutcome(
+    JsonColdStoreStoreMetadata Metadata,
+    JsonColdStoreRecordStore Records,
+    JsonColdStoreEncryptionConversionResult? Conversion);
+
+/// <summary>
+/// Encrypts a store that was written without a key, once a key is configured. The store is switched
+/// first (<c>_store.json</c> says encrypted and pending), so every later write is already encrypted
+/// and a process without the key is refused; then every plain file is rewritten, and pending is cleared.
+/// Every step can be repeated: a file that is already encrypted is skipped, so a crash leaves
+/// pending set and the next writer continues where the walk finds plain files.
+/// </summary>
+internal sealed class JsonColdStoreEncryptionConversion
+{
+    private const string RecordsDirectoryName = "records";
+    private const string ConvertingPrefix = "_converting-";
+    private const string LegacyIndexPrefix = "_index_";
+
+    private readonly JsonColdStoreOptions _options;
+    private readonly JsonColdStoreRecordStore _records;
+    private readonly JsonColdStoreEncryptionConversionSettings _settings;
+    private readonly JsonColdStoreEventLog _eventLog;
+    private readonly JsonColdStoreLegacyRecordStore _legacy;
+    private readonly JsonColdStoreJournalBatch _batch = new();
+    private readonly string _root;
+    private readonly HashSet<string> _legacyFolders;
+    private readonly List<string> _notEncrypted = [];
+    private long _batchBytes;
+    private Dictionary<string, string>? _hashes;
+    private string? _hashesEntity;
+    private bool _hashesChanged;
+
+    private JsonColdStoreEncryptionConversion(
+        JsonColdStoreOptions options,
+        JsonColdStoreRecordStore records,
+        JsonColdStoreEncryptionConversionSettings settings,
+        IReadOnlyCollection<string>? legacyFolders)
+    {
+        _legacyFolders = new HashSet<string>(legacyFolders ?? [], StringComparer.Ordinal);
+        _options = options;
+        _records = records;
+        _settings = settings;
+        _eventLog = new JsonColdStoreEventLog(options, protectEvents: true);
+        _legacy = new JsonColdStoreLegacyRecordStore(options);
+        _root = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory);
+    }
+
+    /// <summary>
+    /// The one entry point, for writers: switches a plain store to encrypted when a key is configured,
+    /// and converts it while the metadata says so. Returns the store's new metadata and record store.
+    /// </summary>
+    internal static async Task<JsonColdStoreEncryptionOutcome> EnsureEncryptedAsync(
+        JsonColdStoreOptions options,
+        JsonColdStoreCatalog catalog,
+        JsonColdStoreStoreMetadata metadata,
+        JsonColdStoreRecordStore records,
+        JsonColdStoreEncryptionConversionSettings? settings,
+        IReadOnlyCollection<string>? legacyFolders,
+        CancellationToken cancellationToken)
+    {
+        settings ??= new JsonColdStoreEncryptionConversionSettings();
+        if (options.Encryption is null)
+            return new JsonColdStoreEncryptionOutcome(metadata, records, null);
+
+        if (!metadata.Policy.EncryptionEnabled)
+        {
+            metadata = metadata with
+            {
+                Policy = metadata.Policy with { EncryptionEnabled = true },
+                EncryptionPending = true,
+            };
+            await catalog.WriteMetadataAsync(metadata, cancellationToken).ConfigureAwait(false);
+            records = new JsonColdStoreRecordStore(
+                options,
+                protectManifests: true,
+                allowStorageMutations: true,
+                protectRecordPayloads: true);
+            settings.AfterStep?.Invoke("switched");
+        }
+
+        if (!metadata.EncryptionPending)
+            return new JsonColdStoreEncryptionOutcome(metadata, records, null);
+
+        var conversion = new JsonColdStoreEncryptionConversion(options, records, settings, legacyFolders);
+        var files = await conversion.ConvertAsync(cancellationToken).ConfigureAwait(false);
+        metadata = metadata with
+        {
+            EncryptionPending = false,
+            EncryptedExistingStoreAt = DateTimeOffset.UtcNow,
+            EncryptedExistingFiles = metadata.EncryptedExistingFiles + files,
+        };
+        await catalog.WriteMetadataAsync(metadata, cancellationToken).ConfigureAwait(false);
+        settings.AfterStep?.Invoke("pending-cleared");
+        await new JsonColdStoreEventLog(options, protectEvents: true).AppendAsync(
+            "store.encrypted-existing",
+            detail: files.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        return new JsonColdStoreEncryptionOutcome(
+            metadata,
+            records,
+            new JsonColdStoreEncryptionConversionResult(files, options.DatabaseDirectory, conversion._notEncrypted));
+    }
+
+    private async Task<int> ConvertAsync(CancellationToken cancellationToken)
+    {
+        var files = 0;
+        var entitiesDirectory = Path.Combine(_root, "entities");
+        if (Exists(entitiesDirectory))
+        {
+            foreach (var entityDirectory in EnumerateSafeDirectories(entitiesDirectory))
+                files += await ConvertEntityAsync(entityDirectory, cancellationToken).ConfigureAwait(false);
+        }
+
+        Step("entities");
+        files += await ConvertDocumentAsync(["_model.json"], cancellationToken).ConfigureAwait(false);
+        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        Step("model");
+
+        files += await ReplaceFilesAsync(
+            Path.Combine(_root, "_transactions", "failed"),
+            "*",
+            recursive: false,
+            WrapWhole,
+            cancellationToken).ConfigureAwait(false);
+        Step("failed");
+        files += await ReplaceFilesAsync(
+            Path.Combine(_root, "_quarantine"),
+            "*",
+            recursive: true,
+            WrapWhole,
+            cancellationToken).ConfigureAwait(false);
+        Step("quarantine");
+        files += await ReplaceFilesAsync(
+            Path.Combine(_root, "_events"),
+            "*.jsonl",
+            recursive: false,
+            ProtectEventLines,
+            cancellationToken).ConfigureAwait(false);
+        Step("events");
+
+        files += await ConvertOldLayoutAsync(cancellationToken).ConfigureAwait(false);
+        Step("old-layout");
+        files += await ConvertSnapshotsAsync(cancellationToken).ConfigureAwait(false);
+        Step("snapshots");
+        return files;
+    }
+
+    // ----- entities/<E>/: records, indexes, hashes ---------------------------------------------
+
+    private async Task<int> ConvertEntityAsync(string entityDirectory, CancellationToken cancellationToken)
+    {
+        var segment = Path.GetFileName(entityDirectory);
+        string entityName;
+        try
+        {
+            entityName = JsonColdStoreNameEncoder.DecodePathSegment(segment);
+        }
+        catch (InvalidDataException)
+        {
+            // A folder a person made: no entity of the store has such a name, and 0.2.0 never touched it.
+            _notEncrypted.Add("entities/" + segment);
+            return 0;
+        }
+
+        var hashStore = new JsonColdStoreHashStore(_options, protectDocuments: true, _batch);
+        var hashesPath = Path.Combine(entityDirectory, "hashes.json");
+        var hashesWerePlain = Exists(hashesPath) && !IsEncrypted(
+            await JsonColdStoreFileReader.ReadAllBytesAsync(_options, hashesPath, cancellationToken)
+                .ConfigureAwait(false));
+
+        _hashes = null;
+        _hashesEntity = entityName;
+        _hashesChanged = false;
+        if (Exists(hashesPath))
+        {
+            try
+            {
+                _hashes = await hashStore.ReadAllAsync(entityName, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException)
+            {
+                // A broken hash document is still encrypted, as it is, below.
+            }
+        }
+
+        var files = 0;
+        var recordsDirectory = Path.Combine(entityDirectory, RecordsDirectoryName);
+        if (Exists(recordsDirectory))
+            files += await ConvertRecordsAsync(segment, recordsDirectory, cancellationToken).ConfigureAwait(false);
+
+        var indexesDirectory = Path.Combine(entityDirectory, "indexes");
+        if (Exists(indexesDirectory))
+        {
+            JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(indexesDirectory);
+            foreach (var indexPath in Directory.EnumerateFiles(indexesDirectory, "*.json").Order(StringComparer.Ordinal))
+            {
+                files += await ConvertDocumentAsync(
+                    ["entities", segment, "indexes", Path.GetFileName(indexPath)],
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        // The hash document is staged with the records it changes; this covers one nothing changed.
+        await FlushAsync(cancellationToken, hashStore).ConfigureAwait(false);
+        _ = await ConvertDocumentAsync(["entities", segment, "hashes.json"], cancellationToken).ConfigureAwait(false);
+        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        if (hashesWerePlain)
+            files++;
+
+        _hashes = null;
+        Step("entity");
+        return files;
+    }
+
+    private async Task<int> ConvertRecordsAsync(
+        string entitySegment,
+        string recordsDirectory,
+        CancellationToken cancellationToken)
+    {
+        JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(recordsDirectory);
+        var hashStore = new JsonColdStoreHashStore(_options, protectDocuments: true, _batch);
+        var files = 0;
+
+        // One name per record id, the one a read returns; the rest are shadowed copies and go in the same batch.
+        foreach (var path in JsonColdStoreRecordFiles.Enumerate(recordsDirectory).ToArray())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
+                .ConfigureAwait(false);
+            var stem = Path.GetFileNameWithoutExtension(path);
+            var recordId = TryDecodeRecordName(stem);
+
+            // The file keeps its name when it already is an envelope, and when the name is no record name
+            // (a read reports that as before); a plain file moves to .jcs and its .json is deleted below.
+            var encoded = Protect(bytes);
+            var fileName = encoded is not null && recordId is not null && JsonColdStoreRecordFiles.IsPlainPath(path)
+                ? stem + JsonColdStoreRecordFiles.EnvelopeExtension
+                : Path.GetFileName(path);
+            var targetSegments = new[] { "entities", entitySegment, RecordsDirectoryName, fileName };
+            if (encoded is not null)
+            {
+                _batch.Stage(targetSegments, encoded);
+                _batchBytes += encoded.Length;
+                if (recordId is not null && _hashes is not null && _hashes.ContainsKey(recordId))
+                {
+                    _hashes[recordId] = JsonColdStoreHashStore.ComputeHash(encoded);
+                    _hashesChanged = true;
+                }
+
+                files++;
+            }
+
+            if (recordId is not null)
+                _records.StageSiblingDeletes(_batch, targetSegments);
+
+            if (_batch.Files.Count >= _settings.BatchFiles || _batchBytes >= _settings.BatchBytes)
+                await FlushAsync(cancellationToken, hashStore).ConfigureAwait(false);
+        }
+
+        await FlushAsync(cancellationToken, hashStore).ConfigureAwait(false);
+        return files;
+    }
+
+    /// <summary>Stages a document (an index, the hashes, the model) under its own name when it is not encrypted yet.</summary>
+    private async Task<int> ConvertDocumentAsync(string[] segments, CancellationToken cancellationToken)
+    {
+        var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, segments);
+        if (!Exists(path))
+            return 0;
+
+        var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
+            .ConfigureAwait(false);
+        var encoded = Protect(bytes);
+        if (encoded is null)
+            return 0;
+
+        _batch.Stage(segments, encoded);
+        _batchBytes += encoded.Length;
+        if (_batch.Files.Count >= _settings.BatchFiles || _batchBytes >= _settings.BatchBytes)
+            await FlushAsync(cancellationToken).ConfigureAwait(false);
+
+        return 1;
+    }
+
+    /// <summary>Applies the batch, with the entity's hash document when records changed in it.</summary>
+    private async Task FlushAsync(CancellationToken cancellationToken, JsonColdStoreHashStore? hashStore = null)
+    {
+        if (_hashesChanged && _hashes is not null && _hashesEntity is not null)
+        {
+            var store = hashStore ?? new JsonColdStoreHashStore(_options, protectDocuments: true, _batch);
+            await store.WriteAllAsync(_hashesEntity, _hashes, cancellationToken).ConfigureAwait(false);
+            _hashesChanged = false;
+        }
+
+        if (_batch.IsEmpty)
+            return;
+
+        await _records.Journal.CommitAsync(_batch, cancellationToken).ConfigureAwait(false);
+        _batchBytes = 0;
+        Step("batch");
+    }
+
+    // ----- files replaced in place --------------------------------------------------------------
+
+    /// <summary>
+    /// Replaces files atomically under their own names, keeping the last-write time: the 30-day deletion
+    /// of quarantined files and the event log retention both go by it.
+    /// </summary>
+    private async Task<int> ReplaceFilesAsync(
+        string directory,
+        string pattern,
+        bool recursive,
+        Func<byte[], byte[]?> transform,
+        CancellationToken cancellationToken)
+    {
+        if (!Exists(directory))
+            return 0;
+
+        var files = 0;
+        foreach (var path in JsonColdStoreDirectoryWalker.EnumerateFiles(
+            directory,
+            pattern,
+            recursive ? null : _ => true,
+            IsLink).ToArray())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
+                .ConfigureAwait(false);
+            var replacement = transform(bytes);
+            if (replacement is null)
+                continue;
+
+            await JsonColdStoreAtomicFileWriter.WriteAsync(
+                _options,
+                Path.GetRelativePath(_root, path).Split(Path.DirectorySeparatorChar),
+                replacement,
+                cancellationToken,
+                File.GetLastWriteTimeUtc(path)).ConfigureAwait(false);
+            files++;
+        }
+
+        return files;
+    }
+
+    /// <summary>A file nobody reads as a record (a failed manifest, a quarantined file): kept whole inside an envelope.</summary>
+    private byte[]? WrapWhole(byte[] bytes) =>
+        JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes)
+            ? null
+            : JsonColdStorePayloadCodec.Encode(bytes, _options);
+
+    private byte[]? ProtectEventLines(byte[] bytes)
+    {
+        var text = Encoding.UTF8.GetString(bytes);
+        var hasByteOrderMark = text.StartsWith('\uFEFF');
+        if (hasByteOrderMark)
+            text = text[1..];
+
+        var changed = false;
+        var lines = text.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i].TrimEnd('\r');
+            if (line.Length == 0)
+                continue;
+
+            var protectedLine = _eventLog.ProtectExistingLine(line);
+            if (string.Equals(protectedLine, line, StringComparison.Ordinal))
+                continue;
+
+            lines[i] = protectedLine + lines[i][line.Length..];
+            changed = true;
+        }
+
+        if (!changed)
+            return null;
+
+        var result = string.Join('\n', lines);
+        return hasByteOrderMark
+            ? [.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(result)]
+            : Encoding.UTF8.GetBytes(result);
+    }
+
+    // ----- the old layout: <Type>/<id>.json -----------------------------------------------------
+
+    private async Task<int> ConvertOldLayoutAsync(CancellationToken cancellationToken)
+    {
+        var files = 0;
+        foreach (var directory in Directory.EnumerateDirectories(_root).Order(StringComparer.Ordinal).ToArray())
+        {
+            var name = Path.GetFileName(directory);
+            if (name.StartsWith('_') || name.StartsWith('.') || string.Equals(name, "entities", StringComparison.Ordinal))
+                continue;
+
+            if (IsLink(directory))
+                continue;
+
+            // Only the folders the old-layout reader reads for this model are ours; any other folder
+            // (a project's Properties or obj folder, a type that left the model) is not touched, only named.
+            if (!_legacyFolders.Contains(name))
+            {
+                if (Directory.EnumerateFiles(directory, "*.json").Any())
+                    _notEncrypted.Add(name);
+
+                continue;
+            }
+
+            foreach (var child in Directory.EnumerateDirectories(directory).Order(StringComparer.Ordinal).ToArray())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var childName = Path.GetFileName(child);
+                if (IsLink(child))
+                    continue;
+
+                // The reader treats a key-scoped index folder as the whole index, so it goes in one step:
+                // renamed out of the reader's sight, then deleted. A crash between leaves a folder the next walk deletes.
+                if (childName.StartsWith(ConvertingPrefix, StringComparison.Ordinal))
+                {
+                    Directory.Delete(child, recursive: true);
+                }
+                else if (childName.StartsWith(LegacyIndexPrefix, StringComparison.Ordinal))
+                {
+                    var hidden = Path.Combine(directory, ConvertingPrefix + Guid.NewGuid().ToString("N"));
+                    Directory.Move(child, hidden);
+                    Directory.Delete(hidden, recursive: true);
+                }
+            }
+
+            foreach (var file in Directory.EnumerateFiles(directory, "*.json").Order(StringComparer.Ordinal).ToArray())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var fileName = Path.GetFileName(file);
+                if (fileName.StartsWith(LegacyIndexPrefix, StringComparison.Ordinal))
+                {
+                    // Its keys are values from the records. Without it the reader falls back to the records.
+                    JsonColdStoreFileGuard.ThrowIfReparsePoint(file, "The legacy index shard cannot be a reparse point.");
+                    File.Delete(file);
+                    continue;
+                }
+
+                if (fileName.StartsWith('_') && !string.Equals(fileName, "_rows.json", StringComparison.Ordinal))
+                    continue;
+
+                var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken)
+                    .ConfigureAwait(false);
+                if (JsonColdStoreLegacyRecordStore.IsEncrypted(bytes))
+                    continue;
+
+                await JsonColdStoreAtomicFileWriter.WriteAsync(
+                    _options,
+                    Path.GetRelativePath(_root, file).Split(Path.DirectorySeparatorChar),
+                    _legacy.Encrypt(bytes),
+                    cancellationToken).ConfigureAwait(false);
+                files++;
+            }
+        }
+
+        return files;
+    }
+
+    // ----- snapshots ----------------------------------------------------------------------------
+
+    /// <summary>
+    /// Each snapshot is a store: opening a writer session on it with the same options converts it. A snapshot that
+    /// cannot be opened (a copy killed halfway can leave a cut-off _store.json) does not stop the others; the
+    /// error comes last, after the store itself and every other snapshot are encrypted, and names the folders.
+    /// </summary>
+    private async Task<int> ConvertSnapshotsAsync(CancellationToken cancellationToken)
+    {
+        var snapshotsDirectory = Path.Combine(_root, "_snapshots");
+        if (!Exists(snapshotsDirectory))
+            return 0;
+
+        var files = 0;
+        var failures = new List<string>();
+        foreach (var snapshot in Directory.EnumerateDirectories(snapshotsDirectory).Order(StringComparer.Ordinal))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (IsLink(snapshot))
+                continue;
+
+            try
+            {
+                await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+                    _options with { DatabaseDirectory = snapshot },
+                    acquireWriterLock: true,
+                    cancellationToken,
+                    _settings,
+                    _legacyFolders).ConfigureAwait(false);
+                files += session.EncryptionConversion?.Files ?? 0;
+                foreach (var name in session.EncryptionConversion?.NotEncrypted ?? [])
+                    _notEncrypted.Add($"_snapshots/{Path.GetFileName(snapshot)}/{name}");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
+                or InvalidDataException or NotSupportedException or InvalidOperationException or CryptographicException)
+            {
+                failures.Add($"'{snapshot}' ({ex.GetType().Name}: {ex.Message})");
+            }
+        }
+
+        if (failures.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "The store is encrypted, but these snapshot folders could not be: "
+                + string.Join("; ", failures)
+                + ". Repair or delete that folder; the conversion finishes on the next write.");
+        }
+
+        return files;
+    }
+
+    // ----- helpers ------------------------------------------------------------------------------
+
+    /// <summary>
+    /// The bytes as an encrypted envelope, or null when they already are one. Plain bytes are encrypted as they
+    /// are, without parsing, so a hand-broken record is kept and reports its error on read. An envelope without
+    /// encryption (compression or a checksum only) is decoded and encoded again; one that cannot be decoded is
+    /// kept whole inside the new envelope.
+    /// </summary>
+    private byte[]? Protect(byte[] bytes)
+    {
+        if (JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
+            return null;
+
+        if (!JsonColdStorePayloadCodec.IsEnvelope(bytes))
+            return JsonColdStorePayloadCodec.Encode(bytes, _options);
+
+        var decodeOptions = _options with
+        {
+            Encryption = _options.Encryption! with { RequireEncryptedStore = false },
+            Integrity = _options.Integrity with { VerifyOnRead = JsonColdStorePayloadCodec.HasChecksum(bytes) },
+        };
+        try
+        {
+            return JsonColdStorePayloadCodec.Encode(
+                JsonColdStorePayloadCodec.Decode(bytes, decodeOptions),
+                _options);
+        }
+        catch (InvalidDataException)
+        {
+            return JsonColdStorePayloadCodec.Encode(bytes, _options);
+        }
+    }
+
+    /// <summary>
+    /// Whether a file or folder exists. Unlike File.Exists and Directory.Exists, a path that cannot be looked
+    /// at (no permission) is an error naming it, never "not there": a conversion that skipped it would end
+    /// with pending cleared and plain text left behind.
+    /// </summary>
+    private static bool Exists(string path)
+    {
+        try
+        {
+            _ = File.GetAttributes(path);
+            return true;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether the path is a link, which the conversion never follows. An error looking at it is an error,
+    /// not a "yes". A link that leads to files is named with the folders that were not encrypted.
+    /// </summary>
+    private bool IsLink(string path)
+    {
+        FileAttributes attributes;
+        try
+        {
+            attributes = File.GetAttributes(path);
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+
+        if ((attributes & FileAttributes.ReparsePoint) == 0)
+            return false;
+
+        bool holdsFiles;
+        try
+        {
+            holdsFiles = !Directory.Exists(path)
+                || Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            holdsFiles = true;
+        }
+
+        if (holdsFiles)
+            _notEncrypted.Add(Path.GetRelativePath(_root, path).Replace('\\', '/'));
+
+        return true;
+    }
+
+    private static bool IsEncrypted(byte[] bytes) => JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes);
+
+    private static string? TryDecodeRecordName(string stem)
+    {
+        try
+        {
+            return JsonColdStoreNameEncoder.DecodeRecordName(stem);
+        }
+        catch (InvalidDataException)
+        {
+            return null;
+        }
+    }
+
+    private static IEnumerable<string> EnumerateSafeDirectories(string directory)
+    {
+        JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(directory);
+        foreach (var child in Directory.EnumerateDirectories(directory).Order(StringComparer.Ordinal))
+        {
+            JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(child);
+            yield return child;
+        }
+    }
+
+    private void Step(string name) => _settings.AfterStep?.Invoke(name);
+}

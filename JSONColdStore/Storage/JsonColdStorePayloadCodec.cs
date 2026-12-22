@@ -28,6 +28,19 @@ internal static class JsonColdStorePayloadCodec
     internal static bool IsEnvelope(ReadOnlySpan<byte> encoded) =>
         encoded.Length >= 4 && encoded[..4].SequenceEqual(Magic);
 
+    /// <summary>Whether the bytes are an envelope whose header says it carries a checksum.</summary>
+    internal static bool HasChecksum(ReadOnlySpan<byte> encoded) =>
+        encoded.Length >= HeaderLength
+        && IsEnvelope(encoded)
+        && (encoded[5] & ChecksumFlag) != 0;
+
+    /// <summary>Whether the bytes are an envelope whose header says the payload is encrypted.</summary>
+    internal static bool IsEncryptedEnvelope(ReadOnlySpan<byte> encoded) =>
+        encoded.Length >= HeaderLength
+        && IsEnvelope(encoded)
+        && encoded[4] == Version
+        && (encoded[5] & EncryptedFlag) != 0;
+
     internal static byte[] Encode(ReadOnlySpan<byte> plaintext, JsonColdStoreOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -75,7 +88,10 @@ internal static class JsonColdStorePayloadCodec
         return WriteEnvelope(flags, compression, encryption, keyIdBytes, nonce, tag, checksum, payload);
     }
 
-    internal static byte[] Decode(ReadOnlySpan<byte> encoded, JsonColdStoreOptions options)
+    internal static byte[] Decode(ReadOnlySpan<byte> encoded, JsonColdStoreOptions options) =>
+        Decode(encoded, options, allowInnerEnvelope: true);
+
+    private static byte[] Decode(ReadOnlySpan<byte> encoded, JsonColdStoreOptions options, bool allowInnerEnvelope)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -113,6 +129,17 @@ internal static class JsonColdStorePayloadCodec
 
         if (envelope.Compressed)
             payload = DecompressBrotli(payload);
+
+        // Encrypting a plain store keeps a file whole inside the new envelope when it cannot be decoded
+        // there (a checksum that does not match the configured key, for one). JSON never starts with the
+        // magic, so an envelope in the payload is that file: decode it with every check, once.
+        if (allowInnerEnvelope && IsEnvelope(payload))
+        {
+            var inner = options.Encryption is null
+                ? options
+                : options with { Encryption = options.Encryption with { RequireEncryptedStore = false } };
+            return Decode(payload, inner, allowInnerEnvelope: false);
+        }
 
         return payload;
     }
