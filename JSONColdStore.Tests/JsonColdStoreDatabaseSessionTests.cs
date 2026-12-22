@@ -320,9 +320,13 @@ public sealed class JsonColdStoreDatabaseSessionTests
                 """{"value":"policy-encrypted"}"""u8.ToArray());
         }
 
-        var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
+        var folder = JsonColdStoreNameEncoder.EncodePathSegment("Entity");
+        var recordPath = Path.Combine(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1", envelope: true)]);
+            "entities",
+            folder,
+            "records",
+            JsonColdStoreEncryptExistingStoreTests.NamesOf(encryptedOptions, folder).Name("1") + ".jcs");
         var recordBytes = await File.ReadAllBytesAsync(recordPath);
         await using var readSession = await JsonColdStoreDatabaseSession.OpenAsync(
             encryptedOptions,

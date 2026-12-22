@@ -308,7 +308,13 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
 
         Assert.Empty(T.FindMarkers(store.Directory, store.Markers));
         foreach (var cut in cuts)
-            Assert.Equal(shapes[cut].Order(), Shape(cut).Order());
+        {
+            var options = T.Configure(T.Variant.Plain, key).Build(cut);
+            var after = Shape(cut)
+                .Where(name => !name.EndsWith("/_old-hashes.json", StringComparison.Ordinal))
+                .Select(name => T.KeyNamePath(options, name));
+            Assert.Equal(shapes[cut].Order(), after.Order());
+        }
         Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
 
@@ -594,17 +600,17 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         File.Delete(Path.Combine(directory, "_model.json"));
         var addedBytes = File.ReadAllBytes(added);
 
+        // The other files are a converted store's, so without its store file nothing is opened or written.
         await using (var context = new T.StoreContext(directory, configure))
         {
             context.Customers.Add(T.NewCustomer(3));
-            await context.SaveChangesAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
             await Assert.ThrowsAsync<InvalidOperationException>(
-                async () => await context.Database.ReadJsonColdStoreAsync<T.Customer>("a0"));
-            Assert.NotNull(await context.Database.ReadJsonColdStoreAsync<T.Customer>("c1"));
+                async () => await context.Database.ReadJsonColdStoreAsync<T.Customer>("c1"));
         }
 
         Assert.Equal(addedBytes, File.ReadAllBytes(added));
-        Assert.False((await DiagnosticsAsync(directory, key)).EncryptionPending);
+        Assert.False(File.Exists(Path.Combine(directory, "_store.json")));
     }
 
     private static Action<JsonColdStoreOptionsBuilder> RequiringEncryption(JsonColdStoreEncryptionKey key) =>

@@ -10,8 +10,9 @@ public sealed record JsonColdStoreOptions
 
     /// <summary>
     /// The lowest file format a store may have. A store with a key, for encryption or integrity, is converted to
-    /// format 3 by its first save: every file is bound to the store and its place (format 2), and records and
-    /// documents are compared with what was last saved. Set 3 once a store is converted: a store file of a lower
+    /// format 4 by its first save: every file is bound to the store and its place, and records and documents are
+    /// compared with what was last saved. A store of format 3, as 0.1.3.2 writes it, has the same files: it is read
+    /// as it is, its first save sets 4, and 3 and 4 give the same protection here. Set 4 once a store is converted: a store file of a lower
     /// format, of a conversion that isn't finished, or without the mark of a configured integrity key is then
     /// refused, so an old store file can't bring the old rules back.
     /// Not noticed: the whole folder put back from an earlier moment, or a file put back together with the
@@ -19,6 +20,10 @@ public sealed record JsonColdStoreOptions
     /// first time, its plain records can't be told apart from the store's own.
     /// </summary>
     public int MinimumFileFormat { get; init; } = 1;
+
+    // Set by a repair that was asked to take the files as they are: it may open a store whose files are saved ones
+    // while its _store.json is missing or of the first format.
+    internal bool TakesFilesAsTheyAre { get; init; }
 
     /// <summary>Set for each open store from its store file.</summary>
     internal Storage.JsonColdStoreFileBinding? Files { get; init; }

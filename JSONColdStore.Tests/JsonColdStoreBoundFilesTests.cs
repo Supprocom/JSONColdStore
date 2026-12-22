@@ -320,14 +320,23 @@ public sealed class JsonColdStoreBoundFilesTests
     }
 
     [Fact]
-    public async Task WithoutTheStoreFileAndTheHeadsTheFilesAreTakenAndTheEventSaysSo()
+    public async Task WithoutTheStoreFileAndTheHeadsOnlyARepairTakesTheFilesAndTheEventSaysSo()
     {
         using var key = NewKey();
         var directory = await NewStoreAsync(key);
         File.Delete(Path.Combine(directory, "_store.json"));
         File.Delete(Path.Combine(directory, JsonColdStoreHeads.FileName));
 
+        var before = Snapshot(directory);
+
         await using var context = Open(directory, key);
+        context.Customers.Add(NewCustomer(20));
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+        Assert.Contains("takeFilesAsTheyAre", exception.ToString());
+        Assert.Equal(before, Snapshot(directory));
+
+        context.ChangeTracker.Clear();
+        await context.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
         context.Customers.Add(NewCustomer(20));
         await context.SaveChangesAsync();
 
@@ -537,7 +546,7 @@ public sealed class JsonColdStoreBoundFilesTests
         var store = await BuildPlainStoreAsync(Plain);
         var storeFile = Path.Combine(store.Directory, "_store.json");
         var node = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllBytesAsync(storeFile))!.AsObject();
-        node["fileFormat"] = 4;
+        node["fileFormat"] = 5;
         await File.WriteAllTextAsync(storeFile, node.ToJsonString());
         var orphan = Path.Combine(store.Directory, "entities", "left.json.tmp-1");
         await File.WriteAllTextAsync(orphan, "{}");
@@ -546,7 +555,7 @@ public sealed class JsonColdStoreBoundFilesTests
         context.Customers.Add(NewCustomer(20));
         var exception = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
 
-        Assert.Contains("file format 4", exception.ToString());
+        Assert.Contains("file format 5", exception.ToString());
         Assert.True(File.Exists(orphan));
     }
 

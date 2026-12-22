@@ -326,6 +326,7 @@ internal sealed class JsonColdStoreJournal
         // Every file now has its final bytes and nothing is on disk yet: what is derived from those bytes, as
         // _heads.json, is staged into the batch here.
         batch.Materialize();
+        await StageCurrentFormatAsync(batch, cancellationToken).ConfigureAwait(false);
         JsonColdStoreHeads.AddTo(_options, batch);
 
         var journalId = Guid.NewGuid();
@@ -370,6 +371,23 @@ internal sealed class JsonColdStoreJournal
             TryDeleteStagedDirectory(journalId);
             throw;
         }
+    }
+
+    // A store of format 3 gets this release's number with its first save, in the same entry; no other file
+    // changes for it.
+    private async Task StageCurrentFormatAsync(JsonColdStoreJournalBatch batch, CancellationToken cancellationToken)
+    {
+        if (_options.Files is not { Format: JsonColdStoreFileBinding.BoundFormat, Pending: false }
+            || batch.IsEmpty
+            || batch.TryGet([JsonColdStoreCatalog.StoreFileName], out _))
+        {
+            return;
+        }
+
+        var catalog = new JsonColdStoreCatalog(_options);
+        var stored = await catalog.LoadAndValidateAsync(cancellationToken).ConfigureAwait(false);
+        if (stored.FileFormat == JsonColdStoreFileBinding.BoundFormat)
+            batch.Stage([JsonColdStoreCatalog.StoreFileName], catalog.CreateMetadataBytes(stored));
     }
 
     /// <summary>Applies the entry's steps, counts the commit and removes the manifest.</summary>

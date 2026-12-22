@@ -488,10 +488,15 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     /// </summary>
     internal IEnumerable<string> RecordIdsOfDocument(string entityFolder, byte[] payload)
     {
+        // An entity's folder, or a folder of the old layout.
         var descriptor = _modelDescriptor.Entities.FirstOrDefault(candidate => string.Equals(
-            JsonColdStoreNameEncoder.EncodePathSegment(candidate.EntityName),
-            entityFolder,
-            StringComparison.Ordinal));
+                JsonColdStoreNameEncoder.EncodePathSegment(candidate.EntityName),
+                entityFolder,
+                StringComparison.Ordinal))
+            ?? _modelDescriptor.Entities.FirstOrDefault(candidate => string.Equals(
+                JsonColdStoreLegacyRecordStore.GetLegacyEntityDirectoryName(candidate),
+                entityFolder,
+                StringComparison.Ordinal));
         if (descriptor is null)
             return [];
 
@@ -1433,7 +1438,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             var (found, _) = await FindRecordIdAsync(descriptor, keyValues, cancellationToken);
             if (found is not null && currentRecordIds.Contains(found))
             {
-                _session.LegacyRecords.DeleteRecordIfExists(descriptor, legacyRecord.RecordId);
+                await RemoveImportedAsync(descriptor, legacyRecord.RecordId, cancellationToken);
                 continue;
             }
 
@@ -1445,7 +1450,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 cancellationToken,
                 legacyRecord.Payload);
             currentRecordIds.Add(await ResolveRecordIdAsync(descriptor, keyValues, cancellationToken));
-            _session.LegacyRecords.DeleteRecordIfExists(descriptor, legacyRecord.RecordId);
+            await RemoveImportedAsync(descriptor, legacyRecord.RecordId, cancellationToken);
             imported++;
         }
 
@@ -1495,8 +1500,33 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             imported++;
         }
 
-        _session.LegacyRecords.DeleteSharedRowsIfExists(descriptor);
+        if (JsonColdStoreHeads.Applies(_session.Options))
+        {
+            _session.LegacyRecords.StageDeleteSharedRows(_batch, descriptor);
+            await CommitIfStandaloneAsync(cancellationToken);
+        }
+        else
+        {
+            _session.LegacyRecords.DeleteSharedRowsIfExists(descriptor);
+        }
+
         return imported;
+    }
+
+    // Where the old-layout files are listed, the file and its line go in one save.
+    private async Task RemoveImportedAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        CancellationToken cancellationToken)
+    {
+        if (!JsonColdStoreHeads.Applies(_session.Options))
+        {
+            _session.LegacyRecords.DeleteRecordIfExists(descriptor, recordId);
+            return;
+        }
+
+        _session.LegacyRecords.StageDelete(_batch, descriptor, recordId);
+        await CommitIfStandaloneAsync(cancellationToken);
     }
 
     private static void AddEntityToIndexBuckets(
@@ -2002,9 +2032,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     }
 
     private void StageLegacyRecordDelete(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
-        _session.Records.StageDeleteIfExists(
-            _batch,
-            _session.LegacyRecords.GetExistingRecordPath(descriptor, recordId));
+        _session.LegacyRecords.StageDelete(_batch, descriptor, recordId);
 
     internal Task LoadModelStateAsync(CancellationToken cancellationToken = default) =>
         EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);

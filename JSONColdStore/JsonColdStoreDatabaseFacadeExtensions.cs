@@ -302,6 +302,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
         var repairOptions = storeOptions with
         {
+            TakesFilesAsTheyAre = takeFilesAsTheyAre,
             Integrity = storeOptions.Integrity with
             {
                 // Repair checks the checksums itself; the index rebuild after it must read records that carry none.
@@ -337,6 +338,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                 session.Options,
                 session.Metadata.Policy.EncryptionEnabled,
                 entityStore.RecordIdsOfDocument,
+                JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(entityStore.ModelDescriptor),
                 cancellationToken)
             : null;
         await JsonColdStoreKeyGeneration.CreateMissingCountersAsync(

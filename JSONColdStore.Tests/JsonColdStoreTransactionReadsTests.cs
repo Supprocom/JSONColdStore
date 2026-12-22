@@ -324,6 +324,13 @@ public sealed class JsonColdStoreTransactionReadsTests
             File.WriteAllBytes(Path.Combine(directory, "Item", id + ".json"), encrypted ? legacy.Encrypt(bytes) : bytes);
         }
 
+        // A converted store has its old-layout files listed: these are put there by hand.
+        if (encrypted)
+        {
+            await using var take = new Db(directory, encrypted);
+            await take.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
+        }
+
         return directory;
     }
 

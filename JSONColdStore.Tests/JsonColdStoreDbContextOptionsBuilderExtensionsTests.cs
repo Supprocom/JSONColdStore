@@ -631,7 +631,11 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         var verification = await context.Database.VerifyJsonColdStoreAsync();
 
         Assert.False(File.Exists(rowsPath));
-        Assert.True(File.Exists(CurrentRecordPath(directory, sharedDescriptor.EntityName, sharedRecordId)));
+        var folder = JsonColdStoreNameEncoder.EncodePathSegment(sharedDescriptor.EntityName);
+        var names = JsonColdStoreEncryptExistingStoreTests.NamesOf(
+            new JsonColdStoreOptionsBuilder(directory).UseEncryptionKey(key).Build(), folder);
+        Assert.True(File.Exists(Path.Combine(
+            directory, "entities", folder, "records", names.Name(sharedRecordId) + ".jcs")));
         Assert.Equal(3, verification.VerifiedRecords);
         Assert.Equal(0, verification.VerifiedLegacyRecords);
     }

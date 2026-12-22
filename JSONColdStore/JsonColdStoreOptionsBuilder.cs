@@ -42,7 +42,7 @@ public sealed class JsonColdStoreOptionsBuilder
     public JsonColdStoreOptionsBuilder UseMinimumFileFormat(int format)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(format, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(format, 3);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(format, 4);
         _minimumFileFormat = format;
         return this;
     }

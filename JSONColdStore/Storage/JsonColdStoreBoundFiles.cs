@@ -16,14 +16,18 @@ internal readonly record struct JsonColdStoreFilePath(string Value)
 
 /// <summary>
 /// What the store file says about the store's other files, shared by everything that reads and writes them.
-/// Format 2 binds a file to its store and its place; format 3 also writes down what was saved, in
-/// <c>hashes.json</c> and <c>_heads.json</c>. While a conversion is pending, older files are read too.
+/// From format 3 a file is bound to its store and its place, and what was saved is written down in
+/// <c>hashes.json</c>, <c>_old-hashes.json</c> and <c>_heads.json</c>. Formats 3 and 4 have the same files; 4 says
+/// that record ids and names may be ones that 0.1.x doesn't look up. While a conversion is pending, older files are
+/// read too.
 /// </summary>
 internal sealed class JsonColdStoreFileBinding
 {
-    internal const int BoundFormat = 2;
+    /// <summary>The lowest format with bound files: what 0.1.3.2 writes.</summary>
+    internal const int BoundFormat = 3;
 
-    internal const int CheckedFormat = 3;
+    /// <summary>The format this release writes.</summary>
+    internal const int CurrentFormat = 4;
 
     internal Guid StoreId { get; set; }
 
@@ -37,11 +41,8 @@ internal sealed class JsonColdStoreFileBinding
     /// <summary>Whether every file carries a keyed checksum.</summary>
     internal bool Keyed { get; set; }
 
-    /// <summary>Whether only bound files are accepted.</summary>
+    /// <summary>Whether only bound files are accepted, and records and documents are compared with what was saved.</summary>
     internal bool Strict => Format >= BoundFormat && !Pending;
-
-    /// <summary>Whether records and documents are compared with what was saved.</summary>
-    internal bool Checked => Format >= CheckedFormat && !Pending;
 
     internal void Take(JsonColdStoreStoreMetadata metadata)
     {
@@ -54,8 +55,9 @@ internal sealed class JsonColdStoreFileBinding
 }
 
 /// <summary>
-/// What the last saves wrote. <c>hashes.json</c> of an entity holds the SHA-256 of each record file, and
-/// <c>_heads.json</c> the SHA-256 of every <c>hashes.json</c>, index file and <c>_model.json</c>. A file that is
+/// What the last saves wrote. <c>hashes.json</c> of an entity holds the SHA-256 of each record file,
+/// <c>_old-hashes.json</c> of an old-layout folder that of each of its record files, and <c>_heads.json</c> the
+/// SHA-256 of each of those lists, of every index file and of <c>_model.json</c>. A file that is
 /// not what was saved, or a saved file that is missing, is an error. Only in a store whose files are bound.
 /// </summary>
 internal static class JsonColdStoreHeads
@@ -71,7 +73,7 @@ internal static class JsonColdStoreHeads
     private static readonly ConcurrentDictionary<(string Store, string Entity), (long Commits, Dictionary<string, string> Hashes)>
         Kept = new();
 
-    internal static bool Applies(JsonColdStoreOptions options) => options.Files is { Checked: true };
+    internal static bool Applies(JsonColdStoreOptions options) => options.Files is { Strict: true };
 
     /// <summary>
     /// Puts the new heads into a save, so they change in the same step as the files. A batch that already holds
@@ -133,7 +135,7 @@ internal static class JsonColdStoreHeads
             var kind = segments[^1] switch
             {
                 "_model.json" => "model catalog",
-                "hashes.json" => "hash",
+                "hashes.json" or JsonColdStoreOldLayout.FileName => "hash",
                 _ => "index",
             };
             JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, options, kind, path);
@@ -146,16 +148,27 @@ internal static class JsonColdStoreHeads
     /// The record hashes of an entity. They are kept for the commit they were read at; with
     /// <paramref name="reload"/>, as after a file that doesn't agree with them, they are read again.
     /// </summary>
-    internal static Dictionary<string, string> RecordHashes(JsonColdStoreOptions options, string entitySegment, bool reload)
+    internal static Dictionary<string, string> RecordHashes(JsonColdStoreOptions options, string entitySegment, bool reload) =>
+        KeptHashes(options, entitySegment, ["entities", entitySegment, "hashes.json"], reload);
+
+    /// <summary>The same for the record files of an old-layout folder, as its <c>_old-hashes.json</c> lists them.</summary>
+    internal static Dictionary<string, string> OldLayoutHashes(JsonColdStoreOptions options, string folder, bool reload) =>
+        KeptHashes(options, folder + "/" + JsonColdStoreOldLayout.FileName, JsonColdStoreOldLayout.Segments(folder), reload);
+
+    private static Dictionary<string, string> KeptHashes(
+        JsonColdStoreOptions options,
+        string name,
+        string[] segments,
+        bool reload)
     {
-        var key = (options.DatabaseDirectory, entitySegment);
+        var key = (options.DatabaseDirectory, name);
         // Nothing is kept of a read made while a save was being applied.
         var pending = JsonColdStoreCommitSequence.HasPendingManifest(options);
         var commits = JsonColdStoreCommitSequence.ReadCount(options);
         if (!reload && !pending && Kept.TryGetValue(key, out var kept) && kept.Commits == commits)
             return kept.Hashes;
 
-        var hashes = ReadRecordHashes(options, entitySegment);
+        var hashes = ReadList(options, segments);
         if (!pending
             && !JsonColdStoreCommitSequence.HasPendingManifest(options)
             && JsonColdStoreCommitSequence.ReadCount(options) == commits)
@@ -167,9 +180,11 @@ internal static class JsonColdStoreHeads
     }
 
     /// <summary>The record hashes of an entity as <c>hashes.json</c> has them, checked against the heads.</summary>
-    internal static Dictionary<string, string> ReadRecordHashes(JsonColdStoreOptions options, string entitySegment)
+    internal static Dictionary<string, string> ReadRecordHashes(JsonColdStoreOptions options, string entitySegment) =>
+        ReadList(options, ["entities", entitySegment, "hashes.json"]);
+
+    private static Dictionary<string, string> ReadList(JsonColdStoreOptions options, string[] segments)
     {
-        string[] segments = ["entities", entitySegment, "hashes.json"];
         var bytes = ReadChecked(options, segments);
         return bytes is null
             ? new Dictionary<string, string>(StringComparer.Ordinal)
@@ -193,14 +208,15 @@ internal static class JsonColdStoreHeads
                 + "to keep the files as they are now. Nothing was changed.");
 
     /// <summary>
-    /// Writes <c>hashes.json</c> and the heads from the files as they are, in one save: at the end of a
-    /// conversion and in a repair that was asked to take the files as they are. A record whose long name neither
-    /// <c>hashes.json</c> nor <paramref name="findIds"/> names stops it: it would drop out of the list.
+    /// Writes <c>hashes.json</c>, the lists of the old-layout folders and the heads from the files as they are, in
+    /// one save: at the end of a conversion and in a repair that was asked to take the files as they are. A record
+    /// whose long name neither its list nor <paramref name="findIds"/> names stops it: it would drop out of the list.
     /// </summary>
     internal static async Task RebuildAsync(
         JsonColdStoreOptions options,
         bool protectManifests,
         CancellationToken cancellationToken,
+        IReadOnlyCollection<string>? oldFolders,
         Func<string, byte[], IEnumerable<string>>? findIds = null)
     {
         var batch = new JsonColdStoreJournalBatch();
@@ -220,10 +236,7 @@ internal static class JsonColdStoreHeads
             }
 
             string[] hashesPath = ["entities", segment, "hashes.json"];
-            var content = JsonColdStorePayloadCodec.Encode(
-                JsonSerializer.SerializeToUtf8Bytes(hashes, DocumentJsonOptions),
-                options,
-                JsonColdStoreFilePath.Of(hashesPath));
+            var content = EncodeList(options, hashesPath, hashes);
             batch.Stage(hashesPath, content);
             Set(heads, hashesPath, content);
 
@@ -231,8 +244,41 @@ internal static class JsonColdStoreHeads
                 Set(heads, ["entities", segment, "indexes", Path.GetFileName(index)], ReadIfExists(index));
         }
 
+        foreach (var folder in oldFolders ?? [])
+        {
+            var names = JsonColdStoreRecordNames.ForOldLayout(options, folder);
+            var hashes = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (recordId, file) in JsonColdStoreOldLayout.Files(options, folder, names, findIds))
+            {
+                // Without an id, or a second file of one record.
+                if (recordId is null || !hashes.TryAdd(recordId, Hash(ReadIfExists(file))!))
+                    unnamed.Add(file);
+            }
+
+            var listPath = JsonColdStoreOldLayout.Segments(folder);
+            if (hashes.Count > 0)
+            {
+                var content = EncodeList(options, listPath, hashes);
+                batch.Stage(listPath, content);
+                Set(heads, listPath, content);
+            }
+            else if (JsonColdStoreFileSystem.FileExists(
+                JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, listPath)))
+            {
+                batch.Delete(listPath);
+            }
+        }
+
         if (unnamed.Count > 0)
             throw CantBeTaken(unnamed);
+
+        // A list of a folder the model doesn't know stays as it is.
+        foreach (var folder in JsonColdStoreOldLayout.ListedFolders(options))
+        {
+            var listPath = JsonColdStoreOldLayout.Segments(folder);
+            if (!batch.TryGet(listPath, out _))
+                Set(heads, listPath, ReadIfExists(JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, listPath)));
+        }
 
         Set(heads, ["_model.json"], ReadIfExists(ModelPath(options)));
         Set(heads, JsonColdStoreCounters.Segments, ReadIfExists(CountersPath(options)));
@@ -248,6 +294,7 @@ internal static class JsonColdStoreHeads
         JsonColdStoreOptions options,
         bool protectManifests,
         Func<string, byte[], IEnumerable<string>> findIds,
+        IReadOnlyCollection<string> oldFolders,
         CancellationToken cancellationToken)
     {
         var verify = options with
@@ -267,14 +314,22 @@ internal static class JsonColdStoreHeads
                 .Where(file => !CanBeRead(verify, file) || RecordId(verify, names, file, findIds) is null));
         }
 
+        foreach (var folder in oldFolders)
+        {
+            var names = JsonColdStoreRecordNames.ForOldLayout(options, folder);
+            unreadable.AddRange(JsonColdStoreOldLayout.Files(verify, folder, names, findIds)
+                .Where(found => found.RecordId is null || !JsonColdStoreOldLayout.CanBeRead(verify, found.Path))
+                .Select(found => found.Path));
+        }
+
         var model = ModelPath(options);
         if (JsonColdStoreFileSystem.FileExists(model) && !CanBeRead(verify, model))
             unreadable.Add(model);
         if (unreadable.Count > 0)
             throw CantBeTaken(unreadable);
 
-        var taken = Compare(options, findIds);
-        await RebuildAsync(options, protectManifests, cancellationToken, findIds).ConfigureAwait(false);
+        var taken = Compare(options, findIds, oldFolders);
+        await RebuildAsync(options, protectManifests, cancellationToken, oldFolders, findIds).ConfigureAwait(false);
         return taken;
     }
 
@@ -342,7 +397,8 @@ internal static class JsonColdStoreHeads
     // it is named and what it listed can't be compared.
     private static JsonColdStoreTakenFiles Compare(
         JsonColdStoreOptions options,
-        Func<string, byte[], IEnumerable<string>> findIds)
+        Func<string, byte[], IEnumerable<string>> findIds,
+        IReadOnlyCollection<string> oldFolders)
     {
         var taken = new JsonColdStoreTakenFiles([], [], []);
         var root = options.DatabaseDirectory;
@@ -404,6 +460,48 @@ internal static class JsonColdStoreHeads
                 entity,
                 "records",
                 names.Name(recordId) + JsonColdStoreRecordFiles.EnvelopeExtension)));
+        }
+
+        foreach (var folder in oldFolders.Union(JsonColdStoreOldLayout.ListedFolders(options), StringComparer.Ordinal).ToArray())
+        {
+            var listPath = JsonColdStoreOldLayout.Segments(folder);
+            var key = string.Join('/', listPath);
+            var saved = new Dictionary<string, string>(StringComparer.Ordinal);
+            try
+            {
+                var bytes = ReadIfExists(PathOf(key));
+                if (bytes is not null)
+                {
+                    documents.Add(key);
+                    saved = DecodeHashes(options, listPath, bytes);
+                }
+            }
+            catch (Exception exception) when (IsDamage(exception))
+            {
+                if (heads is null)
+                    taken.Changed.Add(PathOf(key));
+
+                continue;
+            }
+
+            // Only the folders the model knows are read as records.
+            if (!oldFolders.Contains(folder))
+                continue;
+
+            var names = JsonColdStoreRecordNames.ForOldLayout(options, folder);
+            foreach (var (recordId, file) in JsonColdStoreOldLayout.Files(options, folder, names, findIds))
+            {
+                if (recordId is null)
+                    continue;
+
+                if (!saved.Remove(recordId, out var expected))
+                    taken.Added.Add(file);
+                else if (!string.Equals(Hash(ReadIfExists(file)), expected, StringComparison.OrdinalIgnoreCase))
+                    taken.Changed.Add(file);
+            }
+
+            taken.Missing.AddRange(saved.Keys.Order(StringComparer.Ordinal)
+                .Select(recordId => JsonColdStoreOldLayout.PathOf(options, folder, names, recordId)));
         }
 
         if (JsonColdStoreFileSystem.FileExists(ModelPath(options)))
@@ -476,7 +574,17 @@ internal static class JsonColdStoreHeads
     private static string CountersPath(JsonColdStoreOptions options) =>
         JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, JsonColdStoreCounters.Segments);
 
-    private static Dictionary<string, string> DecodeHashes(JsonColdStoreOptions options, string[] segments, byte[] bytes)
+    /// <summary>The file bytes of a list of record hashes.</summary>
+    internal static byte[] EncodeList(
+        JsonColdStoreOptions options,
+        string[] segments,
+        SortedDictionary<string, string> hashes) =>
+        JsonColdStorePayloadCodec.Encode(
+            JsonSerializer.SerializeToUtf8Bytes(hashes, DocumentJsonOptions),
+            options,
+            JsonColdStoreFilePath.Of(segments));
+
+    internal static Dictionary<string, string> DecodeHashes(JsonColdStoreOptions options, string[] segments, byte[] bytes)
     {
         var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, options, JsonColdStoreFilePath.Of(segments));
         return new Dictionary<string, string>(
@@ -488,6 +596,7 @@ internal static class JsonColdStoreHeads
         (target.Count == 1 && target[0] == "_model.json")
         || target.SequenceEqual(JsonColdStoreCounters.Segments)
         || (target.Count == 3 && target[0] == "entities" && target[2] == "hashes.json")
+        || (target.Count == 2 && target[1] == JsonColdStoreOldLayout.FileName)
         || (target.Count == 4 && target[0] == "entities" && target[2] == "indexes");
 
     private static void Set(HeadsDocument document, IReadOnlyList<string> target, byte[]? content)

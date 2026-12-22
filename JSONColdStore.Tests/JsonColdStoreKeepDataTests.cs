@@ -641,7 +641,9 @@ public sealed class JsonColdStoreKeepDataTests
         Assert.False(File.Exists(Path.Combine(directory, "_store.json")));
         Assert.Equal(before, HashRecords(directory));
 
+        // The files are a converted store's: only a repair that takes them opens it again.
         await using var right = new Db(directory, "enc");
+        await right.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
         right.Items.Add(new Item { Id = "new2", Text = "n" });
         await right.SaveChangesAsync();
         Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(File.ReadAllBytes(Path.Combine(directory, "_store.json"))));
@@ -653,18 +655,30 @@ public sealed class JsonColdStoreKeepDataTests
     [Fact]
     public async Task AStoreThatZeroPointTwoPointZeroLeftWithAPlainStoreFileOpensWithTheRightKey()
     {
-        var directory = await SeedAsync("enc");
+        // That release's files: encrypted and not bound, named by their keys, and a plain store file that says
+        // nothing of encryption and has no file format.
+        var directory = await SeedAsync("plain");
+        foreach (var file in Directory.GetFiles(Path.Combine(directory, "entities"), "*", SearchOption.AllDirectories)
+            .Append(Path.Combine(directory, "_model.json")))
+        {
+            var bytes = File.ReadAllBytes(file);
+            var payload = JsonColdStorePayloadCodec.IsEnvelope(bytes)
+                ? JsonColdStorePayloadCodec.Decode(bytes, new JsonColdStoreOptionsBuilder(directory).Build(), default)
+                : bytes;
+            var target = Path.GetFileName(Path.GetDirectoryName(file)) == "records"
+                ? Path.ChangeExtension(file, ".jcs")
+                : file;
+            File.WriteAllBytes(target, JsonColdStorePayloadCodec.Encode(payload, EncOptions, default));
+            if (target != file)
+                File.Delete(file);
+        }
+
         var storeFile = Path.Combine(directory, "_store.json");
-        var json = System.Text.Encoding.UTF8.GetString(
-            JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(storeFile), EncOptions with { Encryption = EncOptions.Encryption! with { KeyId = null } }, JsonColdStoreFilePath.Of("_store.json")));
-        Assert.Contains("\"encryptionEnabled\": true", json);
-        // That release had no file format in the store file.
-        var written = System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject();
-        Assert.True(written.Remove("fileFormat"));
+        var written = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(storeFile))!.AsObject();
+        written.Remove("fileFormat");
         File.WriteAllText(
             storeFile,
-            written.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })
-                .Replace("\"encryptionEnabled\": true", "\"encryptionEnabled\": false"));
+            written.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
 
         await using var right = new Db(directory, "enc");
         for (var i = 0; i < 12; i++)
