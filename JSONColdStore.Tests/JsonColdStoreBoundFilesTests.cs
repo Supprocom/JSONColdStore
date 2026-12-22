@@ -548,7 +548,7 @@ public sealed class JsonColdStoreBoundFilesTests
         var node = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllBytesAsync(storeFile))!.AsObject();
         node["fileFormat"] = 5;
         await File.WriteAllTextAsync(storeFile, node.ToJsonString());
-        var orphan = Path.Combine(store.Directory, "entities", "left.json.tmp-1");
+        var orphan = Path.Combine(store.Directory, "entities", "left.json.tmp-0123456789abcdef0123456789abcdef");
         await File.WriteAllTextAsync(orphan, "{}");
 
         await using var context = new StoreContext(store.Directory, Configure(Plain, key: null));
