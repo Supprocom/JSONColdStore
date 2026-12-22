@@ -20,7 +20,8 @@ internal static class JsonColdStoreWarnings
         EventId eventId,
         string message,
         string folder,
-        T1 first)
+        T1 first,
+        bool afterCommit = false)
     {
         ArgumentNullException.ThrowIfNull(logger);
 
@@ -30,6 +31,12 @@ internal static class JsonColdStoreWarnings
             LogLevel.Warning,
             eventId.Name!,
             level => LoggerMessage.Define<T1>(level, eventId, message));
+        if (afterCommit && IsSetToThrow(logger, eventId))
+        {
+            WriteToStandardErrorOnce(logger, eventId, folder, () => definition.GenerateMessage(first));
+            return;
+        }
+
         var heard = false;
         if (logger.ShouldLog(definition))
         {
@@ -54,7 +61,8 @@ internal static class JsonColdStoreWarnings
         string message,
         string folder,
         T1 first,
-        T2 second)
+        T2 second,
+        bool afterCommit = false)
     {
         ArgumentNullException.ThrowIfNull(logger);
 
@@ -64,6 +72,12 @@ internal static class JsonColdStoreWarnings
             LogLevel.Warning,
             eventId.Name!,
             level => LoggerMessage.Define<T1, T2>(level, eventId, message));
+        if (afterCommit && IsSetToThrow(logger, eventId))
+        {
+            WriteToStandardErrorOnce(logger, eventId, folder, () => definition.GenerateMessage(first, second));
+            return;
+        }
+
         var heard = false;
         if (logger.ShouldLog(definition))
         {
@@ -82,6 +96,12 @@ internal static class JsonColdStoreWarnings
             WriteToStandardErrorOnce(logger, eventId, folder, () => definition.GenerateMessage(first, second));
     }
 
+    // A message reported after a commit must not throw: the save counted. An app that made it throw, by event or by
+    // default, gets it like one that nobody hears.
+    private static bool IsSetToThrow(IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger, EventId eventId) =>
+        (logger.Options.WarningsConfiguration.GetBehavior(eventId) ?? logger.Options.WarningsConfiguration.DefaultBehavior)
+        == WarningBehavior.Throw;
+
     // Nobody listens, and the event wasn't ignored on purpose: the app would never see it.
     private static void WriteToStandardErrorOnce(
         IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger,
@@ -89,7 +109,9 @@ internal static class JsonColdStoreWarnings
         string folder,
         Func<string> text)
     {
-        if (logger.Options.WarningsConfiguration.GetBehavior(eventId) is null
+        var behavior = logger.Options.WarningsConfiguration.GetBehavior(eventId)
+            ?? logger.Options.WarningsConfiguration.DefaultBehavior;
+        if (behavior != WarningBehavior.Ignore
             && WrittenToStandardError.TryAdd("stderr|" + eventId.Id + "|" + folder, 0))
         {
             Console.Error.WriteLine("warn: " + eventId.Name + ": " + text());
