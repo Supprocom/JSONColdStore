@@ -144,12 +144,8 @@ public sealed class JsonColdStoreInheritanceTests
         var directory = seeded.Directory;
         using (var context = Open(directory, encrypted))
         {
-            Dog? dog = null;
             if (dogFirst)
-            {
-                dog = new Dog { Id = "t2", Name = "tom" };
-                context.Add(dog);
-            }
+                context.Add(new Dog { Id = "t2", Name = "tom" });
 
             context.Animals.Single(a => a.Id == "c").Name = "tim";
             if (!dogFirst)
