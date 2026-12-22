@@ -106,6 +106,39 @@ internal sealed class JsonColdStoreEntityRecordStore
         _session.LegacyRecords.StageDelete(_batch, descriptor, recordId);
     }
 
+    // The old layout's file of a record goes with the save that replaces or deletes the record.
+    private async Task DeleteOldFileOfKeyAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        CancellationToken cancellationToken)
+    {
+        if (!await OldFileHoldsAnotherKeyAsync(descriptor, recordId, cancellationToken))
+            DeleteLegacyRecord(descriptor, recordId);
+    }
+
+    // A file of the old layout goes with the record of its key: one under the same name that holds another key
+    // is a record of its own. A file that can't be read as a record goes, as before.
+    private async Task<bool> OldFileHoldsAnotherKeyAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        CancellationToken cancellationToken)
+    {
+        if (descriptor.IsSharedType || !_session.LegacyRecords.RecordExists(descriptor, recordId))
+            return false;
+
+        try
+        {
+            var payload = await _session.LegacyRecords.ReadRecordAsync(descriptor, recordId, cancellationToken);
+            return DeserializeEntity(payload, descriptor) is { } entity
+                && !string.Equals(descriptor.CreateRecordIdFromEntity(entity), recordId, StringComparison.Ordinal);
+        }
+        catch (Exception exception) when (exception is JsonException or InvalidDataException
+            or InvalidOperationException or NotSupportedException or FormatException)
+        {
+            return false;
+        }
+    }
+
     internal async Task WriteEntityAsync<TEntity>(
         TEntity entity,
         CancellationToken cancellationToken = default)
@@ -182,7 +215,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         await WriteRecordAsync(descriptor, recordId, payload, cancellationToken);
 
         await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry, cancellationToken);
-        DeleteLegacyRecord(descriptor, recordId);
+        await DeleteOldFileOfKeyAsync(descriptor, recordId, cancellationToken);
     }
 
     internal async Task WriteEntityAsync(
@@ -207,7 +240,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             write.RecordId,
             write.IndexValues,
             cancellationToken);
-        DeleteLegacyRecord(write.Descriptor, write.RecordId);
+        await DeleteOldFileOfKeyAsync(write.Descriptor, write.RecordId, cancellationToken);
     }
 
     internal async Task ValidateUniqueIndexesAsync(
@@ -673,13 +706,6 @@ internal sealed class JsonColdStoreEntityRecordStore
         foreach (var legacyRecord in legacyRecords)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (currentRecordIds.Contains(legacyRecord.RecordId))
-            {
-                DeleteLegacyRecord(descriptor, legacyRecord.RecordId);
-                await CommitAsync(cancellationToken);
-                continue;
-            }
-
             var entity = DeserializeEntity(legacyRecord.Payload, descriptor);
             if (entity is null)
                 throw new InvalidDataException(
@@ -1162,7 +1188,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         await DeleteRecordAsync(descriptor, recordId, cancellationToken);
 
         await RemoveIndexesAsync(descriptor, recordId, cancellationToken);
-        DeleteLegacyRecord(descriptor, recordId);
+        await DeleteOldFileOfKeyAsync(descriptor, recordId, cancellationToken);
     }
 
     internal async Task DeleteEntityAsync(
@@ -1175,7 +1201,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         await DeleteRecordAsync(delete.Descriptor, delete.RecordId, cancellationToken);
 
         await RemoveIndexesAsync(delete.Descriptor, delete.RecordId, cancellationToken);
-        DeleteLegacyRecord(delete.Descriptor, delete.RecordId);
+        await DeleteOldFileOfKeyAsync(delete.Descriptor, delete.RecordId, cancellationToken);
     }
 
     private async Task EnsureModelCatalogAsync(
