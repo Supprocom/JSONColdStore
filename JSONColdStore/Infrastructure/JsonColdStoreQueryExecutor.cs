@@ -269,12 +269,13 @@ internal static class JsonColdStoreQueryExecutor
         CancellationToken cancellationToken)
         where TEntity : class
     {
-        await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context.Model);
+        await using var session = await JsonColdStoreOldIndexes.OpenReaderAsync(
                 options,
-                acquireWriterLock: false,
+                modelDescriptor,
+                queryContext.Context,
                 cancellationToken)
             .ConfigureAwait(false);
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context.Model);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
         var candidates = await ReadCandidatesAsync<TEntity>(

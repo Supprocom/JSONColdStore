@@ -282,6 +282,44 @@ internal sealed class JsonColdStoreRecordStore
         }
     }
 
+    /// <summary>
+    /// Like <see cref="ReadAllNamedRecordsAsync"/>, but a record file that can't be read or decoded is passed to
+    /// <paramref name="onUnreadable"/> with its path and skipped.
+    /// </summary>
+    internal async IAsyncEnumerable<JsonColdStoreRecord> ReadAllNamedRecordsSkippingUnreadableAsync(
+        string entityName,
+        Action<string, Exception> onUnreadable,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var recordsDirectory = JsonColdStorePathValidator.GetSafeChildPath(
+            _options.DatabaseDirectory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(entityName),
+            "records");
+
+        if (!CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory))
+            yield break;
+
+        foreach (var recordPath in JsonColdStoreRecordFiles.Enumerate(recordsDirectory))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            JsonColdStoreRecord record;
+            try
+            {
+                var recordId = DecodeCurrentRecordId(recordPath);
+                var payload = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, recordPath, cancellationToken);
+                record = DecodeRecordFile(recordId, recordPath, payload, _options);
+            }
+            catch (Exception exception) when (exception is InvalidDataException or System.Text.Json.JsonException)
+            {
+                onUnreadable(recordPath, exception);
+                continue;
+            }
+
+            yield return record;
+        }
+    }
+
     private static bool CurrentRecordsDirectoryExistsAndIsSafe(string recordsDirectory)
     {
         if (!Directory.Exists(recordsDirectory))

@@ -30,7 +30,10 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
 
     internal JsonColdStoreOptions Options { get; }
 
-    internal JsonColdStoreStoreMetadata Metadata { get; }
+    internal JsonColdStoreStoreMetadata Metadata { get; set; }
+
+    /// <summary>EF's logger of the caller that opened the session, for warnings made deep inside; null when it has none.</summary>
+    internal Microsoft.EntityFrameworkCore.Diagnostics.IDiagnosticsLogger<Microsoft.EntityFrameworkCore.DbLoggerCategory.Infrastructure>? Logger { get; set; }
 
     internal JsonColdStoreRecoveryResult RecoveryResult { get; }
 
