@@ -409,7 +409,7 @@ public sealed class JsonColdStoreStorageSafetyTests
         {
             modelBuilder.Entity<Account>().HasIndex(account => account.Email).IsUnique();
             modelBuilder.Entity<Pair>().HasKey(pair => new { pair.A, pair.B });
-            modelBuilder.Entity<Appointment>();
+            modelBuilder.Entity<Appointment>().Property(appointment => appointment.Id).ValueGeneratedNever();
         }
     }
 
