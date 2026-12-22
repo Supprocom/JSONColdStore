@@ -342,4 +342,24 @@ public sealed class JsonColdStoreMissingIndexFileTests
 
         Assert.Equal(SixTagged + ",i9", AllIds(file));
     }
+
+    [Fact]
+    public async Task RecordsOnlyInTheOldLayoutAreInTheBuiltIndexToo()
+    {
+        var directory = await SeedAsync();
+        var file = IndexFile(directory, typeof(Fresh), "Name");
+        var legacy = Path.Combine(directory, nameof(Fresh));
+        Directory.CreateDirectory(legacy);
+        await File.WriteAllTextAsync(
+            Path.Combine(legacy, "f9.json"),
+            JsonSerializer.Serialize(new Fresh { Id = "f9", Name = "n" }));
+
+        await using (var db = new Db(directory))
+        {
+            db.Fresh.Add(new Fresh { Id = "f1", Name = "n" });
+            await db.SaveChangesAsync();
+        }
+
+        Assert.Equal("f1,f9", AllIds(file));
+    }
 }

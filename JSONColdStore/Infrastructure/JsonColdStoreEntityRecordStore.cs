@@ -1163,7 +1163,9 @@ internal sealed class JsonColdStoreEntityRecordStore
         var missing = descriptor.Indexes
             .Where(index => !_indexStore.DocumentExists(descriptor.EntityName, index.StorageName))
             .ToArray();
-        if (missing.Length > 0 && _session.Records.EntityHasRecords(descriptor.EntityName))
+        if (missing.Length > 0
+            && (_session.Records.EntityHasRecords(descriptor.EntityName)
+                || _session.LegacyRecords.EntityHasRecords(descriptor)))
             await BuildIndexesAsync(descriptor, missing, enforceUnique: true, cancellationToken);
     }
 
