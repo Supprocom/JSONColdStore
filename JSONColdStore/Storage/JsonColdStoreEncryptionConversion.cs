@@ -768,18 +768,22 @@ internal sealed class JsonColdStoreEncryptionConversion
             if (!_legacyFolders.Contains(name) && (name.StartsWith('_') || name.StartsWith('.')))
                 continue;
 
-            if (IsLink(directory))
-                continue;
-
             // Only the folders the old-layout reader reads for this model are ours; any other folder
             // (a project's Properties or obj folder, a type that left the model) is not touched, only named.
             if (!_legacyFolders.Contains(name))
             {
-                if (Directory.EnumerateFiles(directory, "*.json").Any(JsonColdStoreOldLayout.IsNotTheList))
+                if (!IsLink(directory)
+                    && Directory.EnumerateFiles(directory, "*.json").Any(JsonColdStoreOldLayout.IsNotTheList))
+                {
                     _notEncrypted.Add(name);
+                }
 
                 continue;
             }
+
+            // Passed over, its records would stay plain.
+            if (JsonColdStoreFileSystem.IsReparsePoint(directory))
+                throw JsonColdStoreLegacyRecordStore.LinkedFolder(_options.DatabaseDirectory, directory);
 
             foreach (var child in Directory.EnumerateDirectories(directory).Order(StringComparer.Ordinal).ToArray())
             {

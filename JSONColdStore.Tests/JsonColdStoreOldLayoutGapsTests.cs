@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using JSONColdStore.Infrastructure;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 
@@ -103,6 +104,70 @@ public sealed class JsonColdStoreOldLayoutGapsTests
         Assert.Equal("a", Assert.Single(found).Id);
     }
 
+    [Fact]
+    public async Task ALinkedOldEntityFolderIsAnErrorAndDiagnosticsStillReport()
+    {
+        var directory = NewDirectory();
+        LinkToOutside(directory, ["Item"], "a.json", """{"Id":"a","Tag":"t"}""");
+        await using var context = new GapsContext(directory);
+
+        var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
+            () => context.Database.ScanJsonColdStoreAsync<Item>());
+
+        AssertNamesTheFolder(exception, "Item", directory);
+        var diagnostics = await context.Database.GetJsonColdStoreDiagnosticsAsync();
+        Assert.Equal(0, diagnostics.LegacyRecordFileCount);
+    }
+
+    [Fact]
+    public async Task ALinkedOldSharedRowsFolderIsAnError()
+    {
+        var directory = NewDirectory();
+        LinkToOutside(directory, ["Links"], "_rows.json", """[{"Id":"a"}]""");
+        await using var context = new GapsContext(directory);
+        var descriptor = JsonColdStoreModelDescriptor.Create(context).Entities.Single(entity => entity.IsSharedType);
+        var legacy = new JsonColdStoreLegacyRecordStore(new JsonColdStoreOptionsBuilder(directory).Build());
+
+        AssertNamesTheFolder(
+            Assert.Throws<JsonColdStoreUnsafePathException>(() => legacy.HasAnyRecordFile(descriptor)),
+            "Links",
+            directory);
+        Assert.Throws<JsonColdStoreUnsafePathException>(() => legacy.SharedRowsDocumentExists(descriptor));
+    }
+
+    [Fact]
+    public async Task ALinkedOldKeyScopedIndexFolderIsAnError()
+    {
+        var directory = NewDirectory();
+        Write(directory, ["Item", "a.json"], """{"Id":"a","Tag":"t"}""");
+        LinkToOutside(directory, ["Item", "_index_Tag"], "other.json", "[]");
+        await using var context = new GapsContext(directory);
+
+        var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
+            () => context.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), "t"));
+
+        AssertNamesTheFolder(exception, "Item/_index_Tag", directory);
+    }
+
+    [Fact]
+    public async Task AddingAKeyStopsAtALinkedFolderOfATypeOfTheModel()
+    {
+        var directory = NewDirectory();
+        Write(directory, ["_Invoice", "a.json"], """{"Id":"a","Tag":"t"}""");
+        LinkToOutside(directory, ["Item"], "a.json", """{"Id":"a","Tag":"t"}""");
+        using var key = JsonColdStoreEncryptionKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var options = new JsonColdStoreOptionsBuilder(directory).UseFsyncOnWrite(false).UseEncryptionKey(key).Build();
+
+        var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(async () =>
+        {
+            await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+                options,
+                legacyFolders: ["Item", "_Invoice"]);
+        });
+
+        AssertNamesTheFolder(exception, "Item", directory);
+    }
+
     // ----- fixtures ----------------------------------------------------------------------------
 
     private static string NewDirectory() =>
@@ -114,6 +179,30 @@ public sealed class JsonColdStoreOldLayoutGapsTests
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, content);
         return path;
+    }
+
+    private static void LinkToOutside(string directory, string[] folder, string fileName, string content)
+    {
+        var outside = NewDirectory();
+        Write(outside, [fileName], content);
+        var link = Path.Combine([directory, .. folder]);
+        Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+        JsonColdStoreReparsePointTestHelper.CreateRequiredDirectoryLink(
+            link,
+            outside,
+            nameof(JsonColdStoreOldLayoutGapsTests));
+    }
+
+    private static void AssertNamesTheFolder(Exception exception, string folder, string directory)
+    {
+        Assert.Contains("'" + folder + "'", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("links aren't followed", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(directory, exception.Message, StringComparison.Ordinal);
+    }
+
+    public sealed class Link
+    {
+        public string Id { get; set; } = "";
     }
 
     public sealed class Item
@@ -152,6 +241,7 @@ public sealed class JsonColdStoreOldLayoutGapsTests
                 entity.HasIndex(item => item.Tag);
             });
             modelBuilder.Entity<_Invoice>().HasKey(invoice => invoice.Id);
+            modelBuilder.SharedTypeEntity<Link>("Links").HasKey(link => link.Id);
         }
     }
 }

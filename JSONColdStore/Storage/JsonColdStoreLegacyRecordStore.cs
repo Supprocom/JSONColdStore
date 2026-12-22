@@ -49,7 +49,10 @@ internal sealed class JsonColdStoreLegacyRecordStore
         ArgumentNullException.ThrowIfNull(descriptor);
         ThrowIfNotWhatIsListed(GetLegacyEntityDirectoryName(descriptor));
         if (descriptor.IsSharedType)
-            return JsonColdStoreFileSystem.FileExists(GetSharedRowsPath(descriptor));
+        {
+            return LegacyDirectoryExistsAndIsSafe(GetSharedRowsDirectory(descriptor))
+                && JsonColdStoreFileSystem.FileExists(GetSharedRowsPath(descriptor));
+        }
 
         var directory = GetEntityDirectory(descriptor);
         return LegacyDirectoryExistsAndIsSafe(directory)
@@ -753,14 +756,28 @@ internal sealed class JsonColdStoreLegacyRecordStore
             descriptor.EntityName,
             SharedRowsFileName);
 
-    private static bool LegacyDirectoryExistsAndIsSafe(string directory)
+    private bool LegacyDirectoryExistsAndIsSafe(string directory)
     {
-        // Not there, a file, or a link: false. A folder that can't be looked at is an error naming it,
-        // never "no old records here".
+        // Not there, or a file: false. A link is an error, since a result without what it leads to would be short
+        // with nobody knowing. A folder that can't be looked at is an error naming it, never "no old records here".
         var attributes = JsonColdStoreFileSystem.TryGetAttributes(directory);
-        return attributes is not null
-            && (attributes.Value & FileAttributes.Directory) != 0
-            && (attributes.Value & FileAttributes.ReparsePoint) == 0;
+        if (attributes is null)
+            return false;
+
+        if ((attributes.Value & FileAttributes.ReparsePoint) != 0)
+            throw LinkedFolder(_options.DatabaseDirectory, directory);
+
+        return (attributes.Value & FileAttributes.Directory) != 0;
+    }
+
+    /// <summary>The error for a folder of the old layout that is a link; it names the folder inside the store.</summary>
+    internal static JsonColdStoreUnsafePathException LinkedFolder(string databaseDirectory, string folder)
+    {
+        var name = Path.GetRelativePath(JsonColdStorePathValidator.GetSafeChildPath(databaseDirectory), folder)
+            .Replace(Path.DirectorySeparatorChar, '/');
+        return new JsonColdStoreUnsafePathException(
+            $"The folder '{name}' in the JSONColdStore store is a link, and links aren't followed. "
+            + "Put the folder itself there.");
     }
 
     private static void ThrowIfExistingLegacyDirectoryIsReparsePoint(
