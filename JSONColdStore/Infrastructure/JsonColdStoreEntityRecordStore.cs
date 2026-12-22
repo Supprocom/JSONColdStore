@@ -293,15 +293,31 @@ internal sealed class JsonColdStoreEntityRecordStore
     {
         ArgumentNullException.ThrowIfNull(descriptor);
 
+        object? found = null;
+        string? foundIn = null;
         foreach (var type in _modelDescriptor.TypesToRead(descriptor))
         {
             var entity = await ReadOwnEntityAsync(type, keyValue, cancellationToken).ConfigureAwait(false);
-            if (entity is not null)
-                return entity;
+            if (entity is null)
+                continue;
+
+            // Version 0.2.0 allowed one key under two types of a hierarchy. Never answer with one of them.
+            if (found is not null)
+                throw KeyInTwoTypes(descriptor.Key.CreateRecordIdFromValues(descriptor.Key.ToKeyValues(keyValue)), foundIn!, type.EntityName);
+
+            found = entity;
+            foundIn = type.EntityName;
         }
 
-        return null;
+        return found;
     }
+
+    internal static InvalidOperationException KeyInTwoTypes(string recordId, string firstType, string secondType) =>
+        new(
+            $"The key '{recordId}' is stored under two types of one hierarchy: '{firstType}' and '{secondType}' "
+            + $"(the files entities/{firstType}/records/{recordId} and entities/{secondType}/records/{recordId} in the store folder, "
+            + "names as the store writes them). Version 0.2.0 allowed this. Delete or move one of the two records "
+            + "(or query each type on its own), then call VerifyJsonColdStoreAsync.");
 
     private async Task<object?> ReadOwnEntityAsync(
         JsonColdStoreEntityDescriptor descriptor,
@@ -852,6 +868,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         var verifiedLegacyRecords = 0;
         var verifiedIndexes = 0;
 
+        var keyOwners = new Dictionary<string, string>(StringComparer.Ordinal);
+        var uniqueOwners = new Dictionary<string, (string Entity, string RecordId)>(StringComparer.Ordinal);
         foreach (var descriptor in _modelDescriptor.Entities)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -864,6 +882,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 cancellationToken))
             {
                 var entity = VerifyRecord(record, descriptor);
+                VerifyHierarchyOwnership(descriptor, record.RecordId, entity, keyOwners, uniqueOwners);
                 var verifiedRecord = new JsonColdStoreVerifiedEntityRecord(record.RecordId, entity);
                 currentRecords.Add(verifiedRecord);
                 indexRecords.Add(verifiedRecord);
@@ -893,6 +912,42 @@ internal sealed class JsonColdStoreEntityRecordStore
             verifiedRecords,
             verifiedLegacyRecords,
             verifiedIndexes);
+    }
+
+    // Over a hierarchy, one key and one value of a unique index belong to one record. A store of version
+    // 0.2.0 may hold the same key, or the same unique value, under two types of a hierarchy.
+    private static void VerifyHierarchyOwnership(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        object? entity,
+        Dictionary<string, string> keyOwners,
+        Dictionary<string, (string Entity, string RecordId)> uniqueOwners)
+    {
+        if (descriptor.HierarchyEntityNames.Count <= 1)
+            return;
+
+        var keyName = string.Join('\u001F', descriptor.HierarchyEntityNames[0], recordId);
+        if (keyOwners.TryGetValue(keyName, out var otherType) && !string.Equals(otherType, descriptor.EntityName, StringComparison.Ordinal))
+            throw new InvalidDataException(KeyInTwoTypes(recordId, otherType, descriptor.EntityName).Message);
+
+        keyOwners[keyName] = descriptor.EntityName;
+        if (entity is null)
+            return;
+
+        foreach (var index in descriptor.Indexes.Where(index => index.IsUnique))
+        {
+            var uniqueName = string.Join('\u001F', index.DeclaringEntityName, index.StorageName, index.CreateIndexKeyFromEntity(entity));
+            if (uniqueOwners.TryGetValue(uniqueName, out var other)
+                && !string.Equals(other.Entity, descriptor.EntityName, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException(
+                    $"The unique index '{index.StorageName}' holds one value for two records of one hierarchy: "
+                    + $"'{other.Entity}' record '{other.RecordId}' and '{descriptor.EntityName}' record '{recordId}'. "
+                    + "Version 0.2.0 allowed this. Change or delete one of the two records, then call VerifyJsonColdStoreAsync.");
+            }
+
+            uniqueOwners[uniqueName] = (descriptor.EntityName, recordId);
+        }
     }
 
     private async Task<int> VerifyIndexesAsync(
