@@ -27,6 +27,11 @@ public sealed class JsonColdStoreDeviceNameKeysTests
     [InlineData("con.txt")]
     [InlineData("prn")]
     [InlineData("aux")]
+    [InlineData("con ")]
+    [InlineData("con.")]
+    [InlineData("COM\u00B9")]
+    [InlineData("CONIN$")]
+    [InlineData("CONOUT$")]
     public async Task ADeviceNameKeyIsSavedFoundChangedRemovedAndReadByANewContext(string key)
     {
         var options = Options(Path.Combine(Path.GetTempPath(), "jcs-device-" + Guid.NewGuid().ToString("N")));
