@@ -13,14 +13,18 @@ public sealed class JsonColdStoreQuarantineNameTests
         var options = new JsonColdStoreOptionsBuilder(root).UseFsyncOnWrite(false).Build();
         var key = new string('k', 186);
 
-        await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
-        await session.Records.WriteRecordAsync("Entity", key, "{}"u8.ToArray());
-        var record = Assert.Single(Directory.GetFiles(Path.Combine(root, "entities"), "*", SearchOption.AllDirectories)
-            .Where(path => Path.GetFileName(Path.GetDirectoryName(path)) == "records"));
         var damaged = "{ damaged"u8.ToArray();
-        await File.WriteAllBytesAsync(record, damaged);
+        string record;
+        JsonColdStoreRecordRepairResult result;
+        await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(options))
+        {
+            await session.Records.WriteRecordAsync("Entity", key, "{}"u8.ToArray());
+            record = Assert.Single(Directory.GetFiles(Path.Combine(root, "entities"), "*", SearchOption.AllDirectories)
+                .Where(path => Path.GetFileName(Path.GetDirectoryName(path)) == "records"));
+            await File.WriteAllBytesAsync(record, damaged);
 
-        var result = await session.Records.RepairAllRecordsAsync();
+            result = await session.Records.RepairAllRecordsAsync();
+        }
 
         Assert.Equal(1, result.QuarantinedRecords);
         Assert.False(File.Exists(record));
@@ -32,5 +36,15 @@ public sealed class JsonColdStoreQuarantineNameTests
             Directory.GetFiles(Path.GetDirectoryName(note)!),
             path => path != note && Path.GetFileNameWithoutExtension(path) == Path.GetFileNameWithoutExtension(note));
         Assert.Equal(damaged, await File.ReadAllBytesAsync(kept));
+
+        // The first writer open with a key encrypts the store. The kept file is wrapped; the note stays readable.
+        var key32 = JsonColdStoreEncryptionKey.FromBytes(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray());
+        var encrypted = new JsonColdStoreOptionsBuilder(root).UseFsyncOnWrite(false).UseEncryptionKey(key32).Build();
+        await using (await JsonColdStoreDatabaseSession.OpenAsync(encrypted))
+        {
+        }
+
+        Assert.Equal(original, await File.ReadAllTextAsync(note));
+        Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(await File.ReadAllBytesAsync(kept)));
     }
 }

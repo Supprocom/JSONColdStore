@@ -317,6 +317,11 @@ internal sealed class JsonColdStoreEncryptionConversion
             IsLink).ToArray())
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // A quarantine note only holds a record's path, which the folder and file names show anyway; wrapped,
+            // nobody could read it.
+            if (Path.GetExtension(path) == JsonColdStoreRecordStore.QuarantineNoteExtension)
+                continue;
+
             var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
                 .ConfigureAwait(false);
             var replacement = transform(bytes);
