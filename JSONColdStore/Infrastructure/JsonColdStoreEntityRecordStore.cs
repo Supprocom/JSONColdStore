@@ -357,7 +357,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(descriptor);
 
         object? found = null;
-        string? foundIn = null;
+        JsonColdStoreEntityDescriptor? foundIn = null;
         foreach (var type in _modelDescriptor.TypesToRead(descriptor))
         {
             var entity = await ReadOwnEntityAsync(type, keyValue, cancellationToken).ConfigureAwait(false);
@@ -366,19 +366,30 @@ internal sealed partial class JsonColdStoreEntityRecordStore
 
             // Version 0.2.0 allowed one key under two types of a hierarchy. Never answer with one of them.
             if (found is not null)
-                throw KeyInTwoTypes(descriptor.Key.CreateRecordIdFromValues(descriptor.Key.ToKeyValues(keyValue)), foundIn!, type.EntityName);
+            {
+                var keyValues = descriptor.Key.ToKeyValues(keyValue);
+                var (firstId, _) = await FindRecordIdAsync(foundIn!, keyValues, cancellationToken).ConfigureAwait(false);
+                var (secondId, _) = await FindRecordIdAsync(type, keyValues, cancellationToken).ConfigureAwait(false);
+                throw KeyInTwoTypes(
+                    descriptor.Key.DescribeKey(keyValues),
+                    (foundIn!.EntityName, firstId!),
+                    (type.EntityName, secondId!));
+            }
 
             found = entity;
-            foundIn = type.EntityName;
+            foundIn = type;
         }
 
         return found;
     }
 
-    internal static InvalidOperationException KeyInTwoTypes(string recordId, string firstType, string secondType) =>
+    internal static InvalidOperationException KeyInTwoTypes(
+        string key,
+        (string Entity, string RecordId) first,
+        (string Entity, string RecordId) second) =>
         new(
-            $"The key '{recordId}' is stored under two types of one hierarchy: '{firstType}' and '{secondType}' "
-            + $"(the files entities/{firstType}/records/{recordId} and entities/{secondType}/records/{recordId} in the store folder, "
+            $"The key {key} is stored under two types of one hierarchy: '{first.Entity}' and '{second.Entity}' "
+            + $"(the files {RecordFile(first)} and {RecordFile(second)} in the store folder, "
             + "names as the store writes them). Version 0.2.0 allowed this. Delete or move one of the two records "
             + "(list both with AsNoTracking and no filter by the key, or query each type on its own), then call VerifyJsonColdStoreAsync.");
 
@@ -395,6 +406,10 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             new JsonColdStoreCatalog(_session.Options).CreateMetadataBytes(
                 _session.Metadata with { FormatVersion = JsonColdStoreCatalog.ExactNamesFormatVersion }));
     }
+
+    private static string RecordFile((string Entity, string RecordId) record) =>
+        $"entities/{JsonColdStoreNameEncoder.EncodePathSegment(record.Entity)}/records/"
+        + JsonColdStoreNameEncoder.EncodeRecordName(record.RecordId);
 
     // Whether the type itself (not a derived one) stores a record of this key, the saves of a transaction included.
     internal async Task<bool> IsStoredAsync(
@@ -690,7 +705,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     {
         var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
         var results = new List<TEntity>();
-        var foundIn = new Dictionary<string, string>(StringComparer.Ordinal);
+        var foundIn = new Dictionary<string, (string Entity, string RecordId)>(StringComparer.Ordinal);
         foreach (var type in _modelDescriptor.TypesToRead(descriptor))
         {
             foreach (var (recordId, entity) in await ReadOwnEntitiesByKeyNameAsync(type, mightMatch, cancellationToken)
@@ -699,9 +714,14 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 // One key under two types of a hierarchy is never answered with one of them (see ReadEntityAsync).
                 var identity = JsonColdStoreKeyNames.Identity(type, entity);
                 if (foundIn.TryGetValue(identity, out var first))
-                    throw KeyInTwoTypes(recordId, first, type.EntityName);
+                {
+                    throw KeyInTwoTypes(
+                        type.Key.DescribeKey(type.Key.GetKeyValues(entity)),
+                        first,
+                        (type.EntityName, recordId));
+                }
 
-                foundIn[identity] = type.EntityName;
+                foundIn[identity] = (type.EntityName, recordId);
                 results.Add((TEntity)entity);
             }
         }
@@ -1396,7 +1416,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         var verifiedIndexes = 0;
         var caseOnly = new List<string>();
 
-        var keyOwners = new Dictionary<string, string>(StringComparer.Ordinal);
+        var keyOwners = new Dictionary<string, (string Entity, string RecordId)>(StringComparer.Ordinal);
         var uniqueOwners = new Dictionary<string, (string Entity, string RecordId)>(StringComparer.Ordinal);
         foreach (var descriptor in _modelDescriptor.Entities)
         {
@@ -1463,7 +1483,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         JsonColdStoreEntityDescriptor descriptor,
         string recordId,
         object? entity,
-        Dictionary<string, string> keyOwners,
+        Dictionary<string, (string Entity, string RecordId)> keyOwners,
         Dictionary<string, (string Entity, string RecordId)> uniqueOwners)
     {
         if (descriptor.HierarchyEntityNames.Count <= 1)
@@ -1473,10 +1493,13 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             '\u001F',
             descriptor.HierarchyEntityNames[0],
             entity is null || !descriptor.Key.ReadsBackExactly() ? recordId : JsonColdStoreKeyNames.Identity(descriptor, entity));
-        if (keyOwners.TryGetValue(keyName, out var otherType) && !string.Equals(otherType, descriptor.EntityName, StringComparison.Ordinal))
-            throw new InvalidDataException(KeyInTwoTypes(recordId, otherType, descriptor.EntityName).Message);
+        if (keyOwners.TryGetValue(keyName, out var owner) && !string.Equals(owner.Entity, descriptor.EntityName, StringComparison.Ordinal))
+        {
+            var key = entity is null ? recordId : descriptor.Key.DescribeKey(descriptor.Key.GetKeyValues(entity));
+            throw new InvalidDataException(KeyInTwoTypes(key, owner, (descriptor.EntityName, recordId)).Message);
+        }
 
-        keyOwners[keyName] = descriptor.EntityName;
+        keyOwners[keyName] = (descriptor.EntityName, recordId);
         if (entity is null)
             return;
 

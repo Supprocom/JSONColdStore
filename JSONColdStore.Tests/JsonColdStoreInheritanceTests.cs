@@ -295,6 +295,30 @@ public sealed class JsonColdStoreInheritanceTests
         await repaired.Database.VerifyJsonColdStoreAsync();
     }
 
+    // A key too long for a file name of its text is stored under a name made of its hash.
+    [Theory, MemberData(nameof(Modes))]
+    public async Task TheMessageAboutAKeyUnderTwoTypesNamesTheFilesOfAnExactName(bool encrypted)
+    {
+        using var context = Seeded(encrypted);
+        var directory = context.Directory;
+        var key = new string('d', 300);
+        context.Add(new Dog { Id = key, Name = "long", Barks = 1 });
+        context.SaveChanges();
+        await WriteDirectAsync(context, directory, encrypted, new Cat { Id = key, Name = "other", Lives = 1 });
+
+        using var reader = Open(directory, encrypted);
+        var found = Assert.Throws<InvalidOperationException>(() => reader.Animals.Find(key));
+        using var verifier = Open(directory, encrypted);
+        var invalid = Assert.Throws<InvalidDataException>(() => verifier.Database.VerifyJsonColdStoreAsync().GetAwaiter().GetResult());
+        foreach (var message in new[] { found.Message, invalid.Message })
+        {
+            var files = System.Text.RegularExpressions.Regex.Matches(message, "entities/([^/ ]+)/records/(h_[a-z2-7]+)");
+            Assert.Equal(2, files.Count);
+            Assert.All(files, file => Assert.Single(System.IO.Directory.GetFiles(
+                Path.Combine(directory, "entities", file.Groups[1].Value, "records"), file.Groups[2].Value + ".*")));
+        }
+    }
+
     // A tracking query keeps one record per key: it would show one of the two twice and leave the other out.
     [Theory, MemberData(nameof(Modes))]
     public async Task ATrackingQueryOverAKeyStoredUnderTwoTypesStopsAndNamesBoth(bool encrypted)

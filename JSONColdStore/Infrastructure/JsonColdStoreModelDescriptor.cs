@@ -963,19 +963,13 @@ internal sealed record JsonColdStoreSkipCollectionNavigationDescriptor(
                 : keyValues;
     }
 
-    internal bool JoinEntityMatchesSource(
-        JsonColdStoreEntityDescriptor joinDescriptor,
-        object joinEntity,
-        IReadOnlyList<object?> sourceKeyValues,
-        IEqualityComparer<IReadOnlyList<object?>> sameSourceKey)
+    // The source key a join record holds; null when a part of it is missing.
+    internal object?[]? CreateJoinSourceKeyValues(JsonColdStoreEntityDescriptor joinDescriptor, object joinEntity)
     {
-        if (JoinSourceForeignKeyPropertyNames.Count != sourceKeyValues.Count)
-            return false;
-
-        var joinValues = JoinSourceForeignKeyPropertyNames
+        var values = JoinSourceForeignKeyPropertyNames
             .Select(propertyName => joinDescriptor.FindProperty(propertyName).GetValue(joinEntity))
             .ToArray();
-        return joinValues.All(value => value is not null) && sameSourceKey.Equals(joinValues, sourceKeyValues);
+        return values.Any(value => value is null) ? null : values;
     }
 
     internal void SetCollection(object entity, IReadOnlyList<object> values)

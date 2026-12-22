@@ -458,7 +458,9 @@ internal static class JsonColdStoreQueryExecutor
                 if (holding.Count >= 2)
                 {
                     throw JsonColdStoreEntityRecordStore.KeyInTwoTypes(
-                        descriptor.CreateRecordIdFromEntity(entity), holding[0].Type.EntityName, holding[1].Type.EntityName);
+                        descriptor.Key.DescribeKey(descriptor.Key.GetKeyValues(entity)),
+                        (holding[0].Type.EntityName, holding[0].RecordId),
+                        (holding[1].Type.EntityName, holding[1].RecordId));
                 }
             }
 
@@ -1369,6 +1371,17 @@ internal static class JsonColdStoreQueryExecutor
         var sameSourceKey = JsonColdStoreKeyNames.Grouping(sourceDescriptor.Key);
         var sameTargetKey = JsonColdStoreKeyNames.Grouping(targetDescriptor.Key);
         var targetEntitiesByKey = new Dictionary<IReadOnlyList<object?>, object>(sameTargetKey);
+        // The join records of each source key, read through once.
+        var joinsBySource = new Dictionary<IReadOnlyList<object?>, List<object>>(sameSourceKey);
+        foreach (var joinEntity in joinEntities)
+        {
+            if (navigation.CreateJoinSourceKeyValues(joinDescriptor, joinEntity) is not { } joinSourceKey)
+                continue;
+            if (!joinsBySource.TryGetValue(joinSourceKey, out var joins))
+                joinsBySource[joinSourceKey] = joins = [];
+            joins.Add(joinEntity);
+        }
+
         foreach (var sourceEntity in sourceEntities)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1376,12 +1389,9 @@ internal static class JsonColdStoreQueryExecutor
             var sourceRelatedEntities = new List<object>();
             var seenTargetKeys = new HashSet<IReadOnlyList<object?>>(sameTargetKey);
 
-            foreach (var joinEntity in joinEntities)
+            foreach (var joinEntity in joinsBySource.GetValueOrDefault(sourceKeyValues) ?? [])
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!navigation.JoinEntityMatchesSource(joinDescriptor, joinEntity, sourceKeyValues, sameSourceKey))
-                    continue;
-
                 var targetKeyValue = navigation.CreateTargetKeyValue(joinDescriptor, joinEntity);
                 if (targetKeyValue is null)
                     continue;
