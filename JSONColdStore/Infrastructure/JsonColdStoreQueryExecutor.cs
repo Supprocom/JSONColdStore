@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
 
 namespace JSONColdStore.Infrastructure;
@@ -1199,6 +1200,7 @@ internal static class JsonColdStoreQueryExecutor
 
         var body = new QueryParameterBindingVisitor(queryContext).Visit(expression.Body)
             ?? throw Unsupported("The LINQ expression body is not supported.");
+        body = RewriteComparisons(queryContext, body);
         if (body.Type != typeof(TResult))
             body = Expression.Convert(body, typeof(TResult));
 
@@ -1207,6 +1209,11 @@ internal static class JsonColdStoreQueryExecutor
             (ParameterExpression)expression.Parameters[0]);
         return lambda.Compile();
     }
+
+    internal static Expression RewriteComparisons(QueryContext queryContext, Expression expression) =>
+        JsonColdStoreOwnTypeComparison.Rewrite(
+            JsonColdStoreByteArrayComparison.Rewrite(expression),
+            queryContext.Context.Model);
 
     private static Action<TEntity> CreateUpdateAssignment<TEntity>(
         QueryContext queryContext,
@@ -1334,21 +1341,47 @@ internal static class JsonColdStoreQueryExecutor
         {
             if (IsSinglePropertyKeySeek(entityDescriptor, seek))
             {
+                var keyLookup = JsonColdStoreIndexLookup.ForKey(
+                    FindPropertyType(entityDescriptor, seek.PropertyName),
+                    seek.Value)!;
+                if (keyLookup.Kind == JsonColdStoreLookupKind.None)
+                    return [];
+
                 var entity = await entityStore.ReadEntityAsync<TEntity>(
-                        seek.Value!,
+                        keyLookup.Value!,
                         cancellationToken)
                     .ConfigureAwait(false);
                 return entity is null ? [] : [entity];
             }
 
-            var maxResults = TryCreateUnorderedPureSeekLimit(queryContext, plan, seek);
-            var indexed = await entityStore.ReadEntitiesByIndexAsync<TEntity>(
+            var lookup = JsonColdStoreIndexLookup.ForIndex(
+                FindPropertyType(entityDescriptor, seek.PropertyName),
+                seek.Value);
+            var maxResults = TryCreateUnorderedPureSeekLimit(queryContext, entityDescriptor, plan, seek, lookup);
+            return await ReadIndexLookupAsync<TEntity>(
+                    entityStore,
                     seek.PropertyName,
-                    seek.Value!,
+                    lookup,
                     cancellationToken,
                     maxResults)
                 .ConfigureAwait(false);
-            return indexed.ToList();
+        }
+
+        // The text of some key values isn't reliable (decimal 1.0 and 1.00, a type of one's own). The record that the
+        // text names is taken if it has the key; otherwise the records are read and the filter decides.
+        var keyFilter = plan.Filters.FirstOrDefault(filter =>
+            TryCreateSeek(queryContext, filter) is { Value: not null } candidate
+            && IsSinglePropertyKeySeek(entityDescriptor, candidate));
+        if (keyFilter is not null)
+        {
+            var keyValue = TryCreateSeek(queryContext, keyFilter)!.Value!;
+            if (!string.IsNullOrWhiteSpace(Convert.ToString(keyValue, CultureInfo.InvariantCulture)))
+            {
+                var named = await entityStore.ReadEntityAsync<TEntity>(keyValue, cancellationToken)
+                    .ConfigureAwait(false);
+                if (named is not null && CreatePredicate<TEntity>(queryContext, keyFilter)(named))
+                    return [named];
+            }
         }
 
         var contains = plan.Filters
@@ -1393,7 +1426,12 @@ internal static class JsonColdStoreQueryExecutor
             return boundedResults;
         }
 
-        if (!CanExecuteFullScan(options, plan))
+        // A search by key is never refused for the kind of its value.
+        var searchesByKey = keyFilter is not null
+            || plan.Filters.Any(filter =>
+                TryCreateContains(queryContext, filter) is { } candidate
+                && IsSinglePropertyKeyContains(entityDescriptor, candidate));
+        if (!searchesByKey && !CanExecuteFullScan(options, plan))
         {
             throw Unsupported(
                 "LINQ query execution would require a full scan. Declare a single-property index, "
@@ -1416,13 +1454,19 @@ internal static class JsonColdStoreQueryExecutor
 
     private static int? TryCreateUnorderedPureSeekLimit(
         QueryContext queryContext,
+        JsonColdStoreEntityDescriptor entityDescriptor,
         JsonColdStoreQueryPlan plan,
-        JsonColdStoreQuerySeek seek)
+        JsonColdStoreQuerySeek seek,
+        JsonColdStoreLookup lookup)
     {
         if (plan.Orderings.Count > 0 || plan.Skip is not null)
             return null;
 
-        if (!HasOnlyEquivalentSeekFilter(queryContext, plan, seek))
+        // Stopping early is only right where every record the text finds is a record the filter accepts.
+        if (lookup.Kind != JsonColdStoreLookupKind.Key || !lookup.ExactText)
+            return null;
+
+        if (!HasOnlyEquivalentSeekFilter(queryContext, entityDescriptor, plan, seek, lookup))
             return null;
 
         var take = plan.Take is null
@@ -1462,16 +1506,27 @@ internal static class JsonColdStoreQueryExecutor
 
     private static bool HasOnlyEquivalentSeekFilter(
         QueryContext queryContext,
+        JsonColdStoreEntityDescriptor entityDescriptor,
         JsonColdStoreQueryPlan plan,
-        JsonColdStoreQuerySeek seek)
+        JsonColdStoreQuerySeek seek,
+        JsonColdStoreLookup lookup)
     {
         if (plan.Filters.Count != 1)
             return false;
 
         var filterSeek = TryCreateSeek(queryContext, plan.Filters[0]);
-        return filterSeek is not null
-            && string.Equals(filterSeek.PropertyName, seek.PropertyName, StringComparison.Ordinal)
-            && ValuesEqual(filterSeek.Value, seek.Value);
+        if (filterSeek is null
+            || !string.Equals(filterSeek.PropertyName, seek.PropertyName, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var filterLookup = JsonColdStoreIndexLookup.ForIndex(
+            FindPropertyType(entityDescriptor, seek.PropertyName),
+            filterSeek.Value);
+        return filterLookup.Kind == JsonColdStoreLookupKind.Key
+            && filterLookup.ExactText
+            && Equals(filterLookup.Value, lookup.Value);
     }
 
     private static JsonColdStoreQueryRangeCandidate? TryCreateRangeCandidate(
@@ -1500,18 +1555,43 @@ internal static class JsonColdStoreQueryExecutor
     private static Func<TEntity, bool> CreatePredicate<TEntity>(
         QueryContext queryContext,
         LambdaExpression filter)
+        where TEntity : class =>
+        CompileLambda<TEntity, bool>(queryContext, filter);
+
+    private static Type FindPropertyType(JsonColdStoreEntityDescriptor descriptor, string propertyName) =>
+        descriptor.FindProperty(propertyName).ClrType;
+
+    private static async Task<List<TEntity>> ReadIndexLookupAsync<TEntity>(
+        JsonColdStoreEntityRecordStore entityStore,
+        string propertyName,
+        JsonColdStoreLookup lookup,
+        CancellationToken cancellationToken,
+        int? maxResults = null)
         where TEntity : class
     {
-        var seek = TryCreateSeek(queryContext, filter);
-        if (seek is not null)
+        switch (lookup.Kind)
         {
-            var property = typeof(TEntity).GetProperty(seek.PropertyName)
-                ?? throw Unsupported($"The LINQ query property '{seek.PropertyName}' is not mapped to a CLR property.");
-
-            return entity => ValuesEqual(property.GetValue(entity), seek.Value);
+            case JsonColdStoreLookupKind.None:
+                return [];
+            case JsonColdStoreLookupKind.Key:
+                return (await entityStore.ReadEntitiesByIndexAsync<TEntity>(
+                        propertyName,
+                        lookup.Value!,
+                        cancellationToken,
+                        maxResults)
+                    .ConfigureAwait(false)).ToList();
+            case JsonColdStoreLookupKind.Range:
+                return (await entityStore.ReadEntitiesByIndexedRangeAsync<TEntity>(
+                        propertyName,
+                        JsonColdStoreIndexLookup.EqualityRange(lookup.Value!),
+                        cancellationToken)
+                    .ConfigureAwait(false)).ToList();
+            default:
+                return (await entityStore.ReadEntitiesByIndexedPropertyAsync<TEntity>(
+                        propertyName,
+                        cancellationToken)
+                    .ConfigureAwait(false)).ToList();
         }
-
-        return CompileLambda<TEntity, bool>(queryContext, filter);
     }
 
     private static async Task<List<TEntity>> ReadContainsCandidatesAsync<TEntity>(
@@ -1526,6 +1606,7 @@ internal static class JsonColdStoreQueryExecutor
             return results;
 
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
+        var propertyType = FindPropertyType(entityDescriptor, contains.PropertyName);
         if (IsSinglePropertyKeyContains(entityDescriptor, contains))
         {
             foreach (var value in contains.Values)
@@ -1534,8 +1615,12 @@ internal static class JsonColdStoreQueryExecutor
                 if (value is null)
                     continue;
 
+                var keyLookup = JsonColdStoreIndexLookup.ForKey(propertyType, value)!;
+                if (keyLookup.Kind == JsonColdStoreLookupKind.None)
+                    continue;
+
                 var entity = await entityStore.ReadEntityAsync<TEntity>(
-                        value,
+                        keyLookup.Value!,
                         cancellationToken)
                     .ConfigureAwait(false);
                 if (entity is null)
@@ -1549,12 +1634,26 @@ internal static class JsonColdStoreQueryExecutor
             return results;
         }
 
-        foreach (var value in contains.Values)
+        var lookups = contains.Values
+            .Select(value => JsonColdStoreIndexLookup.ForIndex(propertyType, value))
+            .ToArray();
+        if (lookups.Any(lookup => lookup.Kind == JsonColdStoreLookupKind.All))
+        {
+            return await ReadIndexLookupAsync<TEntity>(
+                    entityStore,
+                    contains.PropertyName,
+                    new JsonColdStoreLookup(JsonColdStoreLookupKind.All, null, ExactText: false),
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        foreach (var lookup in lookups)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var indexed = await entityStore.ReadEntitiesByIndexAsync<TEntity>(
+            var indexed = await ReadIndexLookupAsync<TEntity>(
+                    entityStore,
                     contains.PropertyName,
-                    value!,
+                    lookup,
                     cancellationToken)
                 .ConfigureAwait(false);
 
@@ -1569,20 +1668,6 @@ internal static class JsonColdStoreQueryExecutor
         return results;
     }
 
-    private static bool ValuesEqual(object? left, object? right)
-    {
-        if (Equals(left, right))
-            return true;
-
-        if (left is null || right is null)
-            return false;
-
-        return string.Equals(
-            Convert.ToString(left, CultureInfo.InvariantCulture),
-            Convert.ToString(right, CultureInfo.InvariantCulture),
-            StringComparison.Ordinal);
-    }
-
     private static bool CanUseSeek(
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreQuerySeek? seek)
@@ -1591,7 +1676,7 @@ internal static class JsonColdStoreQueryExecutor
             return false;
 
         if (IsSinglePropertyKeySeek(descriptor, seek))
-            return true;
+            return JsonColdStoreIndexLookup.ForKey(FindPropertyType(descriptor, seek.PropertyName), seek.Value) is not null;
 
         return descriptor.Indexes.Any(index =>
             index.PropertyNames.Length == 1
@@ -1606,7 +1691,11 @@ internal static class JsonColdStoreQueryExecutor
             return false;
 
         if (IsSinglePropertyKeyContains(descriptor, contains))
-            return true;
+        {
+            var keyType = FindPropertyType(descriptor, contains.PropertyName);
+            return contains.Values.All(value =>
+                value is null || JsonColdStoreIndexLookup.ForKey(keyType, value) is not null);
+        }
 
         return descriptor.Indexes.Any(index =>
             index.PropertyNames.Length == 1
@@ -1641,6 +1730,15 @@ internal static class JsonColdStoreQueryExecutor
         QueryContext queryContext,
         LambdaExpression filter)
     {
+        // DbSet.Find compares a value-type key as object.Equals((object)e.Key, value).
+        if (filter.Body is MethodCallExpression { Object: null, Arguments.Count: 2 } call
+            && call.Method.DeclaringType == typeof(object)
+            && call.Method.Name == nameof(object.Equals))
+        {
+            return TryCreateSeek(queryContext, filter.Parameters[0], call.Arguments[0], call.Arguments[1])
+                ?? TryCreateSeek(queryContext, filter.Parameters[0], call.Arguments[1], call.Arguments[0]);
+        }
+
         if (filter.Body is not BinaryExpression binary || binary.NodeType != ExpressionType.Equal)
             return null;
 
@@ -1654,15 +1752,12 @@ internal static class JsonColdStoreQueryExecutor
         Expression memberExpression,
         Expression valueExpression)
     {
-        var unwrappedMember = UnwrapConvert(memberExpression);
-        if (unwrappedMember is not MemberExpression member
-            || member.Expression != parameter
-            || member.Member is not PropertyInfo property)
-        {
+        var propertyName = TryGetFilterPropertyName(parameter, memberExpression)
+            ?? JsonColdStoreQueryNormalizer.TryGetShadowPropertyName(UnwrapLosslessConvert(memberExpression), parameter);
+        if (propertyName is null || ReadsParameter(valueExpression, parameter))
             return null;
-        }
 
-        return new JsonColdStoreQuerySeek(property.Name, Evaluate(queryContext, valueExpression));
+        return new JsonColdStoreQuerySeek(propertyName, Evaluate(queryContext, valueExpression));
     }
 
     private static JsonColdStoreQueryContains? TryCreateContains(
@@ -1693,8 +1788,8 @@ internal static class JsonColdStoreQueryExecutor
             return null;
         }
 
-        var propertyName = TryGetPropertyName(filter.Parameters[0], valueExpression);
-        if (propertyName is null)
+        var propertyName = TryGetFilterPropertyName(filter.Parameters[0], valueExpression);
+        if (propertyName is null || ReadsParameter(collectionExpression, filter.Parameters[0]))
             return null;
 
         var values = EnumerateContainsValues(
@@ -1751,10 +1846,11 @@ internal static class JsonColdStoreQueryExecutor
         Expression valueExpression,
         ExpressionType operatorType)
     {
-        var unwrappedMember = UnwrapConvert(memberExpression);
+        var unwrappedMember = UnwrapLosslessConvert(memberExpression);
         if (unwrappedMember is not MemberExpression member
             || member.Expression != parameter
-            || member.Member is not PropertyInfo property)
+            || member.Member is not PropertyInfo property
+            || ReadsParameter(valueExpression, parameter))
         {
             return null;
         }
@@ -1775,11 +1871,30 @@ internal static class JsonColdStoreQueryExecutor
             _ => operatorType,
         };
 
-    private static string? TryGetPropertyName(
+    // A comparison of two properties of the same record has no value to look up.
+    private static bool ReadsParameter(Expression expression, ParameterExpression parameter)
+    {
+        var finder = new ParameterFinder(parameter);
+        finder.Visit(expression);
+        return finder.Found;
+    }
+
+    private sealed class ParameterFinder(ParameterExpression parameter) : ExpressionVisitor
+    {
+        internal bool Found { get; private set; }
+
+        protected override Expression VisitParameter(ParameterExpression node)
+        {
+            Found |= node == parameter;
+            return node;
+        }
+    }
+
+    private static string? TryGetFilterPropertyName(
         ParameterExpression parameter,
         Expression expression)
     {
-        var unwrapped = UnwrapConvert(expression);
+        var unwrapped = UnwrapLosslessConvert(expression);
         return unwrapped is MemberExpression
             {
                 Expression: ParameterExpression memberParameter,
@@ -1790,17 +1905,85 @@ internal static class JsonColdStoreQueryExecutor
                 : null;
     }
 
+    // A conversion around the property may be dropped for a lookup only if every stored value reaches the
+    // same value on the other side: (int)x.Long == 5 is also true for 4294967301, so it is not looked up.
+    private static Expression UnwrapLosslessConvert(Expression expression)
+    {
+        while (expression.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked)
+        {
+            var unary = (UnaryExpression)expression;
+            if (!IsLosslessConversion(unary.Operand.Type, unary.Type))
+                return expression;
+
+            expression = unary.Operand;
+        }
+
+        return expression;
+    }
+
+    private static bool IsLosslessConversion(Type from, Type to)
+    {
+        if (from == to || to == typeof(object))
+            return true;
+
+        var fromNullable = Nullable.GetUnderlyingType(from);
+        var toNullable = Nullable.GetUnderlyingType(to);
+        if (fromNullable is not null && toNullable is null)
+            return false;
+
+        var source = fromNullable ?? from;
+        var target = toNullable ?? to;
+        if (source == target)
+            return true;
+
+        if (source.IsEnum)
+            source = Enum.GetUnderlyingType(source);
+        if (target.IsEnum)
+            return false;
+        if (source == target)
+            return true;
+
+        return LosslessNumericConversions.TryGetValue(source, out var targets) && targets.Contains(target);
+    }
+
+    private static readonly Dictionary<Type, HashSet<Type>> LosslessNumericConversions = new()
+    {
+        [typeof(sbyte)] = [typeof(short), typeof(int), typeof(long), typeof(float), typeof(double), typeof(decimal)],
+        [typeof(byte)] = [typeof(short), typeof(ushort), typeof(int), typeof(uint), typeof(long), typeof(ulong), typeof(float), typeof(double), typeof(decimal)],
+        [typeof(short)] = [typeof(int), typeof(long), typeof(float), typeof(double), typeof(decimal)],
+        [typeof(ushort)] = [typeof(int), typeof(uint), typeof(long), typeof(ulong), typeof(float), typeof(double), typeof(decimal)],
+        [typeof(char)] = [typeof(ushort), typeof(int), typeof(uint), typeof(long), typeof(ulong), typeof(float), typeof(double), typeof(decimal)],
+        [typeof(int)] = [typeof(long), typeof(double), typeof(decimal)],
+        [typeof(uint)] = [typeof(long), typeof(ulong), typeof(double), typeof(decimal)],
+        [typeof(long)] = [typeof(decimal)],
+        [typeof(ulong)] = [typeof(decimal)],
+        [typeof(float)] = [typeof(double)],
+    };
+
+    // The value of an expression with every conversion in it applied: (int)d is 5 for d = 5.7, and (byte)i wraps.
+    // Only a conversion that changes no value is dropped: to object (boxing), or to the nullable form of the same type.
     internal static object? Evaluate(QueryContext queryContext, Expression expression)
     {
-        var unwrapped = UnwrapConvert(expression);
-        if (unwrapped is ConstantExpression constant)
+        var current = expression;
+        while (current.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked
+            && ((UnaryExpression)current).Method is null
+            && IsBoxingOrNullableLift(((UnaryExpression)current).Operand.Type, current.Type))
+        {
+            current = ((UnaryExpression)current).Operand;
+        }
+
+        if (current is ConstantExpression constant)
             return constant.Value;
-        if (unwrapped is QueryParameterExpression parameter)
+        if (current is QueryParameterExpression parameter)
             return queryContext.Parameters[parameter.Name];
 
-        var boxed = Expression.Convert(unwrapped, typeof(object));
+        var bound = new QueryParameterBindingVisitor(queryContext).Visit(current)!;
+        var boxed = Expression.Convert(bound, typeof(object));
         return Expression.Lambda<Func<object?>>(boxed).Compile().Invoke();
     }
+
+    private static bool IsBoxingOrNullableLift(Type from, Type to) =>
+        to == typeof(object) || Nullable.GetUnderlyingType(to) == from;
 
     private static Expression UnwrapConvert(Expression expression)
     {
@@ -1909,8 +2092,16 @@ internal sealed record JsonColdStoreQueryPlan(
 
     private static JsonColdStoreQueryPlanBuilder Parse(Expression expression)
     {
-        if (expression is EntityQueryRootExpression root)
-            return new JsonColdStoreQueryPlanBuilder(root.EntityType.ClrType);
+        // FromSql, table functions and temporal queries derive from the root; only the plain root is a table read.
+        if (expression is EntityQueryRootExpression root && root.GetType() == typeof(EntityQueryRootExpression))
+            return new JsonColdStoreQueryPlanBuilder(root.EntityType.ClrType, root.EntityType.Model);
+
+        if (expression is EntityQueryRootExpression)
+        {
+            throw Unsupported(
+                "SQL queries, table functions and temporal queries are not supported; "
+                + "use LINQ over the DbSet.");
+        }
 
         if (expression is not MethodCallExpression call)
             throw Unsupported("The LINQ query expression is not supported.");
@@ -2264,37 +2455,10 @@ internal sealed record JsonColdStoreQueryPlan(
     private static void AddFilters(JsonColdStoreQueryPlanBuilder builder, Expression expression)
     {
         var lambda = UnquoteLambda(expression);
-        var body = new EfPropertyRewriter().Visit(lambda.Body)!;
+        var body = JsonColdStoreQueryNormalizer.Normalize(lambda.Body, builder.Model);
         foreach (var filterBody in SplitConjunction(body))
             builder.Filters.Add(Expression.Lambda(filterBody, lambda.Parameters));
     }
-
-    // DbSet.Find builds its key predicate with EF.Property<T>(entity, "Key"). A mapped CLR property
-    // is read directly so the access-path chooser sees a plain member comparison.
-    private sealed class EfPropertyRewriter : ExpressionVisitor
-    {
-        protected override Expression VisitMethodCall(MethodCallExpression node)
-        {
-            if (node.Method.IsGenericMethod
-                && node.Method.GetGenericMethodDefinition() == EfPropertyMethod
-                && node.Arguments[1] is ConstantExpression { Value: string name })
-            {
-                var instance = Visit(node.Arguments[0])!;
-                var property = instance.Type.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
-                if (property is not null)
-                {
-                    Expression member = Expression.Property(instance, property);
-                    return member.Type == node.Type ? member : Expression.Convert(member, node.Type);
-                }
-            }
-
-            return base.VisitMethodCall(node);
-        }
-    }
-
-    private static readonly MethodInfo EfPropertyMethod =
-        typeof(EF).GetMethod(nameof(EF.Property))
-        ?? throw new InvalidOperationException("The JSONColdStore query planner is misconfigured.");
 
     private static IEnumerable<Expression> SplitConjunction(Expression expression)
     {
@@ -2364,8 +2528,10 @@ internal sealed record JsonColdStoreQueryPlan(
         new("JSONColdStore EF provider support is incomplete: " + message);
 }
 
-internal sealed class JsonColdStoreQueryPlanBuilder(Type entityType)
+internal sealed class JsonColdStoreQueryPlanBuilder(Type entityType, IModel model)
 {
+    internal IModel Model { get; } = model;
+
     internal Type EntityType { get; } = entityType;
 
     internal List<LambdaExpression> Filters { get; } = [];
@@ -2429,8 +2595,34 @@ internal static class JsonColdStoreQueryFilterBinder
 
                 var lambda = filter.Expression
                     ?? throw new InvalidOperationException("The query filter has no expression.");
-                yield return new Binder(lambda.Parameters[0], entity, queryContext.Context).Visit(lambda.Body)!;
+                new StoredPropertyCheck(lambda.Parameters[0], type).Visit(lambda.Body);
+                var body = new Binder(lambda.Parameters[0], entity, queryContext.Context).Visit(lambda.Body)!;
+                yield return JsonColdStoreQueryNormalizer.Normalize(body, queryContext.Context.Model);
             }
+        }
+    }
+
+    // A filter runs over one stored record. Related records and other members that aren't stored with it are
+    // empty there, and a filter that reads them could let a record through, so such a filter is refused.
+    private sealed class StoredPropertyCheck(ParameterExpression parameter, IEntityType entityType)
+        : ExpressionVisitor
+    {
+        protected override Expression VisitMember(MemberExpression node)
+        {
+            var owner = node.Expression;
+            while (owner?.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked or ExpressionType.TypeAs)
+                owner = ((UnaryExpression)owner).Operand;
+
+            if (owner == parameter
+                && JsonColdStoreQueryNormalizer.FindMappedProperty(entityType, node.Member.Name) is null)
+            {
+                throw new NotSupportedException(
+                    "JSONColdStore EF provider support is incomplete: "
+                    + $"The query filter of '{entityType.DisplayName()}' reads '{node.Member.Name}', which is not a "
+                    + "stored property of the record. A query filter can only read stored properties of its own entity.");
+            }
+
+            return base.VisitMember(node);
         }
     }
 
@@ -2533,6 +2725,7 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
         {
             var bound = new JsonColdStoreQueryExecutor.QueryParameterBindingVisitor(queryContext)
                 .Visit(combined);
+            bound = JsonColdStoreQueryExecutor.RewriteComparisons(queryContext, bound);
             predicate = Expression.Lambda<Func<object, bool>>(bound, input).Compile();
         }
 

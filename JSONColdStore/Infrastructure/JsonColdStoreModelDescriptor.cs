@@ -664,6 +664,11 @@ internal static class JsonColdStoreValueComparer
         if (left is null || right is null)
             return false;
 
+        // Two values of one type are equal or not by their value. Their text can be the same for different ones:
+        // a DateTime's text ends at the second, and every byte[] has the text "System.Byte[]".
+        if (left.GetType() == right.GetType())
+            return StructuralComparisons.StructuralEqualityComparer.Equals(left, right);
+
         return string.Equals(
             Convert.ToString(left, CultureInfo.InvariantCulture),
             Convert.ToString(right, CultureInfo.InvariantCulture),
