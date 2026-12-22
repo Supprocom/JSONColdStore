@@ -3407,24 +3407,37 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
                 .UseFsyncOnWrite(false)
                 .UseEncryptionKey(key));
         var id = Guid.Parse("53000000-0000-0000-0000-000000000007");
-        using var context = new WritableDbContext(builder.Options);
-        context.Entities.Add(new WritableEntity
+        var plainBuilder = new DbContextOptionsBuilder<WritableDbContext>();
+        plainBuilder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+        using (var plain = new WritableDbContext(plainBuilder.Options))
         {
-            Id = id,
-            Value = "plaintext-index-secret",
-            Score = 57,
-        });
-        context.SaveChanges();
-        var storeOptions = builder.Options.FindExtension<JsonColdStoreOptionsExtension>()!.Options;
-        var metadata = JsonColdStoreStoreMetadata.CreateNew(
-            storeOptions,
-            JsonColdStoreProviderInfo.Version);
-        await WriteStoreMetadataAsync(directory, metadata);
-        await WriteModelCatalogAsync(directory, context.Model);
+            plain.Entities.Add(new WritableEntity
+            {
+                Id = id,
+                Value = "plaintext-index-secret",
+                Score = 57,
+            });
+            plain.SaveChanges();
+            await WriteModelCatalogAsync(directory, plain.Model);
+        }
+
         await WriteTextFileAsync(
             IndexPath(directory, nameof(WritableEntity.Value)),
             $"{{\"buckets\":{{\"plaintext-index-secret\":[\"{id}\"]}}}}");
+        // A conversion stopped right after its switch: the store file is encrypted and pending, and the model and
+        // the indexes are still plain.
+        var storeOptions = builder.Options.FindExtension<JsonColdStoreOptionsExtension>()!.Options;
+        await Assert.ThrowsAsync<OperationCanceledException>(async () =>
+        {
+            await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+                storeOptions,
+                conversionSettings: new() { AfterStep = _ => throw new OperationCanceledException() });
+        });
+        var plainIndexFiles = Directory
+            .GetFiles(Path.GetDirectoryName(IndexPath(directory, nameof(WritableEntity.Value)))!, "*.json")
+            .Length;
 
+        using var context = new WritableDbContext(builder.Options);
         var diagnostics = await context.Database.GetJsonColdStoreDiagnosticsAsync();
         var matches = await context.Database.ReadJsonColdStoreIndexAsync<WritableEntity>(
             nameof(WritableEntity.Value),
@@ -3432,9 +3445,12 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         var serialized = JsonSerializer.Serialize(diagnostics);
 
         Assert.True(diagnostics.StoreMetadataReadable);
-        Assert.False(diagnostics.StoreMetadataProtected);
+        Assert.True(diagnostics.StoreMetadataProtected);
         Assert.True(diagnostics.EncryptionEnabled);
-        Assert.Equal(3, diagnostics.PlaintextProtectedDocumentCount);
+        Assert.True(diagnostics.EncryptionPending);
+        Assert.InRange(plainIndexFiles, 1, 2);
+        // _model.json and the indexes
+        Assert.Equal(1 + plainIndexFiles, diagnostics.PlaintextProtectedDocumentCount);
         Assert.Single(matches);
         Assert.Equal(id, matches[0].Id);
         Assert.DoesNotContain(directory, serialized, StringComparison.OrdinalIgnoreCase);
