@@ -22,7 +22,7 @@ internal sealed class JsonColdStoreEntityRecordStore
     private static readonly JsonSerializerOptions EntityReadJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
-        Converters = { new JsonStringEnumConverter(), new NullableGuidConverter() },
+        Converters = { new JsonStringEnumConverter(), new NullableGuidConverter(), new JsonColdStoreDateTimeText.Converter() },
     };
 
     /// <summary>The value as a stored record reads it back: written and read with the options of a record.</summary>
@@ -2061,7 +2061,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             if (targetType == typeof(DateTime))
             {
                 return value.ValueKind == JsonValueKind.String
-                    ? value.GetDateTime()
+                    ? JsonColdStoreDateTimeText.GetDateTime(value)
                     : JsonSerializer.Deserialize<DateTime>(value.GetRawText(), EntityReadJsonOptions);
             }
             if (targetType == typeof(DateTimeOffset))

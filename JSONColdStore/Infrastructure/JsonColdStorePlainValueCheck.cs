@@ -43,7 +43,7 @@ internal static class JsonColdStorePlainValueCheck
 
         if (type == typeof(DateTime))
         {
-            return value.ValueKind == JsonValueKind.String && value.TryGetDateTime(out _)
+            return JsonColdStoreDateTimeText.TryGetDateTime(value, out _)
                 ? null
                 : "an ISO 8601 date and time string is expected";
         }
