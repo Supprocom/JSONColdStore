@@ -26,7 +26,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(model));
+            JsonColdStoreTestModels.Descriptor(model));
         var entity = new ConsumerEvent
         {
             Id = Guid.Parse("6e521e07-bc75-4301-a3e1-5716d775845a"),
@@ -36,7 +36,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
 
         await entityStore.WriteEntityAsync(entity);
 
-        var descriptor = JsonColdStoreModelDescriptor.Create(model).FindEntity(typeof(ConsumerEvent));
+        var descriptor = JsonColdStoreTestModels.Descriptor(model).FindEntity(typeof(ConsumerEvent));
         Assert.True(session.Records.RecordExists(descriptor.EntityName, entity.Id.ToString()));
         var read = await entityStore.ReadEntityAsync<ConsumerEvent>(entity.Id);
         Assert.NotNull(read);
@@ -70,7 +70,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateModel()));
+            JsonColdStoreTestModels.Descriptor(CreateModel()));
 
         await entityStore.WriteEntityAsync(new ConsumerEvent
         {
@@ -104,7 +104,14 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         {
             var entityStore = new JsonColdStoreEntityRecordStore(
                 session,
-                JsonColdStoreModelDescriptor.Create(CreateModel()));
+                JsonColdStoreTestModels.Descriptor(JsonColdStoreTestModels.Build(model =>
+                {
+                    model.Entity<ConsumerEvent>(e =>
+                    {
+                        e.HasKey(value => value.Id);
+                        e.HasIndex(value => value.ConsumerId);
+                    });
+                })));
             await entityStore.WriteEntityAsync(entity);
         }
 
@@ -112,7 +119,10 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         {
             var entityStore = new JsonColdStoreEntityRecordStore(
                 session,
-                JsonColdStoreModelDescriptor.Create(CreateModelWithoutIndexes()));
+                JsonColdStoreTestModels.Descriptor(JsonColdStoreTestModels.Build(model =>
+                {
+                    model.Entity<ConsumerEvent>(e => e.HasKey(value => value.Id));
+                })));
 
             var read = await entityStore.ReadEntityAsync<ConsumerEvent>(entity.Id);
 
@@ -138,7 +148,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         {
             var entityStore = new JsonColdStoreEntityRecordStore(
                 session,
-                JsonColdStoreModelDescriptor.Create(CreateModel()));
+                JsonColdStoreTestModels.Descriptor(CreateModel()));
             await entityStore.WriteEntityAsync(entity);
         }
 
@@ -152,7 +162,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         {
             var entityStore = new JsonColdStoreEntityRecordStore(
                 session,
-                JsonColdStoreModelDescriptor.Create(CreateModel()));
+                JsonColdStoreTestModels.Descriptor(CreateModel()));
 
             var exception = await Assert.ThrowsAsync<InvalidDataException>(
                 () => entityStore.ReadEntityAsync<ConsumerEvent>(entity.Id));
@@ -171,7 +181,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateModel()));
+            JsonColdStoreTestModels.Descriptor(CreateModel()));
         var first = new ConsumerEvent
         {
             Id = Guid.Parse("10000000-0000-0000-0000-000000000001"),
@@ -203,7 +213,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateModel()));
+            JsonColdStoreTestModels.Descriptor(CreateModel()));
         var entity = new ConsumerEvent
         {
             Id = Guid.Parse("10000000-0000-0000-0000-000000000003"),
@@ -231,7 +241,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateModel()));
+            JsonColdStoreTestModels.Descriptor(CreateModel()));
         var entity = new ConsumerEvent
         {
             Id = Guid.Parse("20000000-0000-0000-0000-000000000001"),
@@ -259,7 +269,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateModel()));
+            JsonColdStoreTestModels.Descriptor(CreateModel()));
         var entity = new ConsumerEvent
         {
             Id = Guid.Parse("30000000-0000-0000-0000-000000000001"),
@@ -281,7 +291,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)
             .Build();
-        var descriptor = JsonColdStoreModelDescriptor.Create(CreateModel())
+        var descriptor = JsonColdStoreTestModels.Descriptor(CreateModel())
             .FindEntity(typeof(ConsumerEvent));
         var legacyDirectory = Path.Combine(root, nameof(ConsumerEvent));
         Directory.CreateDirectory(legacyDirectory);
@@ -307,7 +317,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)
             .Build();
-        var descriptor = JsonColdStoreModelDescriptor.Create(CreateSharedRowsModel())
+        var descriptor = JsonColdStoreTestModels.Descriptor(CreateSharedRowsModel())
             .Entities
             .Single(entity => entity.IsSharedType);
         var legacyDirectory = Path.Combine(root, descriptor.EntityName);
@@ -353,7 +363,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateModel()));
+            JsonColdStoreTestModels.Descriptor(CreateModel()));
 
         var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
             () => entityStore.ReadEntityAsync<ConsumerEvent>(id));
@@ -374,7 +384,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
             .UseFsyncOnWrite(false)
             .Build();
         Directory.CreateDirectory(Path.Combine(root, nameof(ConsumerEvent)));
-        var descriptor = JsonColdStoreModelDescriptor.Create(CreateModel())
+        var descriptor = JsonColdStoreTestModels.Descriptor(CreateModel())
             .FindEntity(typeof(ConsumerEvent));
         var legacyStore = new JsonColdStoreLegacyRecordStore(options);
 
@@ -391,7 +401,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)
             .Build();
-        var descriptor = JsonColdStoreModelDescriptor.Create(CreateSharedRowsModel())
+        var descriptor = JsonColdStoreTestModels.Descriptor(CreateSharedRowsModel())
             .Entities
             .Single(entity => entity.IsSharedType);
         var legacyDirectory = Path.Combine(root, descriptor.EntityName);
@@ -423,7 +433,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)
             .Build();
-        var descriptor = JsonColdStoreModelDescriptor.Create(CreateSharedRowsModel())
+        var descriptor = JsonColdStoreTestModels.Descriptor(CreateSharedRowsModel())
             .Entities
             .Single(entity => entity.IsSharedType);
         Directory.CreateDirectory(Path.Combine(root, descriptor.EntityName));
@@ -451,7 +461,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateModel()));
+            JsonColdStoreTestModels.Descriptor(CreateModel()));
 
         var read = await entityStore.ReadEntityAsync<ConsumerEvent>(id);
 
@@ -480,11 +490,11 @@ public sealed class JsonColdStoreEntityRecordStoreTests
             });
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var model = CreateModel();
-        var descriptor = JsonColdStoreModelDescriptor.Create(model)
+        var descriptor = JsonColdStoreTestModels.Descriptor(model)
             .FindEntity(typeof(ConsumerEvent));
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(model));
+            JsonColdStoreTestModels.Descriptor(model));
 
         var imported = await entityStore.ImportLegacyRecordsAsync();
 
@@ -503,7 +513,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)
             .Build();
-        var descriptor = JsonColdStoreModelDescriptor.Create(CreateSharedRowsModel())
+        var descriptor = JsonColdStoreTestModels.Descriptor(CreateSharedRowsModel())
             .Entities
             .Single(entity => entity.IsSharedType);
         var legacyDirectory = Path.Combine(root, descriptor.EntityName);
@@ -521,7 +531,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateSharedRowsModel()));
+            JsonColdStoreTestModels.Descriptor(CreateSharedRowsModel()));
 
         var imported = await entityStore.ImportLegacyRecordsAsync();
         var storedRows = 0;
@@ -562,7 +572,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateModel()));
+            JsonColdStoreTestModels.Descriptor(CreateModel()));
 
         var read = await entityStore.ReadEntityAsync<ConsumerEvent>(id);
 
@@ -594,11 +604,11 @@ public sealed class JsonColdStoreEntityRecordStoreTests
             nameof(ImportLegacyRecordsAsyncSkipsReparsePointLegacyEntityDirectory));
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var model = CreateModel();
-        var descriptor = JsonColdStoreModelDescriptor.Create(model)
+        var descriptor = JsonColdStoreTestModels.Descriptor(model)
             .FindEntity(typeof(ConsumerEvent));
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(model));
+            JsonColdStoreTestModels.Descriptor(model));
 
         var imported = await entityStore.ImportLegacyRecordsAsync();
 
@@ -615,7 +625,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)
             .Build();
-        var descriptor = JsonColdStoreModelDescriptor.Create(CreateSharedRowsModel())
+        var descriptor = JsonColdStoreTestModels.Descriptor(CreateSharedRowsModel())
             .Entities
             .Single(entity => entity.IsSharedType);
         var outsideRowsPath = Path.Combine(outside, "_rows.json");
@@ -637,7 +647,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateSharedRowsModel()));
+            JsonColdStoreTestModels.Descriptor(CreateSharedRowsModel()));
 
         var imported = await entityStore.ImportLegacyRecordsAsync();
         var storedRows = 0;
@@ -661,7 +671,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)
             .Build();
-        var descriptor = JsonColdStoreModelDescriptor.Create(CreateModel())
+        var descriptor = JsonColdStoreTestModels.Descriptor(CreateModel())
             .FindEntity(typeof(ConsumerEvent));
         var id = Guid.Parse("41000000-0000-0000-0000-000000000007");
         var outsideFile = await WriteLegacyConsumerEventAsync(
@@ -693,7 +703,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)
             .Build();
-        var descriptor = JsonColdStoreModelDescriptor.Create(CreateSharedRowsModel())
+        var descriptor = JsonColdStoreTestModels.Descriptor(CreateSharedRowsModel())
             .Entities
             .Single(entity => entity.IsSharedType);
         var outsideRowsPath = Path.Combine(outside, "_rows.json");
@@ -720,7 +730,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateModel()));
+            JsonColdStoreTestModels.Descriptor(CreateModel()));
         var entity = new ConsumerEvent
         {
             Id = Guid.Parse("35000000-0000-0000-0000-000000000001"),
@@ -755,7 +765,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateModel()));
+            JsonColdStoreTestModels.Descriptor(CreateModel()));
 
         var read = await entityStore.ReadEntityAsync<ConsumerEvent>(Guid.NewGuid());
 
@@ -772,7 +782,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(CreateModel()));
+            JsonColdStoreTestModels.Descriptor(CreateModel()));
 
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => entityStore.WriteEntityAsync(new UnmodeledEntity { Id = 1 }));
@@ -781,7 +791,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
     [Fact]
     public void CreateRecordIdFromEntityReadsPrimaryKeyProperty()
     {
-        var descriptor = JsonColdStoreModelDescriptor.Create(CreateModel())
+        var descriptor = JsonColdStoreTestModels.Descriptor(CreateModel())
             .FindEntity(typeof(ConsumerEvent));
         var entity = new ConsumerEvent
         {
@@ -795,27 +805,27 @@ public sealed class JsonColdStoreEntityRecordStoreTests
 
     private static IModel CreateModel()
     {
-        var modelBuilder = new ModelBuilder(new ConventionSet());
+        return JsonColdStoreTestModels.Build(modelBuilder =>
+        {
         modelBuilder.Entity<ConsumerEvent>(entity =>
         {
             entity.HasKey(value => value.Id);
             entity.HasIndex(value => value.ConsumerId);
             entity.Property(value => value.Payload);
         });
-
-        return modelBuilder.FinalizeModel();
+        });
     }
 
     private static IModel CreateModelWithoutIndexes()
     {
-        var modelBuilder = new ModelBuilder(new ConventionSet());
+        return JsonColdStoreTestModels.Build(modelBuilder =>
+        {
         modelBuilder.Entity<ConsumerEvent>(entity =>
         {
             entity.HasKey(value => value.Id);
             entity.Property(value => value.Payload);
         });
-
-        return modelBuilder.FinalizeModel();
+        });
     }
 
     private static IModel CreateSharedRowsModel()

@@ -184,7 +184,7 @@ public sealed class JsonColdStoreModelChangeTests
     private static string EntityDirectory(string root)
     {
         using var context = Open<BaseContext>(NewDirectory());
-        var name = JsonColdStoreModelDescriptor.Create(context.Model).FindEntity(typeof(Widget)).EntityName;
+        var name = JsonColdStoreModelDescriptor.Create(context).FindEntity(typeof(Widget)).EntityName;
         return Path.Combine(root, "entities", JsonColdStoreNameEncoder.EncodePathSegment(name));
     }
 

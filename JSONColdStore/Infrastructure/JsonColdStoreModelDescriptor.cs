@@ -3,23 +3,39 @@ using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Query;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
 
 internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreEntityDescriptor> Entities)
 {
-    internal static JsonColdStoreModelDescriptor Create(IModel model)
+    // The entities are read the way EF reads them (constructor binding, private and init setters, backing
+    // fields): the instance comes from EF, the JSON only carries the property values. That is the one route.
+    internal static JsonColdStoreModelDescriptor Create(DbContext context) =>
+        Create(context, context.Model);
+
+    // The model is the context's own; a test may give a model made by hand, which has no provider conventions.
+    internal static JsonColdStoreModelDescriptor Create(DbContext context, IModel model)
     {
+        ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(model);
 
         // Every save, query and library call builds this first. A refused model is refused here each time.
         JsonColdStoreConverterCheck.CheckOnce(model);
 
+        var materializer = context.GetService<IStructuralTypeMaterializerSource>();
         var entities = model.GetEntityTypes()
             .OrderBy(entityType => entityType.Name, StringComparer.Ordinal)
-            .Select(CreateEntityDescriptor)
+            .Select(entityType => CreateEntityDescriptor(entityType) with
+            {
+                EntityType = entityType,
+                Materializer = materializer,
+                Context = context,
+            })
             .ToArray();
 
         return new JsonColdStoreModelDescriptor(entities);
@@ -59,6 +75,8 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
 
     private static JsonColdStoreEntityDescriptor CreateEntityDescriptor(IEntityType entityType)
     {
+        JsonColdStoreComplexValues.ThrowIfUnsupported(entityType);
+
         var primaryKey = entityType.FindPrimaryKey()
             ?? throw new NotSupportedException(
                 $"JSONColdStore entity '{entityType.Name}' must define a primary key.");
@@ -219,6 +237,12 @@ internal sealed record JsonColdStoreEntityDescriptor(
     IReadOnlyList<JsonColdStoreCollectionNavigationDescriptor> CollectionNavigations,
     IReadOnlyList<JsonColdStoreSkipCollectionNavigationDescriptor> SkipCollectionNavigations)
 {
+    internal IEntityType? EntityType { get; init; }
+
+    internal IStructuralTypeMaterializerSource? Materializer { get; init; }
+
+    internal DbContext? Context { get; init; }
+
     internal string CreateRecordId(object? keyValue) => Key.CreateRecordId(keyValue);
 
     internal string CreateRecordIdFromEntity(object entity, IUpdateEntry? updateEntry = null)
@@ -244,10 +268,15 @@ internal sealed record JsonColdStoreEntityDescriptor(
                 $"The entity instance is not assignable to '{ClrType.FullName ?? ClrType.Name}'.");
         }
 
-        return Properties.ToDictionary(
+        var payload = Properties.ToDictionary(
             property => property.Name,
             property => property.GetValue(entity, updateEntry),
             StringComparer.Ordinal);
+        JsonColdStoreValueRoundTrip.ThrowIfHalfCharacter(this, payload, updateEntry);
+        if (EntityType is not null)
+            JsonColdStoreComplexValues.AddTo(EntityType, entity, payload);
+
+        return payload;
     }
 
     internal JsonColdStoreIndexDescriptor FindSinglePropertyIndex(string propertyName)

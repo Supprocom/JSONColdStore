@@ -218,6 +218,37 @@ public sealed class JsonColdStoreModelSettingsTests
     }
 
     [Fact]
+    public void ContextsUsingOneModelForTheFirstTimeTogetherAreNotRefusedByTheRace()
+    {
+        const int threadCount = 8;
+        for (var round = 0; round < 300; round++)
+        {
+            var model = new ModelBuilder().FinalizeModel();
+            var errors = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+            using var barrier = new Barrier(threadCount);
+            var threads = Enumerable.Range(0, threadCount)
+                .Select(_ => new Thread(() =>
+                {
+                    barrier.SignalAndWait();
+                    try
+                    {
+                        JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(model);
+                    }
+                    catch (Exception exception)
+                    {
+                        errors.Add(exception);
+                    }
+                }))
+                .ToList();
+
+            threads.ForEach(thread => thread.Start());
+            threads.ForEach(thread => thread.Join());
+
+            Assert.Empty(errors);
+        }
+    }
+
+    [Fact]
     public void OnlyEfsOwnBuiltInConverterTypesAreAllowedByExactType()
     {
         Assert.False(JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.IsAllowedType(

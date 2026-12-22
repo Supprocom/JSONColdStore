@@ -39,6 +39,8 @@ internal static class JsonColdStoreConverterCheck
             return;
 
         Check(model);
+
+        // Two contexts may use one model for the first time together: the second to finish has nothing to add.
         Checked.Add(model, new object());
     }
 

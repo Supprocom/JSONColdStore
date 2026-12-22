@@ -22,7 +22,7 @@ public sealed class JsonColdStoreInsertAndFindTests
     }
 
     [Fact]
-    public async Task AddOfAnExistingKeyInsideATransactionFailsAtCommitAndKeepsTheStoredRecord()
+    public async Task AddOfAnExistingKeyInsideATransactionFailsAtTheSaveAndKeepsTheStoredRecord()
     {
         var options = CreateOptions("insert-existing-key-transaction-");
         await SeedAsync(options, "first", "hello");
@@ -31,8 +31,8 @@ public sealed class JsonColdStoreInsertAndFindTests
         {
             await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
             context.Notes.Add(new NoteEntity { Id = "first", Text = "second" });
-            await context.SaveChangesAsync();
-            await Assert.ThrowsAsync<DbUpdateException>(() => transaction.CommitAsync());
+            await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
+            await transaction.CommitAsync();
         }
 
         Assert.Equal("hello", await ReadTextAsync(options, "first"));
@@ -49,10 +49,10 @@ public sealed class JsonColdStoreInsertAndFindTests
             await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
             var note = new NoteEntity { Id = "first", Text = "second" };
             context.Notes.Add(note);
-            await context.SaveChangesAsync();
+            await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
             note.Text = "third";
-            await context.SaveChangesAsync();
-            await Assert.ThrowsAsync<DbUpdateException>(() => transaction.CommitAsync());
+            await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
+            await transaction.CommitAsync();
         }
 
         Assert.Equal("hello", await ReadTextAsync(options, "first"));
