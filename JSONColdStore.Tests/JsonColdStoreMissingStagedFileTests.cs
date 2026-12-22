@@ -292,7 +292,7 @@ public sealed class JsonColdStoreMissingStagedFileTests
             await using var context = NewContext(root, encrypted);
             await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
             var batch = new JsonColdStoreJournalBatch();
-            var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context.Model), batch);
+            var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context), batch);
             foreach (var name in new[] { "a-first", "a-second", "a-updated" })
                 await store.WriteEntityAsync(new MissingAccount { Id = 1, Name = name }, typeof(MissingAccount));
 
@@ -434,7 +434,7 @@ public sealed class JsonColdStoreMissingStagedFileTests
         await using var context = NewContext(root, encrypted);
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var batch = new JsonColdStoreJournalBatch();
-        var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context.Model), batch);
+        var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context), batch);
         // One save: an add (4), an update (1) and a delete (3). Steps: 0 record 4, 1 record 1, 2 hashes.json, 3 index, 4 delete of 3.
         await store.WriteEntityAsync(new MissingAccount { Id = 4, Name = "d" }, typeof(MissingAccount));
         await store.WriteEntityAsync(new MissingAccount { Id = 1, Name = "a-updated" }, typeof(MissingAccount));

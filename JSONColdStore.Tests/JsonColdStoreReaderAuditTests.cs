@@ -73,7 +73,7 @@ public sealed class JsonColdStoreReaderAuditTests
             var batch = new JsonColdStoreJournalBatch();
             var store = new JsonColdStoreEntityRecordStore(
                 session,
-                JsonColdStoreModelDescriptor.Create(context.Model),
+                JsonColdStoreModelDescriptor.Create(context),
                 batch);
             await store.WriteEntityAsync(new DirectAccount { Id = 1, Name = "overwritten", Version = 5 }, typeof(DirectAccount));
             await store.DeleteEntityAsync(new DirectAccount { Id = 2 }, typeof(DirectAccount));

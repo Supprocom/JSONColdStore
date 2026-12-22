@@ -34,6 +34,18 @@ internal sealed class JsonColdStoreLegacyRecordStore
         _options = options ?? throw new ArgumentNullException(nameof(options));
     }
 
+    /// <summary>Whether the old layout holds any record file for the entity type.</summary>
+    internal bool HasAnyRecordFile(JsonColdStoreEntityDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (descriptor.IsSharedType)
+            return File.Exists(GetSharedRowsPath(descriptor));
+
+        var directory = GetEntityDirectory(descriptor);
+        return LegacyDirectoryExistsAndIsSafe(directory)
+            && Directory.EnumerateFiles(directory, "*.json").Any();
+    }
+
     internal bool RecordExists(JsonColdStoreEntityDescriptor descriptor, string recordId)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
