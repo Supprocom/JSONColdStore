@@ -3770,6 +3770,7 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
     private readonly Dictionary<Type, IReadOnlyList<string[]>> relatedPaths = [];
     private readonly HashSet<Type> prepared = [];
     private readonly HashSet<Type> preparing = [];
+    private readonly HashSet<Type> readsOwned = [];
 
     private bool dropsEnabled;
 
@@ -3870,6 +3871,9 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
             combined = combined is null ? body : Expression.AndAlso(combined, body);
         }
 
+        if (combined is not null && entityType is not null && OwnedMemberSearch.Finds(combined, entityType))
+            readsOwned.Add(entityClrType);
+
         Func<object, bool>? predicate = null;
         if (combined is not null)
         {
@@ -3894,11 +3898,16 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
         CancellationToken cancellationToken)
     {
         var filter = Find(entityClrType);
-        if (filter is null
-            || !relatedPaths.TryGetValue(entityClrType, out var paths)
-            || prepared.Contains(entityClrType))
-        {
+        if (filter is null || prepared.Contains(entityClrType))
             return;
+
+        // Owned objects are loaded after a record is read, so a filter on one can't be asked before that either.
+        if (!relatedPaths.TryGetValue(entityClrType, out var paths))
+        {
+            if (!readsOwned.Contains(entityClrType))
+                return;
+
+            paths = [];
         }
 
         if (!preparing.Add(entityClrType))
@@ -3934,6 +3943,29 @@ internal sealed class JsonColdStoreIncludeFilterResolver(
             keys.Add(KeyOf(record));
         cache[entityClrType] = related => keys.Contains(KeyOf(related));
         prepared.Add(entityClrType);
+    }
+
+    // Whether a filter reads a member with the name of an owned navigation of its type.
+    private sealed class OwnedMemberSearch(HashSet<string> owned) : ExpressionVisitor
+    {
+        private bool found;
+
+        internal static bool Finds(Expression filter, IEntityType entityType)
+        {
+            var search = new OwnedMemberSearch(entityType.GetDerivedTypesInclusive()
+                .SelectMany(type => type.GetNavigations())
+                .Where(navigation => navigation.TargetEntityType.IsOwned())
+                .Select(navigation => navigation.Name)
+                .ToHashSet(StringComparer.Ordinal));
+            search.Visit(filter);
+            return search.found;
+        }
+
+        protected override Expression VisitMember(MemberExpression node)
+        {
+            found |= owned.Contains(node.Member.Name);
+            return base.VisitMember(node);
+        }
     }
 }
 
