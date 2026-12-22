@@ -13,10 +13,12 @@
 If you use complex properties, don't go back to 0.2.0: it deletes their values the next time it saves such a record.
 Security: == on a byte[] property, or on a value type of your own without ToString, matched every record. Now the values are compared.
 Security: EF Core value converters (HasConversion) are not applied and were silently ignored. A model that has one now stops at first use; allow a property with the annotation JSONColdStore:StoreWithoutConverter.
+Security: a query filter (HasQueryFilter) on the join record of a many-to-many relationship was ignored by Include. Now it is applied.
 Security: adding an encryption key to an existing store now encrypts the whole store at the first write, and RequireEncryptedStore refuses store files that are not encrypted.
 Fixed: properties without a public setter came back empty, and the next save kept the empty value.
 Fixed: complex properties were not stored, owned types were not loaded, and queries on a base class left out derived records.
 Fixed: changes inside lists, arrays, sets and dictionaries of built-in types were not saved.
+Fixed: loading a record again with Include overwrote relationships that were changed and not saved yet, and could empty a reference.
 Fixed: a transaction now sees its own saves.
 Fixed: filters on enums found nothing, and filters on dates and times ignored fractions of a second.
 Fixed: HasData rows and seeding callbacks were not run by EnsureCreated.
