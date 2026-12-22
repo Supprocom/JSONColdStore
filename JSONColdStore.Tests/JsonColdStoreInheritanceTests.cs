@@ -322,6 +322,52 @@ public sealed class JsonColdStoreInheritanceTests
         Assert.Equal("hill", ((Fox)context.Animals.Find("f")!).Den);
     }
 
+    [Theory, MemberData(nameof(Modes))]
+    public void AUniqueValueIsUniqueOverAllTypesWhenTheOtherTypesIndexFileIsGone(bool encrypted)
+    {
+        using var context = Seeded(encrypted);
+        var directory = context.Directory;
+        var dogs = JsonColdStoreModelDescriptor.Create(context).FindEntity(typeof(Dog)).EntityName;
+        Directory.Delete(Path.Combine(directory, "entities", JsonColdStoreNameEncoder.EncodePathSegment(dogs), "indexes"), recursive: true);
+
+        using var writer = Open(directory, encrypted);
+        writer.Add(new Cat { Id = "c2", Name = "rex" });
+        Assert.Throws<InvalidOperationException>(() => writer.SaveChanges());
+    }
+
+    [Fact]
+    public void ARecordOfAnotherTypeInTheOldLayoutHoldsItsKeyAndItsUniqueValue()
+    {
+        using var context = Seeded(encrypted: false);
+        var directory = context.Directory;
+        Directory.CreateDirectory(Path.Combine(directory, nameof(Dog)));
+        File.WriteAllText(Path.Combine(directory, nameof(Dog), "old.json"), "{\"Id\":\"old\",\"Name\":\"lion\",\"Barks\":1}");
+
+        using var sameValue = Open(directory, encrypted: false);
+        sameValue.Add(new Cat { Id = "c2", Name = "lion" });
+        Assert.Throws<InvalidOperationException>(() => sameValue.SaveChanges());
+
+        using var sameKey = Open(directory, encrypted: false);
+        sameKey.Add(new Cat { Id = "old", Name = "x" });
+        var exception = Assert.Throws<DbUpdateException>(() => sameKey.SaveChanges());
+        Assert.Contains("already contains a record with the added entity's key", exception.Message);
+    }
+
+    [Theory, MemberData(nameof(Modes))]
+    public void ASeedRowWhoseKeyAnotherTypeHoldsIsLeftOut(bool encrypted)
+    {
+        using var context = Seeded(encrypted);
+        var directory = context.Directory;
+        context.Add(new Dog { Id = "s", Name = "mine" });
+        context.SaveChanges();
+        File.WriteAllText(Path.Combine(directory, "_seed-pending.json"), "{}");
+
+        using var seeding = new SeededZooContext(directory, Configure(encrypted));
+        seeding.Database.EnsureCreated();
+        Assert.Equal("s:Dog", Describe(seeding.Animals.Find("s")!));
+        Assert.False(File.Exists(Path.Combine(directory, "_seed-pending.json")));
+    }
+
     // Writes under the type's own folder without the checks a save makes: what a store of 0.2.0 may hold.
     private static async Task WriteDirectAsync(ZooContext context, string directory, bool encrypted, object entity)
     {
@@ -448,7 +494,7 @@ public sealed class JsonColdStoreInheritanceTests
         public double Side { get; set; }
     }
 
-    public sealed class ZooContext(string directory, Action<JsonColdStoreOptionsBuilder> configure) : DbContext
+    public class ZooContext(string directory, Action<JsonColdStoreOptionsBuilder> configure) : DbContext
     {
         public string Directory { get; } = directory;
 
@@ -468,6 +514,16 @@ public sealed class JsonColdStoreInheritanceTests
                 x.HasDiscriminator<string>("Kind").HasValue<Animal>("ANY").HasValue<Dog>("DOG").HasValue<Cat>("CAT").HasValue<Puppy>("PUP").HasValue<Fox>("FOX").HasValue<Wolf>("WOLF");
             });
             modelBuilder.Entity<Owner>().HasOne(o => o.Pet).WithMany().HasForeignKey(o => o.PetId);
+        }
+    }
+
+    public sealed class SeededZooContext(string directory, Action<JsonColdStoreOptionsBuilder> configure)
+        : ZooContext(directory, configure)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            base.OnModelCreating(modelBuilder);
+            modelBuilder.Entity<Cat>().HasData(new Cat { Id = "s", Name = "seed", Lives = 1 });
         }
     }
 
