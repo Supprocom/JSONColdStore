@@ -1593,6 +1593,25 @@ internal static class JsonColdStoreQueryExecutor
         LambdaExpression filter)
         where TEntity : class
     {
+        // A property of a type of one's own is compared the way EF Core compares it (the property's value
+        // comparer: the type's Equals), not by reference and not by text.
+        if (TryCreateSeek(queryContext, filter) is { Value: { } value } seek
+            && !JsonColdStoreKeyDescriptor.ReadsBackExactly(value.GetType())
+            && typeof(TEntity).GetProperty(seek.PropertyName) is { } clrProperty
+            && queryContext.Context.Model.FindEntityType(typeof(TEntity))?.FindProperty(seek.PropertyName) is { } property)
+        {
+            var comparer = property.GetValueComparer();
+            if (!comparer.Equals(value, JsonColdStoreEntityRecordStore.ReadBack(value)))
+            {
+                throw Unsupported(
+                    $"A record can't be found by a value of type {value.GetType().Name}: stored, it is not read back as a value "
+                    + "that equals the one given. The type needs Equals (value equality, as EF Core compares keys) "
+                    + "and a public constructor or settable properties that restore its value from JSON.");
+            }
+
+            return entity => comparer.Equals(clrProperty.GetValue(entity), value);
+        }
+
         return CompileLambda<TEntity, bool>(queryContext, filter);
     }
 
