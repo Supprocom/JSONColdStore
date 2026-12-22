@@ -29,6 +29,36 @@ internal static class JsonColdStoreIndexLookup
 {
     internal const string NullKeyText = "<null>";
 
+    // A converted property is looked up by the text of the converted value. Where that text is not exact, or
+    // the converter gives another value each time, every entry is a candidate. The filter always runs on top.
+    internal static JsonColdStoreLookup ForIndex(JsonColdStorePropertyDescriptor property, object? value)
+    {
+        if (!property.IsConverted || value is null || !TryConvert(property.ClrType, value, out var converted))
+            return ForIndex(property.ClrType, value);
+
+        var exact = property.Conversion!.IsStable(converted)
+            && property.ToStored(converted) is var stored
+            && (stored is byte[] || Classify(stored) is TextKind.Exact or TextKind.Shortened);
+        return new JsonColdStoreLookup(
+            exact ? JsonColdStoreLookupKind.Key : JsonColdStoreLookupKind.All,
+            converted,
+            ExactText: false);
+    }
+
+    internal static JsonColdStoreLookup? ForKey(JsonColdStorePropertyDescriptor property, object? value)
+    {
+        if (!property.IsConverted || value is null || !TryConvert(property.ClrType, value, out var converted))
+            return ForKey(property.ClrType, value);
+
+        var stored = property.ToStored(converted);
+        return stored is not byte[] && string.IsNullOrWhiteSpace(Convert.ToString(stored, CultureInfo.InvariantCulture))
+            ? new JsonColdStoreLookup(JsonColdStoreLookupKind.None, converted, ExactText: false)
+            : new JsonColdStoreLookup(JsonColdStoreLookupKind.Key, converted, ExactText: false);
+    }
+
+    internal static Func<string, bool>? KeyNameMatcher(JsonColdStorePropertyDescriptor property, object value) =>
+        property.IsConverted ? null : KeyNameMatcher(property.ClrType, value);
+
     // Index lookup: always possible, as wide as the value needs.
     internal static JsonColdStoreLookup ForIndex(Type propertyType, object? value)
     {

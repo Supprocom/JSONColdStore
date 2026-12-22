@@ -404,6 +404,13 @@ public sealed class JsonColdStoreBoundFilesTests
         else
             await File.WriteAllBytesAsync(file, earlier);
 
+        // A save reads each of these documents, so without the repair it stops.
+        await using (var context = Open(directory, key))
+        {
+            context.Customers.Add(NewCustomer(20));
+            await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+        }
+
         await using var repaired = Open(directory, key);
         var result = await repaired.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
 
@@ -412,6 +419,37 @@ public sealed class JsonColdStoreBoundFilesTests
             path => Path.GetFileName(path) == Path.GetFileName(file));
         Assert.Equal(3, (await repaired.Customers.ToListAsync()).Count);
         _ = await repaired.Customers.Where(customer => customer.City == Marker("CITY1") + "x").ToListAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACounterFileThatWasPutBackOrRemovedIsRefused(bool removed)
+    {
+        using var key = NewKey();
+        var directory = await NewStoreAsync(key);
+        var file = Path.Combine(directory, "_transactions", "counters.json");
+        JsonColdStoreOptions options;
+        await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(Options(directory, key)))
+        {
+            options = session.Options;
+            await JsonColdStoreCounters.WriteAsync(options, new Dictionary<string, ulong> { ["rowversion"] = 1 }, default);
+            var earlier = await File.ReadAllBytesAsync(file);
+            await JsonColdStoreCounters.WriteAsync(options, new Dictionary<string, ulong> { ["rowversion"] = 2 }, default);
+            if (removed)
+                File.Delete(file);
+            else
+                await File.WriteAllBytesAsync(file, earlier);
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => JsonColdStoreCounters.ReadAsync(options, default));
+
+        await using var context = Open(directory, key);
+        var result = await context.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
+        Assert.Contains(
+            removed ? result.MissingFiles : result.ChangedFiles,
+            path => Path.GetFileName(path) == "counters.json");
+        await context.Database.VerifyJsonColdStoreAsync();
     }
 
     // The files as releases before this format wrote them: the same content in the first format.

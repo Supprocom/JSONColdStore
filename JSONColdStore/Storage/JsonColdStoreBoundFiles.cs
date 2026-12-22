@@ -203,6 +203,7 @@ internal static class JsonColdStoreHeads
         }
 
         Set(heads, ["_model.json"], ReadIfExists(ModelPath(options)));
+        Set(heads, JsonColdStoreCounters.Segments, ReadIfExists(CountersPath(options)));
         batch.Stage([FileName], Encode(options, heads));
         await CommitAsync(options, protectManifests, batch, cancellationToken).ConfigureAwait(false);
     }
@@ -329,6 +330,8 @@ internal static class JsonColdStoreHeads
 
         if (JsonColdStoreFileSystem.FileExists(ModelPath(options)))
             documents.Add("_model.json");
+        if (JsonColdStoreFileSystem.FileExists(CountersPath(options)))
+            documents.Add(string.Join('/', JsonColdStoreCounters.Segments));
 
         if (heads is null)
             return taken;
@@ -400,6 +403,9 @@ internal static class JsonColdStoreHeads
     private static string ModelPath(JsonColdStoreOptions options) =>
         JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, "_model.json");
 
+    private static string CountersPath(JsonColdStoreOptions options) =>
+        JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, JsonColdStoreCounters.Segments);
+
     private static Dictionary<string, string> DecodeHashes(JsonColdStoreOptions options, string[] segments, byte[] bytes)
     {
         var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, options, JsonColdStoreFilePath.Of(segments));
@@ -410,6 +416,7 @@ internal static class JsonColdStoreHeads
 
     private static bool Covers(IReadOnlyList<string> target) =>
         (target.Count == 1 && target[0] == "_model.json")
+        || target.SequenceEqual(JsonColdStoreCounters.Segments)
         || (target.Count == 3 && target[0] == "entities" && target[2] == "hashes.json")
         || (target.Count == 4 && target[0] == "entities" && target[2] == "indexes");
 

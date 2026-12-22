@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -12,12 +13,57 @@ namespace JSONColdStore.Storage;
 /// </summary>
 internal sealed class JsonColdStoreJournalBatch
 {
-    private readonly Dictionary<string, int> _positions = new(StringComparer.Ordinal);
-    private readonly List<JsonColdStoreJournalPlannedFile> _files = [];
+    // Immutable, so that the copy a save stages into costs nothing and shares all it doesn't change.
+    private ImmutableDictionary<string, int> _positions = ImmutableDictionary<string, int>.Empty;
+    private ImmutableList<JsonColdStoreJournalPlannedFile> _files = [];
+    private ImmutableDictionary<string, IJsonColdStoreBatchDocument> _documents =
+        ImmutableDictionary<string, IJsonColdStoreBatchDocument>.Empty;
+    // Per entity folder, the names of the records this batch writes or has written.
+    private ImmutableDictionary<string, ImmutableHashSet<string>> _recordNames =
+        ImmutableDictionary<string, ImmutableHashSet<string>>.Empty;
+    // The same names without case, for folders that ignore it.
+    private ImmutableDictionary<string, ImmutableHashSet<string>> _recordNamesIgnoringCase =
+        ImmutableDictionary<string, ImmutableHashSet<string>>.Empty;
+
+    /// <summary>
+    /// With <paramref name="keepsDocuments"/>, as for a transaction, the hash and index documents are held parsed
+    /// until the commit instead of being written into the batch at every change.
+    /// </summary>
+    internal JsonColdStoreJournalBatch(bool keepsDocuments = false) => KeepsDocuments = keepsDocuments;
+
+    internal bool KeepsDocuments { get; }
+
+    /// <summary>
+    /// In a transaction's batch: a save of this batch has brought the store's files in line with the model, so
+    /// later saves don't read <c>_model.json</c> again. The writer lock is held, so nobody else changes it.
+    /// </summary>
+    internal bool ModelCatalogInLine { get; set; }
 
     internal bool IsEmpty => _files.Count == 0;
 
+    /// <summary>The changes in the order they were first made. A held document's content is empty until <see cref="Materialize"/>.</summary>
     internal IReadOnlyList<JsonColdStoreJournalPlannedFile> Files => _files;
+
+    internal void StageDocument(string[] target, IJsonColdStoreBatchDocument document)
+    {
+        Set(target, []);
+        _documents = _documents.SetItem(Key(target), document);
+    }
+
+    internal IJsonColdStoreBatchDocument? FindDocument(IReadOnlyList<string> target) =>
+        _documents.IsEmpty ? null : _documents.GetValueOrDefault(Key(target));
+
+    /// <summary>Writes every held document into its place in the batch.</summary>
+    internal void Materialize()
+    {
+        foreach (var (key, document) in _documents)
+        {
+            var position = _positions[key];
+            _files = _files.SetItem(position, _files[position] with { Content = document.ToFileBytes(_files[position].Target) });
+        }
+
+        _documents = _documents.Clear();
+    }
 
     internal void Stage(string[] target, byte[] content) => Set(target, content);
 
@@ -25,19 +71,26 @@ internal sealed class JsonColdStoreJournalBatch
 
     internal void Clear()
     {
-        _positions.Clear();
-        _files.Clear();
+        _positions = _positions.Clear();
+        _files = _files.Clear();
+        _documents = _documents.Clear();
+        _recordNames = _recordNames.Clear();
+        _recordNamesIgnoringCase = _recordNamesIgnoringCase.Clear();
+        ModelCatalogInLine = false;
     }
 
     /// <summary>A batch with the same changes, to stage a save into: kept only if the whole save succeeds.</summary>
     internal JsonColdStoreJournalBatch Clone()
     {
-        var clone = new JsonColdStoreJournalBatch();
-        foreach (var (key, position) in _positions)
-            clone._positions[key] = position;
-
-        clone._files.AddRange(_files);
-        return clone;
+        return new JsonColdStoreJournalBatch(KeepsDocuments)
+        {
+            _positions = _positions,
+            _files = _files,
+            _documents = _documents,
+            _recordNames = _recordNames,
+            _recordNamesIgnoringCase = _recordNamesIgnoringCase,
+            ModelCatalogInLine = ModelCatalogInLine,
+        };
     }
 
     /// <summary>
@@ -48,13 +101,21 @@ internal sealed class JsonColdStoreJournalBatch
     {
         if (_positions.TryGetValue(Key(target), out var position))
         {
-            content = _files[position].Content;
+            content = _documents.TryGetValue(Key(target), out var document)
+                ? document.ToFileBytes(_files[position].Target)
+                : _files[position].Content;
             return true;
         }
 
         content = null;
         return false;
     }
+
+    internal IEnumerable<string> RecordNames(string entityFolder) =>
+        _recordNames.GetValueOrDefault(entityFolder) ?? Enumerable.Empty<string>();
+
+    internal bool HoldsRecordNameIgnoringCase(string entityFolder, string name) =>
+        _recordNamesIgnoringCase.GetValueOrDefault(entityFolder)?.Contains(name) == true;
 
     private void Set(string[] target, byte[]? content)
     {
@@ -67,16 +128,28 @@ internal sealed class JsonColdStoreJournalBatch
                 + "(a key, or the name of an entity or index, is too long). Nothing was changed.");
         }
 
+        // A delete leaves the name listed: whoever reads the list asks for the record anyway.
+        if (content is not null && target.Length == 4 && target[0] == "entities" && target[2] == "records")
+        {
+            var name = Path.GetFileNameWithoutExtension(target[3]);
+            var names = _recordNames.GetValueOrDefault(target[1]) ?? ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal);
+            _recordNames = _recordNames.SetItem(target[1], names.Add(name));
+            var caseless = _recordNamesIgnoringCase.GetValueOrDefault(target[1])
+                ?? ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase);
+            _recordNamesIgnoringCase = _recordNamesIgnoringCase.SetItem(target[1], caseless.Add(name));
+        }
+
         var key = Key(target);
+        _documents = _documents.Remove(key);
         var file = new JsonColdStoreJournalPlannedFile(target, content);
         if (_positions.TryGetValue(key, out var position))
         {
-            _files[position] = file;
+            _files = _files.SetItem(position, file);
             return;
         }
 
-        _positions[key] = _files.Count;
-        _files.Add(file);
+        _positions = _positions.Add(key, _files.Count);
+        _files = _files.Add(file);
     }
 
     private static string Key(IReadOnlyList<string> target) => string.Join('/', target);
@@ -188,7 +261,8 @@ internal sealed class JsonColdStoreJournal
                 _unfinished);
         }
 
-        JsonColdStoreHeads.AddTo(_options, batch);
+        batch.Materialize();
+        await StageDocumentHeadsAsync(batch, cancellationToken).ConfigureAwait(false);
         var entry = await StageAsync(batch, cancellationToken).ConfigureAwait(false);
         batch.Clear();
 
@@ -203,6 +277,16 @@ internal sealed class JsonColdStoreJournal
         {
             _unfinished = exception;
         }
+    }
+
+    /// <summary>
+    /// The one place where every file of a commit has its final bytes (held documents are written out) and nothing
+    /// is staged on disk yet: what is derived from those bytes, as <c>_heads.json</c>, is staged into the batch here.
+    /// </summary>
+    private Task StageDocumentHeadsAsync(JsonColdStoreJournalBatch batch, CancellationToken cancellationToken)
+    {
+        JsonColdStoreHeads.AddTo(_options, batch);
+        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -478,6 +562,9 @@ internal sealed class JsonColdStoreJournal
             try
             {
                 var bytes = JsonColdStoreFileReader.ReadAllBytesShared(hashesPath);
+                // A hashes.json step that is gone leaves the old file, which a conversion under way may still have plain.
+                if (hashesLook.State != PublishState.Missing)
+                    JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "hash", hashesPath);
                 var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, _options, JsonColdStoreFilePath.Of(hashesTarget));
                 var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
                 var recordId = JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(look.TargetPath));

@@ -4,8 +4,8 @@ using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
 
-// A change inside an object of one's own, a list of such objects or a byte[] is not seen by SaveChanges. The release
-// notes name the ways around it: mark the property as modified, or set a new value.
+// A change inside an object of one's own or a list of such objects is seen by SaveChanges, marked or not. A change of
+// one byte of a byte[] is not: mark the property as modified, or set a new value.
 public sealed class JsonColdStoreMarkedChangeTests
 {
     public sealed class Details
@@ -42,14 +42,14 @@ public sealed class JsonColdStoreMarkedChangeTests
     // the change, and whether SaveChanges then writes the record
     private static readonly Dictionary<string, (Action<NoteContext, Note> Change, bool Saved)> Changes = new()
     {
-        ["inside an object"] = ((c, n) => n.Details.Text = "b", false),
+        ["inside an object"] = ((c, n) => n.Details.Text = "b", true),
         ["inside an object, marked"] = ((c, n) =>
         {
             n.Details.Text = "b";
             c.Entry(n).Property(x => x.Details).IsModified = true;
         }, true),
         ["a new object"] = ((c, n) => n.Details = new Details { Text = "b" }, true),
-        ["inside an object in a list"] = ((c, n) => n.History[0].Tags.Add("b"), false),
+        ["inside an object in a list"] = ((c, n) => n.History[0].Tags.Add("b"), true),
         ["inside an object in a list, marked"] = ((c, n) =>
         {
             n.History[0].Tags.Add("b");

@@ -1135,12 +1135,12 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         {
             await using var transaction = await context.Database.BeginTransactionAsync(
                 IsolationLevel.Serializable);
-            context.Entities.Update(new WritableEntity
+            context.Entities.Add(new WritableEntity
             {
                 Id = validId,
                 Value = "valid-transaction-value",
             });
-            context.Entities.Update(new WritableEntity
+            context.Entities.Add(new WritableEntity
             {
                 Id = duplicateId,
                 Value = "reserved-transaction-value",

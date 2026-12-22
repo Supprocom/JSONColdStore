@@ -48,7 +48,11 @@ internal static class JsonColdStoreOwnedCleanup
                 .ConfigureAwait(false);
             var owned = groups.Values.SelectMany(group => group).ToList();
             foreach (var instance in owned)
-                found.Add(new JsonColdStoreOwnedRecord(target, target.CreateRecordIdFromEntity(instance), instance));
+                found.Add(new JsonColdStoreOwnedRecord(
+                    target,
+                    await store.ResolveRecordIdAsync(target, target.Key.GetKeyValues(instance), cancellationToken)
+                        .ConfigureAwait(false),
+                    instance));
 
             if (owned.Count > 0)
             {

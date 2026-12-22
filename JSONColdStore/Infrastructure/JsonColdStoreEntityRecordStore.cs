@@ -12,7 +12,7 @@ using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
 
-internal sealed class JsonColdStoreEntityRecordStore
+internal sealed partial class JsonColdStoreEntityRecordStore
 {
     private static readonly JsonSerializerOptions EntityWriteJsonOptions = new()
     {
@@ -22,6 +22,7 @@ internal sealed class JsonColdStoreEntityRecordStore
     private static readonly JsonSerializerOptions EntityReadJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = JsonColdStoreMembers.Resolver,
         Converters = { new JsonStringEnumConverter(), new NullableGuidConverter(), new JsonColdStoreDateTimeText.Converter() },
     };
 
@@ -69,6 +70,8 @@ internal sealed class JsonColdStoreEntityRecordStore
             session.Options,
             session.Metadata.Policy.EncryptionEnabled,
             _batch);
+        if (_modelDescriptor.HasConversions)
+            ResolveStoredForms();
     }
 
     /// <summary>Whether the store's indexes still wait for their one-time rebuild (a store written before 0.2.0).</summary>
@@ -186,6 +189,9 @@ internal sealed class JsonColdStoreEntityRecordStore
 
     internal JsonColdStoreModelDescriptor ModelDescriptor => _modelDescriptor;
 
+    /// <summary>The options of the open session, which know the store's format.</summary>
+    internal JsonColdStoreOptions Options => _session.Options;
+
     /// <summary>Asked once per store instance, and only when a key with an encoded name needs it.</summary>
     internal bool FolderIgnoresCase => _folderIgnoresCase ??= JsonColdStoreKeyCheck.FolderIgnoresCase(_session.Options);
 
@@ -261,7 +267,7 @@ internal sealed class JsonColdStoreEntityRecordStore
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
         await BuildMissingIndexFilesAsync(descriptor, cancellationToken);
-        var recordId = descriptor.CreateRecordIdFromEntity(entity, updateEntry);
+        var recordId = await ResolveRecordIdAsync(descriptor, descriptor.Key.GetKeyValues(entity, updateEntry), cancellationToken);
         await EnsureUniqueIndexesAsync(
             descriptor,
             entity,
@@ -273,6 +279,8 @@ internal sealed class JsonColdStoreEntityRecordStore
             descriptor.CreateRecordPayload(entity, updateEntry),
             EntityWriteJsonOptions);
 
+        if (JsonColdStoreNameEncoder.IsExactId(recordId))
+            StageExactNamesFormat(_batch);
         var hash = _session.Records.StageRecordWrite(_batch, descriptor.EntityName, recordId, payload);
         await _hashStore.SetAsync(descriptor.EntityName, recordId, hash, cancellationToken);
         await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry, cancellationToken);
@@ -321,7 +329,7 @@ internal sealed class JsonColdStoreEntityRecordStore
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
         await BuildMissingIndexFilesAsync(descriptor, cancellationToken);
-        var recordId = descriptor.CreateRecordIdFromEntity(entity, updateEntry);
+        var recordId = await ResolveRecordIdAsync(descriptor, descriptor.Key.GetKeyValues(entity, updateEntry), cancellationToken);
         await EnsureUniqueIndexesAsync(
             descriptor,
             entity,
@@ -352,7 +360,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(descriptor);
 
         object? found = null;
-        string? foundIn = null;
+        JsonColdStoreEntityDescriptor? foundIn = null;
         foreach (var type in _modelDescriptor.TypesToRead(descriptor))
         {
             var entity = await ReadOwnEntityAsync(type, keyValue, cancellationToken).ConfigureAwait(false);
@@ -361,54 +369,259 @@ internal sealed class JsonColdStoreEntityRecordStore
 
             // Version 0.2.0 allowed one key under two types of a hierarchy. Never answer with one of them.
             if (found is not null)
-                throw KeyInTwoTypes(descriptor.Key.CreateRecordIdFromValues(descriptor.Key.ToKeyValues(keyValue)), foundIn!, type.EntityName);
+            {
+                var keyValues = descriptor.Key.ToKeyValues(keyValue);
+                var (firstId, _) = await FindRecordIdAsync(foundIn!, keyValues, cancellationToken).ConfigureAwait(false);
+                var (secondId, _) = await FindRecordIdAsync(type, keyValues, cancellationToken).ConfigureAwait(false);
+                throw KeyInTwoTypes(
+                    descriptor.Key.DescribeKey(keyValues),
+                    (foundIn!.EntityName, firstId!),
+                    (type.EntityName, secondId!));
+            }
 
             found = entity;
-            foundIn = type.EntityName;
+            foundIn = type;
         }
 
         return found;
     }
 
-    internal static InvalidOperationException KeyInTwoTypes(string recordId, string firstType, string secondType) =>
+    internal static InvalidOperationException KeyInTwoTypes(
+        string key,
+        (string Entity, string RecordId) first,
+        (string Entity, string RecordId) second) =>
         new(
-            $"The key '{recordId}' is stored under two types of one hierarchy: '{firstType}' and '{secondType}' "
-            + $"(the files entities/{firstType}/records/{recordId} and entities/{secondType}/records/{recordId} in the store folder, "
+            $"The key {key} is stored under two types of one hierarchy: '{first.Entity}' and '{second.Entity}' "
+            + $"(the files {RecordFile(first)} and {RecordFile(second)} in the store folder, "
             + "names as the store writes them). Version 0.2.0 allowed this. Delete or move one of the two records "
             + "(list both with AsNoTracking and no filter by the key, or query each type on its own), then call VerifyJsonColdStoreAsync.");
 
-    private async Task<object?> ReadOwnEntityAsync(
+    // In the same journal entry as the first record with such a name. Asked of the batch, not remembered in the
+    // session: a save that is refused takes its batch with it.
+    private void StageExactNamesFormat(JsonColdStoreJournalBatch batch)
+    {
+        string[] target = [JsonColdStoreCatalog.StoreFileName];
+        if (_session.Metadata.FormatVersion >= JsonColdStoreCatalog.ExactNamesFormatVersion || batch.TryGet(target, out _))
+            return;
+
+        batch.Stage(
+            target,
+            new JsonColdStoreCatalog(_session.Options).CreateMetadataBytes(
+                _session.Metadata with { FormatVersion = JsonColdStoreCatalog.ExactNamesFormatVersion }));
+    }
+
+    private static string RecordFile((string Entity, string RecordId) record) =>
+        $"entities/{JsonColdStoreNameEncoder.EncodePathSegment(record.Entity)}/records/"
+        + JsonColdStoreNameEncoder.EncodeRecordName(record.RecordId);
+
+    // Whether the type itself (not a derived one) stores a record of this key, the saves of a transaction included.
+    internal async Task<bool> IsStoredAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlyList<object?> keyValues,
+        CancellationToken cancellationToken)
+    {
+        await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+        return (await FindRecordIdAsync(descriptor, keyValues, cancellationToken).ConfigureAwait(false)).RecordId is not null;
+    }
+
+    // For the message about a key that is not stored: the other key that the file of its name holds, or nothing.
+    internal async Task<string> DescribeNameHolderAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlyList<object?> keyValues,
+        CancellationToken cancellationToken)
+    {
+        var name = JsonColdStoreKeyNames.For(descriptor.Key, keyValues).OldId;
+        if (descriptor.Key.NeverEncodedName || name is null || !HasRecord(descriptor, name))
+            return "";
+
+        try
+        {
+            var stored = await ReadStoredKeysAsync(descriptor, name, cancellationToken).ConfigureAwait(false);
+            if (stored.Count == 0 || IsKey(descriptor, stored[0], keyValues))
+                return "";
+
+            return " (the file of that name holds key "
+                + (descriptor.Key.ReadsBackExactly()
+                    ? descriptor.Key.DescribeKey(stored[0].Values)
+                    : "(" + string.Join(", ", stored[0].Json) + ")")
+                + ")";
+        }
+        catch (Exception exception) when (JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
+        {
+            // A record that can't be read says nothing about its key.
+            return "";
+        }
+    }
+
+    internal async Task<object?> ReadOwnEntityAsync(
         JsonColdStoreEntityDescriptor descriptor,
         object keyValue,
         CancellationToken cancellationToken)
     {
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         var keyValues = descriptor.Key.ToKeyValues(keyValue);
-        var recordId = descriptor.Key.CreateRecordIdFromValues(keyValues);
-        // A key that may share its record name with another key is found only when the file holds that key.
-        var mustHoldKey = descriptor.Key.NeedsCheck(keyValues)
-            || (!descriptor.Key.NeverEncodedName && !JsonColdStoreNameEncoder.IsReadableRecordName(recordId) && FolderIgnoresCase);
+        var (recordId, compared) = await FindRecordIdAsync(descriptor, keyValues, cancellationToken).ConfigureAwait(false);
+        if (recordId is null)
+            return null;
+
         if (_session.Records.RecordExists(descriptor.EntityName, recordId))
         {
             var record = await _session.Records.ReadNamedRecordAsync(
                 descriptor.EntityName,
                 recordId,
                 cancellationToken);
-            var entity = DeserializeEntity(record, descriptor, checkFileName: !mustHoldKey);
-            return !mustHoldKey || HoldsKey(descriptor, entity, record.Payload, keyValues) ? entity : null;
+            return DeserializeEntity(record, descriptor, checkFileName: !compared);
         }
 
-        if (_session.LegacyRecords.RecordExists(descriptor, recordId))
+        var payload = await _session.LegacyRecords.ReadRecordAsync(
+            descriptor,
+            recordId,
+            cancellationToken);
+        return DeserializeEntity(payload, descriptor);
+    }
+
+    // The record id a save of this key writes to or removes: the one that holds the key, or for a key that is
+    // not stored a free one. One answer per key for the whole save.
+    private readonly Dictionary<(string Entity, string Key), string> _resolved = [];
+    private readonly HashSet<(string Entity, string Name)> _claimedNames = [];
+    private readonly Dictionary<string, string[]> _listedRecordIds = new(StringComparer.Ordinal);
+
+    internal async Task<string> ResolveRecordIdAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlyList<object?> keyValues,
+        CancellationToken cancellationToken = default)
+    {
+        // A key of one integer or Guid has one name.
+        if (descriptor.Key.NeverEncodedName)
+            return descriptor.Key.CreateRecordIdFromValues(keyValues);
+
+        var cacheKey = (descriptor.EntityName, JsonColdStoreKeyNames.ExactText(descriptor.Key, keyValues));
+        if (_resolved.TryGetValue(cacheKey, out var known))
+            return known;
+
+        var (found, _) = await FindRecordIdAsync(descriptor, keyValues, cancellationToken).ConfigureAwait(false);
+        var recordId = found;
+        if (recordId is null)
         {
-            var payload = await _session.LegacyRecords.ReadRecordAsync(
-                descriptor,
-                recordId,
-                cancellationToken);
-            var entity = DeserializeEntity(payload, descriptor);
-            return !mustHoldKey || HoldsKey(descriptor, entity, payload, keyValues) ? entity : null;
+            var names = JsonColdStoreKeyNames.For(descriptor.Key, keyValues);
+            // The old name is taken when a file has it, or a record of this save: on a folder that ignores
+            // case also under another case.
+            recordId = names.OldIsExact
+                && !_session.Records.RecordExists(descriptor.EntityName, names.OldId!)
+                && !_session.LegacyRecords.RecordExists(descriptor, names.OldId!)
+                && !_claimedNames.Contains(ClaimedName(descriptor, names.OldId!))
+                // On a folder that ignores case an earlier save of the transaction may have the name in another case.
+                && !(FolderIgnoresCase && _session.Records.IsNameStagedIgnoringCase(descriptor.EntityName, names.OldId!))
+                    ? names.OldId!
+                    : names.ExactId;
         }
 
-        return null;
+        _claimedNames.Add(ClaimedName(descriptor, recordId));
+        _resolved[cacheKey] = recordId;
+        return recordId;
+    }
+
+    private (string, string) ClaimedName(JsonColdStoreEntityDescriptor descriptor, string recordId)
+    {
+        var name = JsonColdStoreNameEncoder.EncodeRecordName(recordId);
+        return (descriptor.EntityName, FolderIgnoresCase ? name.ToUpperInvariant() : name);
+    }
+
+    // The record that holds exactly this key, or null. Compared tells whether its own key was read for that.
+    internal async Task<(string? RecordId, bool Compared)> FindRecordIdAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlyList<object?> keyValues,
+        CancellationToken cancellationToken = default)
+    {
+        if (descriptor.Key.NeverEncodedName)
+        {
+            var only = descriptor.Key.CreateRecordIdFromValues(keyValues);
+            return (HasRecord(descriptor, only) ? only : null, false);
+        }
+
+        var names = JsonColdStoreKeyNames.For(descriptor.Key, keyValues);
+        var hasOld = names.OldId is not null && HasRecord(descriptor, names.OldId);
+        var hasExact = _session.Records.RecordExists(descriptor.EntityName, names.ExactId);
+        var severalSpellings = JsonColdStoreKeyNames.HasSeveralSpellings(descriptor.Key);
+        var mustCompare = hasExact
+            || severalSpellings
+            || descriptor.Key.NeedsCheck(keyValues)
+            || (hasOld && !JsonColdStoreNameEncoder.IsReadableRecordName(names.OldId!) && FolderIgnoresCase);
+        if (!mustCompare)
+            return (hasOld ? names.OldId : null, false);
+
+        var holders = new List<string>(1);
+        if (hasOld && await RecordHoldsKeyAsync(descriptor, names.OldId!, keyValues, cancellationToken).ConfigureAwait(false))
+            holders.Add(names.OldId!);
+        if (hasExact && await RecordHoldsKeyAsync(descriptor, names.ExactId, keyValues, cancellationToken).ConfigureAwait(false))
+            holders.Add(names.ExactId);
+        if (severalSpellings)
+        {
+            foreach (var other in OtherSpellings(descriptor, keyValues))
+            {
+                if (other != names.OldId && other != names.ExactId
+                    && await RecordHoldsKeyAsync(descriptor, other, keyValues, cancellationToken).ConfigureAwait(false))
+                {
+                    holders.Add(other);
+                }
+            }
+        }
+
+        if (holders.Count > 1)
+            throw KeyStoredTwice(descriptor, holders[0], holders[1]);
+
+        return (holders.Count == 1 ? holders[0] : null, true);
+    }
+
+    private bool HasRecord(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
+        _session.Records.RecordExists(descriptor.EntityName, recordId)
+        || _session.LegacyRecords.RecordExists(descriptor, recordId);
+
+    // A current file decides for its name; a legacy file counts only where there is no current one.
+    private async Task<bool> RecordHoldsKeyAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        IReadOnlyList<object?> keyValues,
+        CancellationToken cancellationToken)
+    {
+        var stored = await ReadStoredKeysAsync(descriptor, recordId, cancellationToken).ConfigureAwait(false);
+        return stored.Count > 0 && IsKey(descriptor, stored[0], keyValues);
+    }
+
+    // The records whose name can be another spelling of the key, from the names in the folder. Exact names
+    // and keys of several parts can't be judged by name and are opened.
+    private IEnumerable<string> OtherSpellings(
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlyList<object?> keyValues)
+    {
+        if (!_listedRecordIds.TryGetValue(descriptor.EntityName, out var listed))
+        {
+            listed =
+            [
+                .. _session.Records.ListStoredRecordIds(descriptor.EntityName)
+                    .Union(_session.Records.ListStagedRecordIds(descriptor.EntityName), StringComparer.Ordinal),
+            ];
+            _listedRecordIds[descriptor.EntityName] = listed;
+        }
+
+        var matcher = keyValues.Count == 1 && keyValues[0] is { } value
+            ? JsonColdStoreIndexLookup.KeyNameMatcher(descriptor.Key.Properties[0], value)
+            : null;
+        return listed.Where(recordId =>
+            matcher is null || JsonColdStoreNameEncoder.IsExactId(recordId) || matcher(recordId));
+    }
+
+    internal static InvalidOperationException KeyStoredTwice(
+        JsonColdStoreEntityDescriptor descriptor,
+        string first,
+        string second)
+    {
+        string FileOf(string recordId) =>
+            $"entities/{JsonColdStoreNameEncoder.EncodePathSegment(descriptor.EntityName)}/records/"
+            + JsonColdStoreNameEncoder.EncodeRecordName(recordId);
+        return new InvalidOperationException(
+            $"The store holds this key twice: {FileOf(first)} and {FileOf(second)}. Decide which one is right, move "
+            + "the other file out of the store's folder, then call RebuildJsonColdStoreIndexesAsync().");
     }
 
     private static bool HoldsKey(
@@ -439,10 +652,19 @@ internal sealed class JsonColdStoreEntityRecordStore
     internal static bool IsKey(
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreStoredKey stored,
-        IReadOnlyList<object?> requested) =>
-        descriptor.Key.ReadsBackExactly()
+        IReadOnlyList<object?> requested)
+    {
+        bool SameStoredText() => Enumerable.Range(0, stored.Json.Count)
+            .All(i => ToJson(descriptor.Key.ToProviderKeyValue(i, requested[i])) == stored.Json[i]);
+
+        // A converted key is the same when it is stored as the same value, or when its comparer says so.
+        if (descriptor.Key.Properties.Any(property => property.IsConverted))
+            return SameStoredText() || descriptor.Key.KeysEqual(stored.Values, requested);
+
+        return descriptor.Key.ReadsBackExactly()
             ? descriptor.Key.KeysEqual(stored.Values, requested)
-            : Enumerable.Range(0, stored.Json.Count).All(i => ToJson(requested[i]) == stored.Json[i]);
+            : SameStoredText();
+    }
 
     internal static string ToJson(object? value) =>
         value is null ? "null" : JsonSerializer.Serialize(value, value.GetType(), EntityWriteJsonOptions);
@@ -486,17 +708,23 @@ internal sealed class JsonColdStoreEntityRecordStore
     {
         var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
         var results = new List<TEntity>();
-        var foundIn = new Dictionary<string, string>(StringComparer.Ordinal);
+        var foundIn = new Dictionary<string, (string Entity, string RecordId)>(StringComparer.Ordinal);
         foreach (var type in _modelDescriptor.TypesToRead(descriptor))
         {
             foreach (var (recordId, entity) in await ReadOwnEntitiesByKeyNameAsync(type, mightMatch, cancellationToken)
                 .ConfigureAwait(false))
             {
                 // One key under two types of a hierarchy is never answered with one of them (see ReadEntityAsync).
-                if (foundIn.TryGetValue(recordId, out var first))
-                    throw KeyInTwoTypes(recordId, first, type.EntityName);
+                var identity = JsonColdStoreKeyNames.Identity(type, entity);
+                if (foundIn.TryGetValue(identity, out var first))
+                {
+                    throw KeyInTwoTypes(
+                        type.Key.DescribeKey(type.Key.GetKeyValues(entity)),
+                        first,
+                        (type.EntityName, recordId));
+                }
 
-                foundIn[recordId] = type.EntityName;
+                foundIn[identity] = (type.EntityName, recordId);
                 results.Add((TEntity)entity);
             }
         }
@@ -516,7 +744,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         {
             cancellationToken.ThrowIfCancellationRequested();
             seenRecordIds.Add(recordId);
-            if (!mightMatch(recordId))
+            if (!JsonColdStoreNameEncoder.IsExactId(recordId) && !mightMatch(recordId))
                 continue;
 
             var record = await _session.Records.ReadNamedRecordAsync(
@@ -721,14 +949,15 @@ internal sealed class JsonColdStoreEntityRecordStore
             for (var part = 0; part < parts && end < recordId.Length; part++)
                 end = recordId.IndexOf('\u001F', end + 1) is var next and >= 0 ? next : recordId.Length;
 
-            if (!keyTexts.Contains(recordId[..Math.Min(end, recordId.Length)]))
+            if (!JsonColdStoreNameEncoder.IsExactId(recordId)
+                && !keyTexts.Contains(recordId[..Math.Min(end, recordId.Length)]))
                 continue;
 
             var record = await _session.Records.ReadNamedRecordAsync(descriptor.EntityName, recordId, cancellationToken);
             var entity = DeserializeEntity(record, descriptor);
             if (entity is not null)
             {
-                seenRecordIds.Add(descriptor.CreateRecordIdFromEntity(entity));
+                seenRecordIds.Add(record.RecordId);
                 yield return entity;
             }
         }
@@ -742,6 +971,81 @@ internal sealed class JsonColdStoreEntityRecordStore
             if (entity is not null)
                 yield return entity;
         }
+    }
+
+    // The text of each key part of every stored record of this one type, from the record names. A record is
+    // opened when its name is an exact one, when it cannot be split (a key text with U+001F) or it is in the old layout.
+    internal async IAsyncEnumerable<string[]> ReadKeyTextsAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+        var count = descriptor.Key.PropertyNames.Count;
+        string[] Texts(object entity) => descriptor.Key.GetKeyValues(entity)
+            .Select((value, index) => JsonColdStoreKeyDescriptor.CreateRecordIdPart(descriptor.Key.PropertyNames[index], value))
+            .ToArray();
+
+        // The name of a converted key is the text of the stored value, not of the key: such records are opened.
+        var converted = descriptor.Key.Properties.Any(property => property.IsConverted);
+        foreach (var recordId in _session.Records.ListRecordIds(descriptor.EntityName).ToArray())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // An exact name is not the text of the key: such a record is opened.
+            if (!converted
+                && !JsonColdStoreNameEncoder.IsExactId(recordId)
+                && (count == 1 ? [recordId] : recordId.Split('\u001F')) is var parts
+                && parts.Length == count)
+            {
+                yield return parts;
+                continue;
+            }
+
+            var record = await _session.Records.ReadNamedRecordAsync(descriptor.EntityName, recordId, cancellationToken);
+            if (DeserializeEntity(record, descriptor) is { } entity)
+                yield return Texts(entity);
+        }
+
+        await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(descriptor, cancellationToken))
+        {
+            if (DeserializeEntity(legacyRecord.Payload, descriptor) is { } entity)
+                yield return Texts(entity);
+        }
+    }
+
+    /// <summary>The counters as far as the stored records tell them: the highest row version and generated keys.</summary>
+    internal async Task<Dictionary<string, ulong>> ReadStoredCountersAsync(CancellationToken cancellationToken)
+    {
+        var counters = new Dictionary<string, ulong>(StringComparer.Ordinal);
+        void Raise(string name, ulong number)
+        {
+            if (number > counters.GetValueOrDefault(name))
+                counters[name] = number;
+        }
+
+        foreach (var descriptor in _modelDescriptor.Entities)
+        {
+            var versions = descriptor.Properties
+                .Where(property => property.Metadata is { } metadata && JsonColdStoreConcurrencyTokens.IsGenerated(metadata))
+                .ToArray();
+            var keys = descriptor.Properties
+                .Where(property => property.Metadata is { } metadata && JsonColdStoreKeyGeneration.IsGenerated(metadata))
+                .ToArray();
+            if (versions.Length == 0 && keys.Length == 0)
+                continue;
+
+            await foreach (var entity in ScanOwnEntitiesAsync(descriptor, cancellationToken))
+            {
+                foreach (var version in versions)
+                    Raise(JsonColdStoreCounters.RowVersion, JsonColdStoreConcurrencyTokens.NumberOf(version.GetValue(entity)));
+                foreach (var key in keys)
+                {
+                    var number = Convert.ToInt64(key.GetValue(entity), System.Globalization.CultureInfo.InvariantCulture);
+                    Raise(JsonColdStoreKeyGeneration.CounterName(key.Metadata!), (ulong)Math.Max(number, 0));
+                }
+            }
+        }
+
+        return counters;
     }
 
     internal async IAsyncEnumerable<object> ScanEntitiesAsync(
@@ -770,7 +1074,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             var entity = DeserializeEntity(record, descriptor);
             if (entity is not null)
             {
-                seenRecordIds.Add(descriptor.CreateRecordIdFromEntity(entity));
+                seenRecordIds.Add(record.RecordId);
                 yield return entity;
             }
         }
@@ -864,7 +1168,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             try
             {
                 entity = DeserializeEntity(record, descriptor);
-                recordId = entity is null ? string.Empty : descriptor.CreateRecordIdFromEntity(entity);
+                recordId = record.RecordId;
             }
             catch (Exception exception) when (report is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
             {
@@ -1015,19 +1319,15 @@ internal sealed class JsonColdStoreEntityRecordStore
         foreach (var legacyRecord in legacyRecords)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (currentRecordIds.Contains(legacyRecord.RecordId))
-            {
-                _session.LegacyRecords.DeleteRecordIfExists(descriptor, legacyRecord.RecordId);
-                continue;
-            }
-
             var entity = DeserializeEntity(legacyRecord.Payload, descriptor);
             if (entity is null)
                 throw new InvalidDataException(
                     $"The legacy JSONColdStore record for '{descriptor.EntityName}' deserialized to null.");
 
-            var currentRecordId = descriptor.CreateRecordIdFromEntity(entity);
-            if (currentRecordIds.Contains(currentRecordId))
+            // The same name can hold another key: only a current record of this key makes the old file obsolete.
+            var keyValues = descriptor.Key.GetKeyValues(entity);
+            var (found, _) = await FindRecordIdAsync(descriptor, keyValues, cancellationToken);
+            if (found is not null && currentRecordIds.Contains(found))
             {
                 _session.LegacyRecords.DeleteRecordIfExists(descriptor, legacyRecord.RecordId);
                 continue;
@@ -1038,7 +1338,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 descriptor,
                 ignoredRecordIds: null,
                 cancellationToken);
-            currentRecordIds.Add(currentRecordId);
+            currentRecordIds.Add(await ResolveRecordIdAsync(descriptor, keyValues, cancellationToken));
             _session.LegacyRecords.DeleteRecordIfExists(descriptor, legacyRecord.RecordId);
             imported++;
         }
@@ -1073,7 +1373,9 @@ internal sealed class JsonColdStoreEntityRecordStore
         foreach (var legacyRow in legacyRows)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (currentRecordIds.Contains(legacyRow.RecordId))
+            var (stored, _) = await FindRecordIdAsync(
+                descriptor, descriptor.Key.GetKeyValues(legacyRow.Entity), cancellationToken);
+            if (stored is not null && currentRecordIds.Contains(stored))
                 continue;
 
             await WriteEntityAsync(
@@ -1115,8 +1417,9 @@ internal sealed class JsonColdStoreEntityRecordStore
         var verifiedRecords = 0;
         var verifiedLegacyRecords = 0;
         var verifiedIndexes = 0;
+        var caseOnly = new List<string>();
 
-        var keyOwners = new Dictionary<string, string>(StringComparer.Ordinal);
+        var keyOwners = new Dictionary<string, (string Entity, string RecordId)>(StringComparer.Ordinal);
         var uniqueOwners = new Dictionary<string, (string Entity, string RecordId)>(StringComparer.Ordinal);
         foreach (var descriptor in _modelDescriptor.Entities)
         {
@@ -1124,12 +1427,26 @@ internal sealed class JsonColdStoreEntityRecordStore
             var currentRecords = new List<JsonColdStoreVerifiedEntityRecord>();
             var indexRecords = new List<JsonColdStoreVerifiedEntityRecord>();
             var currentRecordIds = new HashSet<string>(StringComparer.Ordinal);
+            var recordOfKey = new Dictionary<string, string>(StringComparer.Ordinal);
+            var fileNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             await foreach (var record in _session.Records.ReadAllNamedRecordsAsync(
                 descriptor.EntityName,
                 cancellationToken))
             {
                 var entity = VerifyRecord(record, descriptor);
+                var fileName = JsonColdStoreNameEncoder.EncodeRecordName(record.RecordId);
+                if (!fileNames.TryAdd(fileName, fileName))
+                {
+                    var folder = $"entities/{JsonColdStoreNameEncoder.EncodePathSegment(descriptor.EntityName)}/records/";
+                    caseOnly.Add($"{folder}{fileNames[fileName]} and {folder}{fileName}");
+                }
+
+                var identity = descriptor.Key.ReadsBackExactly()
+                    ? JsonColdStoreKeyNames.Identity(descriptor, entity)
+                    : record.RecordId;
+                if (!recordOfKey.TryAdd(identity, record.RecordId))
+                    throw new InvalidDataException(KeyStoredTwice(descriptor, recordOfKey[identity], record.RecordId).Message);
                 VerifyHierarchyOwnership(descriptor, record.RecordId, entity, keyOwners, uniqueOwners);
                 var verifiedRecord = new JsonColdStoreVerifiedEntityRecord(record.RecordId, entity);
                 currentRecords.Add(verifiedRecord);
@@ -1159,7 +1476,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         return new JsonColdStoreEntityVerificationResult(
             verifiedRecords,
             verifiedLegacyRecords,
-            verifiedIndexes);
+            verifiedIndexes,
+            caseOnly);
     }
 
     // Over a hierarchy, one key and one value of a unique index belong to one record. A store of version
@@ -1168,17 +1486,23 @@ internal sealed class JsonColdStoreEntityRecordStore
         JsonColdStoreEntityDescriptor descriptor,
         string recordId,
         object? entity,
-        Dictionary<string, string> keyOwners,
+        Dictionary<string, (string Entity, string RecordId)> keyOwners,
         Dictionary<string, (string Entity, string RecordId)> uniqueOwners)
     {
         if (descriptor.HierarchyEntityNames.Count <= 1)
             return;
 
-        var keyName = string.Join('\u001F', descriptor.HierarchyEntityNames[0], recordId);
-        if (keyOwners.TryGetValue(keyName, out var otherType) && !string.Equals(otherType, descriptor.EntityName, StringComparison.Ordinal))
-            throw new InvalidDataException(KeyInTwoTypes(recordId, otherType, descriptor.EntityName).Message);
+        var keyName = string.Join(
+            '\u001F',
+            descriptor.HierarchyEntityNames[0],
+            entity is null || !descriptor.Key.ReadsBackExactly() ? recordId : JsonColdStoreKeyNames.Identity(descriptor, entity));
+        if (keyOwners.TryGetValue(keyName, out var owner) && !string.Equals(owner.Entity, descriptor.EntityName, StringComparison.Ordinal))
+        {
+            var key = entity is null ? recordId : descriptor.Key.DescribeKey(descriptor.Key.GetKeyValues(entity));
+            throw new InvalidDataException(KeyInTwoTypes(key, owner, (descriptor.EntityName, recordId)).Message);
+        }
 
-        keyOwners[keyName] = descriptor.EntityName;
+        keyOwners[keyName] = (descriptor.EntityName, recordId);
         if (entity is null)
             return;
 
@@ -1367,6 +1691,10 @@ internal sealed class JsonColdStoreEntityRecordStore
         string bucketKey,
         IReadOnlyList<JsonColdStoreRangeConstraint> constraints)
     {
+        // A converter need not keep the order of the values, so a converted index names every record for a range.
+        if (index.Properties.Any(property => property.IsConverted))
+            return true;
+
         if (string.Equals(bucketKey, "<null>", StringComparison.Ordinal))
             return false;
 
@@ -1532,7 +1860,7 @@ internal sealed class JsonColdStoreEntityRecordStore
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
         await BuildMissingIndexFilesAsync(descriptor, cancellationToken);
-        var recordId = descriptor.CreateRecordIdFromEntity(entity, updateEntry);
+        var recordId = await ResolveRecordIdAsync(descriptor, descriptor.Key.GetKeyValues(entity, updateEntry), cancellationToken);
 
         _session.Records.StageRecordDelete(_batch, descriptor.EntityName, recordId);
         await _hashStore.RemoveAsync(descriptor.EntityName, recordId, cancellationToken);
@@ -1584,7 +1912,14 @@ internal sealed class JsonColdStoreEntityRecordStore
             if (_modelCatalogValidatedForWrites)
                 return;
 
+            await ConvertStoredValuesAsync(cancellationToken);
             await RebuildIndexesOfOldStoreAsync(cancellationToken);
+            if (_batch.ModelCatalogInLine)
+            {
+                _modelCatalogValidatedForReads = true;
+                _modelCatalogValidatedForWrites = true;
+                return;
+            }
         }
         else if (_modelCatalogValidatedForReads || _modelCatalogValidatedForWrites)
         {
@@ -1603,16 +1938,20 @@ internal sealed class JsonColdStoreEntityRecordStore
         var live = JsonColdStoreModelSnapshot.FromDescriptor(_modelDescriptor);
         var stored = await _modelCatalog.ReadStoredAsync(cancellationToken);
         var catalogExists = stored is not null;
+        if (stored is not null)
+            ThrowIfConvertedValuesLostTheirConverter(stored);
         if (stored is null)
         {
             if (createIfMissing)
             {
-                _batch.Stage(JsonColdStoreModelCatalog.ModelFileSegments, _modelCatalog.CreateDocumentBytes(live));
+                _batch.Stage(JsonColdStoreModelCatalog.ModelFileSegments, _modelCatalog.CreateDocumentBytes(live, converted: MarksToWrite(stored)));
                 await CommitIfStandaloneAsync(cancellationToken);
                 catalogExists = true;
             }
         }
-        else if (!string.Equals(stored.ModelHash, JsonColdStoreModelCatalog.ComputeHash(live), StringComparison.Ordinal))
+        else if (!string.Equals(stored.ModelHash, JsonColdStoreModelCatalog.ComputeHash(live), StringComparison.Ordinal)
+            // A type that got its first converted value changes no model, only the marks.
+            || (createIfMissing && !MarksToWrite(stored).ToHashSet().SetEquals(stored.ConvertedProperties ?? [])))
         {
             if (createIfMissing)
                 await SynchronizeIndexesAsync(stored, live, cancellationToken);
@@ -1623,7 +1962,10 @@ internal sealed class JsonColdStoreEntityRecordStore
         if (catalogExists)
             _modelCatalogValidatedForReads = true;
         if (createIfMissing)
+        {
             _modelCatalogValidatedForWrites = true;
+            _batch.ModelCatalogInLine = _batch.KeepsDocuments;
+        }
     }
 
     private static bool IndexIsRecorded(
@@ -1697,7 +2039,7 @@ internal sealed class JsonColdStoreEntityRecordStore
 
         _batch.Stage(
             JsonColdStoreModelCatalog.ModelFileSegments,
-            _modelCatalog.CreateDocumentBytes(live, stored.CreatedAt));
+            _modelCatalog.CreateDocumentBytes(live, stored.CreatedAt, MarksToWrite(stored)));
         await CommitIfStandaloneAsync(cancellationToken);
     }
 
@@ -1984,15 +2326,22 @@ internal sealed class JsonColdStoreEntityRecordStore
     internal IReadOnlyList<JsonColdStoreEntityDescriptor> TypesOfHierarchy(JsonColdStoreEntityDescriptor descriptor) =>
         _modelDescriptor.TypesOfHierarchy(descriptor);
 
-    internal bool RecordExists(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
-        _session.Records.RecordExists(descriptor.EntityName, recordId, _batch);
-
-    // The types of the hierarchy that hold a record under this name, in the current or in the old layout.
-    internal IEnumerable<JsonColdStoreEntityDescriptor> TypesHoldingRecord(
+    // The types of the hierarchy that hold a record of this key, in the current or in the old layout.
+    internal async Task<List<(JsonColdStoreEntityDescriptor Type, string RecordId)>> TypesHoldingKeyAsync(
         JsonColdStoreEntityDescriptor descriptor,
-        string recordId) =>
-        TypesOfHierarchy(descriptor).Where(type =>
-            RecordExists(type, recordId) || _session.LegacyRecords.RecordExists(type, recordId));
+        IReadOnlyList<object?> keyValues,
+        CancellationToken cancellationToken = default)
+    {
+        var holding = new List<(JsonColdStoreEntityDescriptor, string)>();
+        foreach (var type in TypesOfHierarchy(descriptor))
+        {
+            var (recordId, _) = await FindRecordIdAsync(type, keyValues, cancellationToken).ConfigureAwait(false);
+            if (recordId is not null)
+                holding.Add((type, recordId));
+        }
+
+        return holding;
+    }
 
     internal static DbUpdateException DuplicateKey(
         JsonColdStoreEntityDescriptor descriptor,
@@ -2165,14 +2514,18 @@ internal sealed class JsonColdStoreEntityRecordStore
                 if (!TryGetJsonProperty(root, property.Name, out var value))
                     continue;
 
-                var problem = JsonColdStorePlainValueCheck.Check(value, property.ClrType);
+                // A converted property holds a value of its provider type.
+                if (value.ValueKind == JsonValueKind.Null && property.IsConverted)
+                    continue;
+
+                var problem = JsonColdStorePlainValueCheck.Check(value, property.StoredType);
                 if (problem is not null)
                 {
                     throw JsonColdStorePlainRecord.Error(
                         filePath,
                         PositionOf(property.Name),
                         $"property '{property.Name}' value {JsonColdStorePlainValueCheck.Describe(value)} "
-                        + $"cannot be read as {JsonColdStorePlainValueCheck.DescribeType(property.ClrType)}: {problem}.");
+                        + $"cannot be read as {JsonColdStorePlainValueCheck.DescribeType(property.StoredType)}: {problem}.");
                 }
             }
 
@@ -2202,12 +2555,18 @@ internal sealed class JsonColdStoreEntityRecordStore
             string computedRecordId;
             try
             {
-                computedRecordId = descriptor.CreateRecordIdFromEntity(entity);
+                computedRecordId = JsonColdStoreNameEncoder.IsExactId(record.RecordId)
+                    ? JsonColdStoreKeyNames.For(descriptor.Key, descriptor.Key.GetKeyValues(entity)).ExactId
+                    : descriptor.CreateRecordIdFromEntity(entity);
             }
             catch (InvalidOperationException ex)
             {
                 throw JsonColdStorePlainRecord.Error(filePath, PositionOf(string.Empty), ex.Message);
             }
+
+            // An exact name can't be checked against a key that is not read back as it was written.
+            if (JsonColdStoreNameEncoder.IsExactId(record.RecordId) && !descriptor.Key.ReadsBackExactly())
+                checkFileName = false;
 
             if (checkFileName && !string.Equals(computedRecordId, record.RecordId, StringComparison.Ordinal))
             {
@@ -2270,11 +2629,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 continue;
             }
 
-            entity[property.Name] = ConvertJsonValue(
-                value,
-                property.ClrType,
-                descriptor.EntityName,
-                property.Name);
+            entity[property.Name] = property.FromStored(value, descriptor.EntityName);
         }
 
         return entity;
@@ -2311,7 +2666,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             var property = properties[index];
             if (TryGetJsonProperty(root, property.Name, out var json))
             {
-                values[index] = ConvertJsonValue(json, property.ClrType, descriptor.EntityName, property.Name);
+                values[index] = descriptor.FindProperty(property.Name).FromStored(json, descriptor.EntityName);
                 present[index] = true;
             }
             else if (plan.ConstructorDefaults.TryGetValue(index, out var parameterDefault))
@@ -2395,7 +2750,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             JsonColdStoreShadowPropertyStore.Set(
                 entity,
                 property.Name,
-                ConvertJsonValue(value, property.ClrType, descriptor.EntityName, property.Name));
+                property.FromStored(value, descriptor.EntityName));
         }
     }
 
@@ -2573,7 +2928,8 @@ internal sealed record JsonColdStoreStoredKey(object?[] Values, IReadOnlyList<st
 internal sealed record JsonColdStoreEntityVerificationResult(
     int VerifiedRecords,
     int VerifiedLegacyRecords,
-    int VerifiedIndexes);
+    int VerifiedIndexes,
+    IReadOnlyList<string> FileNamesDifferingOnlyInCase);
 
 internal sealed record JsonColdStoreVerifiedEntityRecord(string RecordId, object Entity);
 

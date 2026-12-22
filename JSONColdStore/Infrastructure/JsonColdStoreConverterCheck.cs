@@ -6,7 +6,7 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 namespace JSONColdStore.Infrastructure;
 
 /// <summary>
-/// Refuses a model whose value converters this provider would silently ignore.
+/// Refuses a model with value converters this provider would silently ignore.
 /// </summary>
 internal static class JsonColdStoreConverterCheck
 {
@@ -50,7 +50,7 @@ internal static class JsonColdStoreConverterCheck
 
         var found = new List<string>();
         foreach (var entityType in model.GetEntityTypes().OrderBy(t => t.DisplayName(), StringComparer.Ordinal))
-            CheckType(entityType, entityType.DisplayName(), found);
+            CheckType(entityType, entityType.DisplayName(), found, insideComplex: false);
 
         if (found.Count > 0)
             throw new InvalidOperationException(BuildMessage(found));
@@ -59,7 +59,8 @@ internal static class JsonColdStoreConverterCheck
     internal static string BuildMessage(IReadOnlyList<string> found)
     {
         var text = new StringBuilder();
-        text.Append("JSONColdStore doesn't apply value converters yet, so these values would be stored as they are:");
+        text.Append("JSONColdStore doesn't apply value converters to elements of a collection or inside a complex type, "
+            + "so these values would be stored as they are:");
         foreach (var item in found)
             text.Append('\n').Append("  ").Append(item);
 
@@ -73,7 +74,9 @@ internal static class JsonColdStoreConverterCheck
         return text.ToString();
     }
 
-    private static void CheckType(ITypeBase typeBase, string path, List<string> found)
+    // A converter on a property of an entity is applied. One on elements of a collection, or inside a
+    // complex type, is not: those are refused.
+    private static void CheckType(ITypeBase typeBase, string path, List<string> found, bool insideComplex)
     {
         foreach (var property in typeBase.GetDeclaredProperties().OrderBy(p => p.Name, StringComparer.Ordinal))
         {
@@ -82,7 +85,7 @@ internal static class JsonColdStoreConverterCheck
 
             var propertyPath = path + "." + property.Name;
             var converter = FindConverter(property);
-            if (converter is not null && !IsAllowedType(converter.GetType()))
+            if (insideComplex && converter is not null && !IsAllowedType(converter.GetType()))
                 found.Add(propertyPath + " (" + Describe(converter) + ")");
 
             var elementConverters = new List<Microsoft.EntityFrameworkCore.Storage.ValueConversion.ValueConverter?>();
@@ -107,7 +110,7 @@ internal static class JsonColdStoreConverterCheck
         }
 
         foreach (var complex in typeBase.GetDeclaredComplexProperties().OrderBy(c => c.Name, StringComparer.Ordinal))
-            CheckType(complex.ComplexType, path + "." + complex.Name, found);
+            CheckType(complex.ComplexType, path + "." + complex.Name, found, insideComplex: true);
     }
 
     private static bool IsPermitted(IReadOnlyPropertyBase property) =>

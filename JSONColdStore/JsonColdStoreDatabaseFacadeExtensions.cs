@@ -261,12 +261,15 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                     JsonColdStoreModelDescriptor.Create(context));
 
                 JsonColdStorePartialSaves.ThrowIfAny(verificationOptions);
+                // Throws for a counter file that can't be read.
+                _ = await JsonColdStoreCounters.ReadAsync(session.Options, token);
                 var result = await entityStore.VerifyEntitiesAsync(token);
                 return new JsonColdStoreVerificationResult(
                     result.VerifiedRecords,
                     result.VerifiedLegacyRecords)
                 {
                     VerifiedIndexes = result.VerifiedIndexes,
+                    FileNamesDifferingOnlyInCase = result.FileNamesDifferingOnlyInCase,
                 };
             },
             cancellationToken);
@@ -320,15 +323,35 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context));
+        // First, before anything reads the files that are to be taken.
         var taken = takeFilesAsTheyAre && JsonColdStoreHeads.Applies(session.Options)
             ? await JsonColdStoreHeads.TakeAsTheyAreAsync(
                 session.Options,
                 session.Metadata.Policy.EncryptionEnabled,
                 cancellationToken)
             : null;
+        await JsonColdStoreKeyGeneration.CreateMissingCountersAsync(
+            session.Options,
+            context.Model,
+            // The store's own: it knows which values the files hold converted.
+            entityStore.ModelDescriptor,
+            session,
+            cancellationToken);
         var result = await session.Records.RepairAllRecordsAsync(cancellationToken);
         var rebuiltIndexRecordCount = await entityStore.RebuildIndexesAsync(cancellationToken);
         session.Records.Journal.ThrowIfUnfinished();
+        try
+        {
+            _ = await JsonColdStoreCounters.ReadAsync(session.Options, cancellationToken);
+        }
+        catch (InvalidDataException)
+        {
+            await JsonColdStoreCounters.WriteAsync(
+                session.Options,
+                await entityStore.ReadStoredCountersAsync(cancellationToken),
+                cancellationToken);
+        }
+
         _ = JsonColdStorePartialSaves.MarkHandled(repairOptions);
 
         return new JsonColdStoreRepairResult(

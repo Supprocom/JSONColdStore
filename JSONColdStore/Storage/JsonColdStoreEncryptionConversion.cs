@@ -87,7 +87,10 @@ internal sealed class JsonColdStoreEncryptionConversion
             .LoadIfExistsOrCreateTransientAsync(cancellationToken)
             .ConfigureAwait(false);
         // A store already bound has its key compared through the store file, unless the integrity key is being added.
-        if (metadata.FileFormat >= JsonColdStoreFileBinding.BoundFormat
+        // Without a store file the key is compared with the files, also when they are bound.
+        if (JsonColdStoreCatalog.StoreFileExists(
+                JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName))
+            && metadata.FileFormat >= JsonColdStoreFileBinding.BoundFormat
             && (options.Integrity.Key is null || metadata.KeyedChecksums)
             && (options.Encryption is null || metadata.Policy.EncryptionEnabled))
         {
@@ -342,7 +345,17 @@ internal sealed class JsonColdStoreEncryptionConversion
             return 0;
         }
 
-        var hashStore = new JsonColdStoreHashStore(_options, _options.Encryption is not null, _batch);
+        // An interrupted conversion may be finished with RequireEncryptedStore on: the hash files still to be
+        // converted are plain.
+        var hashStore = new JsonColdStoreHashStore(
+            _options with
+            {
+                Encryption = _options.Encryption is null
+                    ? null
+                    : _options.Encryption with { RequireEncryptedStore = false },
+            },
+            _options.Encryption is not null,
+            _batch);
         var hashesPath = Path.Combine(entityDirectory, "hashes.json");
         var hashesWerePlain = JsonColdStoreFileSystem.PathExists(hashesPath) && !IsEncrypted(
             await JsonColdStoreFileReader.ReadAllBytesAsync(_options, hashesPath, cancellationToken)

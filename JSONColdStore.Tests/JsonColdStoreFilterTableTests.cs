@@ -24,8 +24,6 @@ public sealed class JsonColdStoreFilterTableTests
             "the same moment in another offset is equal, as in C# and in the relational databases; InMemory compares the offset too"),
         (cell => cell.Type.StartsWith("byte[]", StringComparison.Ordinal) && cell.Case.Contains("Contains", StringComparison.Ordinal),
             "Contains over byte[] compares content, as a SQL database does; InMemory and C# compare the references"),
-        (cell => cell.Type.StartsWith("conv:upper-string", StringComparison.Ordinal),
-            "the provider stores the value as it is and does not apply HasConversion, so a converter that does not round-trip reads back differently in InMemory"),
     ];
 
     [Fact]

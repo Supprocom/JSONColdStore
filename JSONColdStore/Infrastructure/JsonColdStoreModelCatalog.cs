@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using JSONColdStore.Storage;
 
 namespace JSONColdStore.Infrastructure;
@@ -7,6 +8,10 @@ namespace JSONColdStore.Infrastructure;
 internal sealed class JsonColdStoreModelCatalog
 {
     private const int CurrentFormatVersion = 1;
+
+    // A store whose records hold converted values. 0.2.0 and 0.2.1 compare the version exactly, so they refuse
+    // it instead of reading those values as they are and dropping the marks.
+    private const int ConvertedFormatVersion = 2;
     internal const string ModelFileName = "_model.json";
 
     private static readonly JsonSerializerOptions CatalogJsonOptions = new()
@@ -43,6 +48,7 @@ internal sealed class JsonColdStoreModelCatalog
 
         if (!ModelFileExists(modelPath))
         {
+            ThrowIfModelWasSaved();
             if (!createIfMissing)
                 return false;
 
@@ -71,21 +77,43 @@ internal sealed class JsonColdStoreModelCatalog
     internal async Task<JsonColdStoreModelDocument?> ReadStoredAsync(CancellationToken cancellationToken = default)
     {
         if (!ModelFileExists(GetModelFilePath()))
+        {
+            ThrowIfModelWasSaved();
             return null;
+        }
 
         var stored = await ReadAsync(cancellationToken);
         Validate(stored);
         return stored;
     }
 
+    /// <summary>The model document a save has staged and not yet committed.</summary>
+    internal JsonColdStoreModelDocument ReadStaged(byte[] bytes)
+    {
+        var document = JsonSerializer.Deserialize<JsonColdStoreModelDocument>(
+                JsonColdStorePayloadCodec.DecodeDocument(bytes, _options, JsonColdStoreFilePath.Of(ModelFileName)),
+                CatalogJsonOptions)
+            ?? throw new InvalidDataException("The JSONColdStore model catalog file is empty.");
+        Validate(document);
+        return document;
+    }
+
     /// <summary>The bytes of <c>_model.json</c> for the given model, as plain indented JSON.</summary>
     internal byte[] CreateDocumentBytes(
         JsonColdStoreModelSnapshot snapshot,
-        DateTimeOffset? createdAt = null)
+        DateTimeOffset? createdAt = null,
+        IReadOnlyCollection<JsonColdStoreConvertedProperty>? converted = null)
     {
+        var marks = converted is { Count: > 0 }
+            ? converted
+                .OrderBy(mark => mark.Entity, StringComparer.Ordinal)
+                .ThenBy(mark => mark.Property, StringComparer.Ordinal)
+                .ToArray()
+            : null;
         var document = new JsonColdStoreModelDocument
         {
-            FormatVersion = CurrentFormatVersion,
+            FormatVersion = marks is null ? CurrentFormatVersion : ConvertedFormatVersion,
+            ConvertedProperties = marks,
             CreatedAt = createdAt ?? DateTimeOffset.UtcNow,
             ProviderVersion = JsonColdStoreProviderInfo.Version,
             ModelHash = ComputeHash(snapshot),
@@ -102,6 +130,13 @@ internal sealed class JsonColdStoreModelCatalog
         return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     }
 
+    // Without the file there is no model, unless the last save wrote one.
+    private void ThrowIfModelWasSaved()
+    {
+        if (JsonColdStoreHeads.Applies(_options))
+            _ = JsonColdStoreHeads.ReadChecked(_options, [ModelFileName]);
+    }
+
     private async Task<JsonColdStoreModelDocument> ReadAsync(CancellationToken cancellationToken)
     {
         var bytes = (JsonColdStoreHeads.Applies(_options)
@@ -111,6 +146,7 @@ internal sealed class JsonColdStoreModelCatalog
                 _options,
                 [ModelFileName],
                 cancellationToken);
+        JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "model catalog", GetModelFilePath());
         var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, _options, JsonColdStoreFilePath.Of(ModelFileName));
         var document = JsonSerializer.Deserialize<JsonColdStoreModelDocument>(
             json,
@@ -154,7 +190,9 @@ internal sealed class JsonColdStoreModelCatalog
 
     private static void Validate(JsonColdStoreModelDocument stored)
     {
-        if (stored.FormatVersion != CurrentFormatVersion)
+        if (stored.FormatVersion != (stored.ConvertedProperties is { Length: > 0 }
+            ? ConvertedFormatVersion
+            : CurrentFormatVersion))
         {
             throw new NotSupportedException(
                 $"JSONColdStore model catalog format version {stored.FormatVersion} is not supported.");
@@ -323,6 +361,13 @@ internal sealed record JsonColdStoreModelDocument
 {
     public int FormatVersion { get; init; }
 
+    /// <summary>
+    /// The properties whose stored values are converted. Kept outside the model and its hash, so that a change of
+    /// the model never drops a mark. Left out when there is none.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonColdStoreConvertedProperty[]? ConvertedProperties { get; init; }
+
     public DateTimeOffset CreatedAt { get; init; }
 
     public required string ProviderVersion { get; init; }
@@ -412,3 +457,5 @@ internal sealed record JsonColdStoreIndexSnapshot
 
     public bool IsUnique { get; init; }
 }
+
+internal sealed record JsonColdStoreConvertedProperty(string Entity, string Property);

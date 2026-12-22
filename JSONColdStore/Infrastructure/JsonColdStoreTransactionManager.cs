@@ -155,7 +155,6 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
     private readonly JsonColdStoreOptions _options;
     private readonly JsonColdStoreDatabaseLock _writerLock;
     private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
-    private readonly List<JsonColdStoreKeyedOperation> _keyedOperations = [];
     private JsonColdStoreDatabaseSession? _session;
     private JsonColdStoreModelDescriptor? _modelDescriptor;
     private IModel? _model;
@@ -187,7 +186,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
     /// What the saves of this transaction have changed, staged as one journal batch that Commit writes. A save
     /// stages into a copy and <see cref="Publish"/>es it only when the whole save is accepted.
     /// </summary>
-    internal JsonColdStoreJournalBatch Batch { get; private set; } = new();
+    internal JsonColdStoreJournalBatch Batch { get; private set; } = new(keepsDocuments: true);
 
     /// <summary>The session of the transaction, or null while nothing was saved in it.</summary>
     internal JsonColdStoreDatabaseSession? Session => _session;
@@ -221,13 +220,20 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         return _session;
     }
 
-    /// <summary>The keys that may share a record name that earlier saves of this transaction wrote or deleted.</summary>
-    internal IReadOnlyList<JsonColdStoreKeyedOperation> KeyedOperations => _keyedOperations;
+    /// <summary>
+    /// Tests: this transaction writes its hash and index documents at every save, as 0.2.1 did. Before its first save.
+    /// </summary>
+    internal void WriteDocumentsAtEverySave()
+    {
+        if (!Batch.IsEmpty)
+            throw new InvalidOperationException("The transaction has already saved.");
 
-    internal void Publish(JsonColdStoreJournalBatch batch, IEnumerable<JsonColdStoreKeyedOperation> keyed)
+        Batch = new JsonColdStoreJournalBatch();
+    }
+
+    internal void Publish(JsonColdStoreJournalBatch batch)
     {
         ThrowIfCompleted();
-        _keyedOperations.AddRange(keyed);
         Batch = batch;
         if (_session is not null)
         {

@@ -5,48 +5,39 @@ using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
 
-// A filter, ordering or projection that uses a navigation (related records that are not loaded
-// when it runs) must stop with an exception that names it. It must never answer "no rows" or
-// "every row".
+// A filter, ordering or projection that reads related records gives EF Core's answer (the expected values
+// are what EF Core's InMemory provider answers). What can't be answered stops with an exception that names
+// it: it never answers "no rows" or "every row".
 public sealed class JsonColdStoreQueryGuardTests
 {
     [Fact]
-    public void NavigationsAreRefusedInEveryPartOfEveryQueryShape()
+    public void RelatedRecordsAreReadInEveryPartOfAQueryWithoutInclude()
     {
         using var directory = new TempDir();
         using var db = Seeded(directory.Path);
+        var customers = db.Customers.AsNoTracking();
+        var orders = db.Orders.AsNoTracking();
 
-        var cases = new (string Name, Action Run)[]
-        {
-            ("Count > 1 / ToList", () => db.Customers.Where(c => c.Orders.Count > 1).ToList()),
-            ("Count > 1 / Count", () => db.Customers.Count(c => c.Orders.Count > 1)),
-            ("Count > 1 / Any", () => db.Customers.Any(c => c.Orders.Count > 1)),
-            ("Count > 1 / First", () => db.Customers.OrderBy(c => c.Id).First(c => c.Orders.Count > 1)),
-            ("Count > 1 / Single", () => db.Customers.Single(c => c.Orders.Count > 1)),
-            ("Count > 1 / ExecuteUpdate", () => db.Customers.Where(c => c.Orders.Count > 1).ExecuteUpdate(s => s.SetProperty(c => c.Score, 1))),
-            ("Any(pred)", () => db.Customers.Where(c => c.Orders.Any(o => o.Total > 6)).ToList()),
-            ("All(pred)", () => db.Customers.Where(c => c.Orders.All(o => o.Total > 6)).ToList()),
-            ("one: o.Customer!.Name", () => db.Orders.Where(o => o.Customer!.Name == "Ann").ToList()),
-            ("one: o.Customer == null", () => db.Orders.Where(o => o.Customer == null).ToList()),
-            ("two levels", () => db.Customers.Where(c => c.Orders.Any(o => o.Total > 1 && o.Customer!.Id > 0)).ToList()),
-            ("inside &&", () => db.Customers.Where(c => c.Id > 0 && c.Orders.Count > 1).ToList()),
-            ("inside ?:", () => db.Customers.Where(c => c.Id > 1 ? c.Orders.Any() : false).ToList()),
-            ("OrderBy", () => db.Orders.OrderBy(o => o.Customer!.Name).ToList()),
-            ("ThenBy", () => db.Customers.OrderBy(c => c.Id).ThenBy(c => c.Orders.Count).ToList()),
-            ("Select", () => db.Orders.Select(o => o.Customer!.Name).ToList()),
-            ("Select count", () => db.Customers.Select(c => c.Orders.Count).ToList()),
-            ("ExecuteUpdate value", () => db.Customers.Where(c => c.Id > 0).ExecuteUpdate(s => s.SetProperty(c => c.Score, c => c.Orders.Count))),
-        };
-
-        foreach (var (name, run) in cases)
-        {
-            var ex = Assert.ThrowsAny<Exception>(run);
-            var message = Assert.IsType<NotSupportedException>(ex).Message;
-            Assert.Contains("JSONColdStore EF provider support is incomplete", message);
-            Assert.Contains("navigation", message);
-            Assert.Contains("Expression:", message);
-            Assert.True(name.Length > 0);
-        }
+        Assert.Equal([1], customers.Where(c => c.Orders.Count > 1).AsEnumerable().Select(c => c.Id).ToArray());
+        Assert.Equal(1, customers.Count(c => c.Orders.Count > 1));
+        Assert.True(customers.Any(c => c.Orders.Count > 1));
+        Assert.Equal(1, customers.OrderBy(c => c.Id).First(c => c.Orders.Count > 1).Id);
+        Assert.Equal(1, customers.Single(c => c.Orders.Any(o => o.Total > 6)).Id);
+        Assert.Empty(customers.Where(c => c.Orders.All(o => o.Total > 6)).ToList());
+        Assert.Equal([1, 2], orders.Where(o => o.Customer!.Name == "Ann").AsEnumerable().Select(o => o.Id).Order().ToArray());
+        Assert.Empty(orders.Where(o => o.Customer == null).ToList());
+        Assert.Equal([1], customers.Where(c => c.Orders.Any(o => o.Total > 1 && o.Customer!.Id > 0 && o.Lines.Any())).AsEnumerable().Select(c => c.Id).ToArray());
+        Assert.Equal([1], customers.Where(c => c.Id > 0 && c.Orders.Count > 1).AsEnumerable().Select(c => c.Id).ToArray());
+        Assert.Equal([3, 1, 2], orders.OrderByDescending(o => o.Customer!.Name).ThenBy(o => o.Id).AsEnumerable().Select(o => o.Id).ToArray());
+        Assert.Equal([2, 1], customers.OrderBy(c => c.Orders.Count).AsEnumerable().Select(c => c.Id).ToArray());
+        Assert.Equal(["Ann", "Ann", "Bob"], orders.OrderBy(o => o.Id).Select(o => o.Customer!.Name).ToArray());
+        Assert.Equal([2, 1], customers.OrderBy(c => c.Id).Select(c => c.Orders.Count).ToArray());
+        // The caller does not get navigations it did not ask for.
+        Assert.Empty(customers.Single(c => c.Orders.Count > 1).Orders);
+        Assert.Null(orders.First(o => o.Customer!.Name == "Bob").Customer);
+        // A tracked result is tracked without them too, and ExecuteUpdate writes the records it chose.
+        Assert.Equal(1, db.Customers.Where(c => c.Orders.Count > 1).ExecuteUpdate(s => s.SetProperty(c => c.Score, 9)));
+        Assert.Equal([9, 0], db.Customers.AsNoTracking().OrderBy(c => c.Id).Select(c => c.Score).ToArray());
     }
 
     [Fact]
@@ -56,8 +47,8 @@ public sealed class JsonColdStoreQueryGuardTests
         using var db = Seeded(directory.Path);
         var secret = "Ann-secret-name";
 
-        var ex = Assert.Throws<NotSupportedException>(
-            () => db.Customers.Where(c => c.Name == secret && c.Orders.Count > 424242).ToList());
+        var ex = Assert.Throws<NotSupportedException>(() => db.Customers.ExecuteUpdate(
+            s => s.SetProperty(c => c.Score, c => c.Name == secret ? c.Orders.Count : 424242)));
 
         Assert.Contains("GuardCustomer.Orders'", ex.Message);
         Assert.DoesNotContain("Ann-secret-name", ex.Message);
@@ -66,16 +57,21 @@ public sealed class JsonColdStoreQueryGuardTests
     }
 
     [Fact]
-    public void ANavigationInAModelQueryFilterIsRefused()
+    public void AModelQueryFilterThatReadsRelatedRecordsIsApplied()
     {
         using var directory = new TempDir();
         using (var seed = new GuardDb(directory.Path, filterOnNavigation: false))
+        {
             Seed(seed);
+            seed.Customers.Add(new GuardCustomer { Id = 3, Name = "Cid" });
+            seed.SaveChanges();
+        }
 
         using var db = new GuardFilterDb(directory.Path);
-        var ex = Assert.Throws<NotSupportedException>(() => db.Customers.ToList());
-        Assert.Contains("query filter", ex.Message);
-        Assert.Contains("navigation", ex.Message);
+        Assert.Equal([1, 2], db.Customers.AsNoTracking().AsEnumerable().Select(c => c.Id).Order().ToArray());
+        Assert.Equal(2, db.Customers.Count());
+        // The filter of an included or related record is applied to it as well.
+        Assert.Equal(3, db.Orders.Include(o => o.Customer).AsNoTracking().ToList().Count);
     }
 
     [Fact]
@@ -111,24 +107,20 @@ public sealed class JsonColdStoreQueryGuardTests
     }
 
     [Fact]
-    public void ANavigationThatTheQueryDoesNotLoadIsStillRefused()
+    public void WhatStaysRefusedNamesItself()
     {
         using var directory = new TempDir();
         using var db = Seeded(directory.Path);
 
-        // Not included.
-        Assert.Throws<NotSupportedException>(() => db.Customers.Include(c => c.Orders).Where(c => c.Orders.Any(o => o.Lines.Any())).ToList());
-        // Filtered Include.
-        Assert.Throws<NotSupportedException>(() => db.Customers.Include(c => c.Orders.Where(o => o.Total > 4)).Where(c => c.Orders.Count > 1).ToList());
-        // Count, Any and ExecuteUpdate never load an Include.
-        Assert.Throws<NotSupportedException>(() => db.Customers.Include(c => c.Orders).Count(c => c.Orders.Count > 1));
-        Assert.Throws<NotSupportedException>(() => db.Customers.Include(c => c.Orders).Any(c => c.Orders.Count > 1));
-        Assert.Throws<NotSupportedException>(() => db.Customers.Include(c => c.Orders).Where(c => c.Orders.Count > 1).ExecuteUpdate(s => s.SetProperty(c => c.Score, 1)));
         // Records compared by reference.
         var captured = new GuardOrder { Id = 1 };
-        Assert.Throws<NotSupportedException>(() => db.Customers.Include(c => c.Orders).Where(c => c.Orders.Contains(captured)).ToList());
-        // Projection.
-        Assert.Throws<NotSupportedException>(() => db.Customers.Include(c => c.Orders).Select(c => c.Orders.Count).ToList());
+        Assert.Throws<NotSupportedException>(() => db.Customers.Where(c => c.Orders.Contains(captured)).ToList());
+        // A record handed back by a method.
+        Assert.Throws<NotSupportedException>(() => db.Customers.Where(c => c.Orders.First().Total > 4).ToList());
+        // A value that ExecuteUpdate would compute from related records.
+        Assert.Throws<NotSupportedException>(() => db.Customers.ExecuteUpdate(s => s.SetProperty(c => c.Score, c => c.Orders.Count)));
+        // Related records returned by a projection.
+        Assert.Throws<NotSupportedException>(() => db.Customers.Select(c => c.Orders).ToList());
     }
 
     [Fact]

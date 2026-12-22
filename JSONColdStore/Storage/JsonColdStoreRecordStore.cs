@@ -384,6 +384,74 @@ internal sealed class JsonColdStoreRecordStore
         }
     }
 
+    // The names of an entity's committed records, kept until the store's commit counter or the folder changes.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Commits, DateTime Changed, string[] Ids)>
+        ListedRecordIds = new(StringComparer.Ordinal);
+
+    /// <summary>The record ids of the committed records, without the changes of a transaction.</summary>
+    internal IReadOnlyList<string> ListStoredRecordIds(string entityName)
+    {
+        var directory = JsonColdStorePathValidator.GetSafeChildPath(
+            _options.DatabaseDirectory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(entityName),
+            "records");
+        if (!CurrentRecordsDirectoryExistsAndIsSafe(directory))
+        {
+            ThrowIfListedIsNotAmong(entityName, []);
+            return [];
+        }
+
+        // Nothing is kept of a listing made while a save was being applied. A file moved by hand changes the
+        // folder's time but not the counter.
+        var pending = JsonColdStoreCommitSequence.HasPendingManifest(_options);
+        var commits = JsonColdStoreCommitSequence.ReadCount(_options);
+        var changed = Directory.GetLastWriteTimeUtc(directory);
+        if (!pending
+            && ListedRecordIds.TryGetValue(directory, out var kept)
+            && kept.Commits == commits
+            && kept.Changed == changed)
+        {
+            ThrowIfListedIsNotAmong(entityName, kept.Ids);
+            return kept.Ids;
+        }
+
+        var ids = JsonColdStoreRecordFiles.Enumerate(directory).Select(DecodeCurrentRecordId).ToArray();
+        if (!pending
+            && !JsonColdStoreCommitSequence.HasPendingManifest(_options)
+            && JsonColdStoreCommitSequence.ReadCount(_options) == commits)
+        {
+            ListedRecordIds[directory] = (commits, changed, ids);
+        }
+
+        ThrowIfListedIsNotAmong(entityName, ids);
+        return ids;
+    }
+
+    private void ThrowIfListedIsNotAmong(string entityName, IReadOnlyCollection<string> ids)
+    {
+        if (JsonColdStoreHeads.Applies(_options))
+        {
+            ReportMissingRecords(
+                entityName,
+                [.. ids.Select(JsonColdStoreNameEncoder.EncodeRecordName)],
+                onMissing: null);
+        }
+    }
+
+    /// <summary>Whether a save of the running transaction has written a record under this file name in any case.</summary>
+    internal bool IsNameStagedIgnoringCase(string entityName, string recordId) =>
+        Overlay?.HoldsRecordNameIgnoringCase(
+            JsonColdStoreNameEncoder.EncodePathSegment(entityName),
+            JsonColdStoreNameEncoder.EncodeRecordName(recordId)) == true;
+
+    /// <summary>The record ids that the saves of the running transaction have written.</summary>
+    internal IEnumerable<string> ListStagedRecordIds(string entityName) =>
+        Overlay is null
+            ? []
+            : Overlay.RecordNames(JsonColdStoreNameEncoder.EncodePathSegment(entityName))
+                .Select(JsonColdStoreNameEncoder.DecodeRecordName);
+
     private IEnumerable<string> FoundRecordFiles(string entityName)
     {
         var recordsDirectory = JsonColdStorePathValidator.GetSafeChildPath(
@@ -1025,6 +1093,7 @@ internal sealed class JsonColdStoreRecordStore
 
         var completed = 0;
         var failed = 0;
+        var namedTooLong = 0;
         var failedDetails = new List<string>();
         foreach (var manifestPath in Directory.GetFiles(pendingDirectory, "*.json"))
         {
@@ -1096,6 +1165,7 @@ internal sealed class JsonColdStoreRecordStore
                 {
                     await SetAsideTooLongAsync(manifestPath, journal, failedDetails, cancellationToken);
                     failed++;
+                    namedTooLong++;
                     continue;
                 }
 
@@ -1148,6 +1218,7 @@ internal sealed class JsonColdStoreRecordStore
                 await SetAsideAsync(manifestPath, cancellationToken);
                 await LogNameTooLongAsync(manifest.ManifestId, cancellationToken);
                 failed++;
+                namedTooLong++;
                 continue;
             }
 
@@ -1155,8 +1226,8 @@ internal sealed class JsonColdStoreRecordStore
             JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.TargetPathSegments);
             if (manifest.StagedPathSegments is not null)
             {
-                // A linked staging folder is reported as what it is, a folder of the recovery.
-                _ = RecoveryDirectoryExistsAndIsSafe([.. manifest.StagedPathSegments.SkipLast(1)]);
+                // The recovery folders first: their own check says that it is one of them.
+                _ = RecoveryDirectoryExistsAndIsSafe(manifest.StagedPathSegments[..^1]);
                 JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, manifest.StagedPathSegments);
             }
 
@@ -1248,8 +1319,11 @@ internal sealed class JsonColdStoreRecordStore
         var deletedOrphanedStagedWrites = DeleteOrphanedStagedWrites(ReadPendingManifestIds());
         if (failed > 0)
         {
+            var why = namedTooLong == 0 ? "their description is damaged"
+                : namedTooLong == failed ? "they name a file the file system can't hold"
+                : "their description is damaged or names a file the file system can't hold";
             throw new InvalidDataException(
-                $"{failed} save(s) that already counted can't be finished, because their description is damaged. "
+                $"{failed} save(s) that already counted can't be finished, because {why}. "
                 + $"Their files were kept in '{Path.Combine(_options.DatabaseDirectory, "_transactions", "failed")}'. "
                 + (failedDetails.Count > 0 ? string.Join(" ", failedDetails) + " " : string.Empty)
                 + "Records of such a save can be old or new. The next start works again; "
@@ -1560,10 +1634,18 @@ internal sealed class JsonColdStoreRecordStore
     {
         var entityDirectory = JsonColdStoreNameEncoder.EncodePathSegment(entityName);
         var names = new List<string>(2);
-        if (JsonColdStoreNameEncoder.TryGetReadableRecordName(recordId) is { } readable)
-            names.Add(readable);
+        if (JsonColdStoreNameEncoder.IsExactId(recordId))
+        {
+            names.Add(recordId[1..]);
+        }
+        else
+        {
+            if (JsonColdStoreNameEncoder.TryGetReadableRecordName(recordId) is { } readable)
+                names.Add(readable);
 
-        names.Add(JsonColdStoreNameEncoder.EncodePathSegment(recordId));
+            names.Add(JsonColdStoreNameEncoder.EncodePathSegment(recordId));
+        }
+
         foreach (var name in names)
         {
             yield return ["entities", entityDirectory, "records", name + JsonColdStoreRecordFiles.PlainExtension];

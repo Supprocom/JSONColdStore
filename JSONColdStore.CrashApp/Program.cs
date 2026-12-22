@@ -10,6 +10,24 @@ const int CounterCount = 10;
 const int SetSpan = 100_000;
 const int AddedBase = 1000;
 
+// token <folder> <id>  reads the note, prints "loaded", waits for a line on stdin, changes it and saves:
+// prints "saved" or "conflict" (the concurrency token tests run two processes this way)
+if (args.Length == 3 && args[0] == "token")
+    return await TokenAsync(args[1], int.Parse(args[2]));
+
+// readd <folder> <id>  deletes the note and adds it again
+if (args.Length == 3 && args[0] == "readd")
+{
+    var id = int.Parse(args[2]);
+    await using var db = new JSONColdStore.CrashApp.TokenContext(args[1]);
+    db.Notes.Remove(await db.Notes.FindAsync(id) ?? throw new InvalidOperationException("the note is missing"));
+    await db.SaveChangesAsync();
+    db.Notes.Add(new JSONColdStore.CrashApp.TokenNote { Id = id, Text = "added again" });
+    await db.SaveChangesAsync();
+    Console.WriteLine("done");
+    return 0;
+}
+
 if (args.Length < 2)
     return Fail("usage: loop <folder> [set] | check <folder> [set..]");
 
@@ -24,6 +42,27 @@ switch (args[0])
         return await CheckAsync(folder, values.Length == 0 ? [0] : values);
     default:
         return Fail("unknown mode " + args[0]);
+}
+
+static async Task<int> TokenAsync(string folder, int id)
+{
+    await using var db = new JSONColdStore.CrashApp.TokenContext(folder);
+    var note = await db.Notes.FindAsync(id) ?? throw new InvalidOperationException("the note is missing");
+    Console.WriteLine("loaded");
+    Console.Out.Flush();
+    Console.ReadLine();
+    note.Text = "child";
+    try
+    {
+        await db.SaveChangesAsync();
+        Console.WriteLine("saved");
+    }
+    catch (DbUpdateConcurrencyException)
+    {
+        Console.WriteLine("conflict");
+    }
+
+    return 0;
 }
 
 static int Fail(string message)

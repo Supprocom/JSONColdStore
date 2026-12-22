@@ -76,7 +76,7 @@ internal static class JsonColdStoreRecordFiles
         var stem = Path.GetFileNameWithoutExtension(recordPath);
         var names = new List<string> { stem };
         var recordId = TryGetRecordId(recordPath);
-        if (recordId is not null)
+        if (recordId is not null && !JsonColdStoreNameEncoder.IsExactId(recordId))
         {
             if (JsonColdStoreNameEncoder.TryGetReadableRecordName(recordId) is { } readable)
                 names.Add(readable);
