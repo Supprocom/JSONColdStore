@@ -3696,7 +3696,7 @@ internal sealed class JsonColdStoreQueryPlanBuilder(Type entityType)
 
     internal List<JsonColdStoreQueryStep> ProjectedSteps { get; } = [];
 
-    // Another OrderBy replaces the one before it, as in EF Core, unless a Skip or Take has already used that one.
+    // Before any Skip or Take, another OrderBy replaces the one before it, as in EF Core.
     internal void AddOrderBy(JsonColdStoreQueryOrdering ordering)
     {
         if (!IsPaged)
@@ -3706,13 +3706,7 @@ internal sealed class JsonColdStoreQueryPlanBuilder(Type entityType)
             return;
         }
 
-        var unused = LaterSteps.FindLastIndex(step => step is JsonColdStoreQueryStep.Skip or JsonColdStoreQueryStep.Take) + 1;
-        for (var index = LaterSteps.Count - 1; index >= unused; index--)
-        {
-            if (LaterSteps[index] is JsonColdStoreQueryStep.Order)
-                LaterSteps.RemoveAt(index);
-        }
-
+        // Each sort is stable, so rows equal in this one keep the order of the one before, as in memory.
         LaterSteps.Add(new JsonColdStoreQueryStep.Order([ordering]));
     }
 
