@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
@@ -322,10 +323,11 @@ internal static class JsonColdStoreQueryExecutor
         }
         if (trackEntityResults)
         {
-            foreach (var includedEntity in includedEntities)
+            foreach (var includedEntity in includedEntities.Where(included => !included.IsJoinRecord))
                 _ = TrackEntityResult(queryContext, includedEntity.Descriptor, includedEntity.Entity);
 
             filtered = TrackEntityResults(queryContext, entityDescriptor, filtered);
+            TrackJoinRecords(queryContext, includedEntities.Where(included => included.IsJoinRecord));
         }
 
         return filtered;
@@ -650,7 +652,7 @@ internal static class JsonColdStoreQueryExecutor
 
                     if (required)
                         dropped.Add(source);
-                    else
+                    else if (!KeepsNavigations(queryContext, source, resolveTrackedEntities))
                         referenceNavigation.SetValue(source, null);
                 }
             }
@@ -690,7 +692,12 @@ internal static class JsonColdStoreQueryExecutor
                     resolveTrackedEntities,
                     cancellationToken)
                 .ConfigureAwait(false);
-            RemoveDroppedFromCollections(sourceEntities, collectionNavigation.PropertyInfo, deeperDropped);
+            RemoveDroppedFromCollections(
+                queryContext,
+                resolveTrackedEntities,
+                sourceEntities,
+                collectionNavigation.PropertyInfo,
+                deeperDropped);
             AddMaterializedEntities(
                 includedEntities,
                 targetDescriptor,
@@ -702,6 +709,7 @@ internal static class JsonColdStoreQueryExecutor
         if (skipCollectionNavigation is not null)
         {
             var targetDescriptor = modelDescriptor.FindEntity(skipCollectionNavigation.TargetClrType);
+            var joinRecords = new List<(object Record, object Target)>();
             var related = await LoadSkipCollectionIncludeAsync(
                     entityStore,
                     modelDescriptor,
@@ -712,6 +720,7 @@ internal static class JsonColdStoreQueryExecutor
                     filterResolver,
                     sourceEntities,
                     resolveTrackedEntities,
+                    joinRecords,
                     cancellationToken)
                 .ConfigureAwait(false);
             var deeperDropped = await LoadDeeperAsync(
@@ -727,7 +736,16 @@ internal static class JsonColdStoreQueryExecutor
                     resolveTrackedEntities,
                     cancellationToken)
                 .ConfigureAwait(false);
-            RemoveDroppedFromCollections(sourceEntities, skipCollectionNavigation.PropertyInfo, deeperDropped);
+            RemoveDroppedFromCollections(
+                queryContext,
+                resolveTrackedEntities,
+                sourceEntities,
+                skipCollectionNavigation.PropertyInfo,
+                deeperDropped);
+            var joinDescriptor = modelDescriptor.FindEntity(skipCollectionNavigation.JoinEntityName);
+            includedEntities.AddRange(joinRecords
+                .Where(join => !deeperDropped.Contains(join.Target))
+                .Select(join => new JsonColdStoreMaterializedEntity(joinDescriptor, join.Record, IsJoinRecord: true)));
             AddMaterializedEntities(
                 includedEntities,
                 targetDescriptor,
@@ -770,7 +788,14 @@ internal static class JsonColdStoreQueryExecutor
         return deeperDropped;
     }
 
+    // Loading never writes into a navigation of a record that was tracked before the query: what the app
+    // changed there is not saved yet. EF's own fixup connects the records that are tracked afterwards.
+    private static bool KeepsNavigations(QueryContext queryContext, object entity, bool resolveTrackedEntities) =>
+        resolveTrackedEntities && queryContext.Context.Entry(entity).State != EntityState.Detached;
+
     private static void RemoveDroppedFromCollections(
+        QueryContext queryContext,
+        bool resolveTrackedEntities,
         IReadOnlyList<object> sourceEntities,
         PropertyInfo collectionProperty,
         HashSet<object> deeperDropped)
@@ -780,8 +805,11 @@ internal static class JsonColdStoreQueryExecutor
 
         foreach (var source in sourceEntities)
         {
-            if (collectionProperty.GetValue(source) is not IList list)
+            if (KeepsNavigations(queryContext, source, resolveTrackedEntities)
+                || collectionProperty.GetValue(source) is not IList list)
+            {
                 continue;
+            }
 
             for (var index = list.Count - 1; index >= 0; index--)
             {
@@ -817,10 +845,16 @@ internal static class JsonColdStoreQueryExecutor
         foreach (var entity in sourceEntities)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var targetKeyValue = navigation.CreateTargetKeyValue(entity);
+            // A tracked record names its principal by the foreign key it has in the context now.
+            var keeps = KeepsNavigations(queryContext, entity, resolveTrackedEntities);
+            var targetKeyValue = keeps
+                ? navigation.CreateTargetKeyValueFrom(
+                    property => queryContext.Context.Entry(entity).Property(property.Name).CurrentValue)
+                : navigation.CreateTargetKeyValue(entity);
             if (targetKeyValue is null)
             {
-                navigation.SetValue(entity, null);
+                if (!keeps)
+                    navigation.SetValue(entity, null);
                 continue;
             }
 
@@ -840,7 +874,8 @@ internal static class JsonColdStoreQueryExecutor
                     relatedByRecordId[targetRecordId] = related;
             }
 
-            navigation.SetValue(entity, related);
+            if (!keeps)
+                navigation.SetValue(entity, related);
             if (related is not null)
                 relatedEntities.Add(related);
             else if (required)
@@ -871,6 +906,8 @@ internal static class JsonColdStoreQueryExecutor
 
         var targetFilter = filterResolver.Find(navigation.TargetClrType);
         var relatedBySourceRecordId = new Dictionary<string, List<object>>(StringComparer.Ordinal);
+        // Tracked children that the context has given another principal than the stored one.
+        var moved = new HashSet<object>(ReferenceEqualityComparer.Instance);
         await foreach (var targetEntity in entityStore.ScanEntitiesAsync(
                            targetDescriptor,
                            cancellationToken))
@@ -885,8 +922,21 @@ internal static class JsonColdStoreQueryExecutor
 
             var sourceRecordId = sourceDescriptor.CreateRecordId(sourceKeyValue);
             var related = targetEntity;
-            if (resolveTrackedEntities)
-                related = FindTrackedEntity(queryContext, targetDescriptor, related) ?? related;
+            if (resolveTrackedEntities
+                && FindTrackedEntity(queryContext, targetDescriptor, targetEntity) is { } tracked)
+            {
+                related = tracked;
+                var currentKeyValue = navigation.CreateSourceKeyValueFrom(
+                    propertyName => queryContext.Context.Entry(tracked).Property(propertyName).CurrentValue);
+                if (currentKeyValue is null
+                    || !string.Equals(
+                        sourceDescriptor.CreateRecordId(currentKeyValue),
+                        sourceRecordId,
+                        StringComparison.Ordinal))
+                {
+                    moved.Add(tracked);
+                }
+            }
 
             if (!relatedBySourceRecordId.TryGetValue(sourceRecordId, out var sourceRelatedEntities))
             {
@@ -901,10 +951,12 @@ internal static class JsonColdStoreQueryExecutor
         foreach (var sourceEntity in sourceEntities)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var keeps = KeepsNavigations(queryContext, sourceEntity, resolveTrackedEntities);
             var sourceKeyValue = navigation.CreatePrincipalKeyValue(sourceDescriptor, sourceEntity);
             if (sourceKeyValue is null)
             {
-                navigation.SetCollection(sourceEntity, []);
+                if (!keeps)
+                    navigation.SetCollection(sourceEntity, []);
                 continue;
             }
 
@@ -912,7 +964,14 @@ internal static class JsonColdStoreQueryExecutor
             if (!relatedBySourceRecordId.TryGetValue(sourceRecordId, out var sourceRelatedEntities))
                 sourceRelatedEntities = [];
 
-            navigation.SetCollection(sourceEntity, sourceRelatedEntities);
+            // Tracking a new principal writes its key into the tracked children of its collection.
+            if (!keeps)
+            {
+                navigation.SetCollection(
+                    sourceEntity,
+                    sourceRelatedEntities.Where(child => !moved.Contains(child)).ToList());
+            }
+
             allRelatedEntities.AddRange(sourceRelatedEntities);
         }
 
@@ -929,6 +988,7 @@ internal static class JsonColdStoreQueryExecutor
         JsonColdStoreIncludeFilterResolver filterResolver,
         IReadOnlyList<object> sourceEntities,
         bool resolveTrackedEntities,
+        List<(object Record, object Target)> joinRecords,
         CancellationToken cancellationToken)
     {
         var joinDescriptor = modelDescriptor.FindEntity(navigation.JoinEntityName);
@@ -959,6 +1019,7 @@ internal static class JsonColdStoreQueryExecutor
         {
             cancellationToken.ThrowIfCancellationRequested();
             var sourceKeyValues = navigation.CreateSourceKeyValues(sourceDescriptor, sourceEntity);
+            var keeps = KeepsNavigations(queryContext, sourceEntity, resolveTrackedEntities);
             var sourceRelatedEntities = new List<object>();
             var seenTargetRecordIds = new HashSet<string>(StringComparer.Ordinal);
 
@@ -1002,9 +1063,13 @@ internal static class JsonColdStoreQueryExecutor
 
                 sourceRelatedEntities.Add(related);
                 allRelatedEntities.Add(related);
+                // EF connects a tracked record's skip navigation only through a tracked join record.
+                if (keeps)
+                    joinRecords.Add((joinEntity, related));
             }
 
-            navigation.SetCollection(sourceEntity, sourceRelatedEntities);
+            if (!keeps)
+                navigation.SetCollection(sourceEntity, sourceRelatedEntities);
         }
 
         return allRelatedEntities;
@@ -1069,6 +1134,43 @@ internal static class JsonColdStoreQueryExecutor
         JsonColdStoreShadowPropertyStore.ApplyTo(queryContext.Context, entity, entityDescriptor);
         entry.State = EntityState.Unchanged;
         return entity;
+    }
+
+    // Fixup of a tracked join record adds its two ends to each other's skip navigations. A join record the
+    // context tracks already stays as it is, also one that it is about to delete.
+    private static void TrackJoinRecords(
+        QueryContext queryContext,
+        IEnumerable<JsonColdStoreMaterializedEntity> joinRecords)
+    {
+        var context = queryContext.Context;
+        List<EntityEntry>? trackedEntries = null;
+        foreach (var (descriptor, record, _) in joinRecords)
+        {
+            EntityEntry entry = record is Dictionary<string, object> values && descriptor.IsSharedType
+                ? context.Set<Dictionary<string, object>>(descriptor.EntityName).Entry(values)
+                : context.Entry(record);
+            foreach (var property in descriptor.Properties.Where(property => property.IsShadowProperty))
+            {
+                if (JsonColdStoreShadowPropertyStore.TryGet(record, property.Name, out var value))
+                    entry.Property(property.Name).CurrentValue = value;
+            }
+
+            var key = entry.Metadata.FindPrimaryKey();
+            if (key is null)
+                continue;
+
+            trackedEntries ??= context.ChangeTracker.Entries().ToList();
+            if (trackedEntries.Any(tracked => tracked.Metadata == entry.Metadata
+                    && key.Properties.All(property => property.GetKeyValueComparer().Equals(
+                        tracked.Property(property.Name).CurrentValue,
+                        entry.Property(property.Name).CurrentValue))))
+            {
+                continue;
+            }
+
+            entry.State = EntityState.Unchanged;
+            trackedEntries.Add(entry);
+        }
     }
 
     private static object? FindTrackedEntity(
@@ -2810,7 +2912,8 @@ internal sealed record JsonColdStoreQueryInclude(IReadOnlyList<string> Navigatio
 
 internal sealed record JsonColdStoreMaterializedEntity(
     JsonColdStoreEntityDescriptor Descriptor,
-    object Entity);
+    object Entity,
+    bool IsJoinRecord = false);
 
 internal sealed record JsonColdStoreQuerySeek(string PropertyName, object? Value);
 
