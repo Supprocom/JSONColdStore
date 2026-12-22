@@ -106,15 +106,17 @@ public sealed class JsonColdStoreBoundFilesTests
         Assert.Equal(before, Snapshot(directory));
     }
 
-    [Fact]
-    public async Task AWrongIntegrityKeyWritesNoNewStoreFile()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task AWrongIntegrityKeyWritesNoNewStoreFile(int minimumFormat)
     {
         var directory = NewDirectory();
         await AddAsync(directory, Keys.Integrity, "a");
         File.Delete(Path.Combine(directory, "_store.json"));
         var before = Snapshot(directory);
 
-        await using var context = new BoundContext(directory, Keys.Integrity, integrityByte: 2);
+        await using var context = new BoundContext(directory, Keys.Integrity, minimumFormat, integrityByte: 2);
         context.Notes.Add(new Note { Id = "b" });
         await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
 
@@ -201,6 +203,29 @@ public sealed class JsonColdStoreBoundFilesTests
 
         var save = await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
         Assert.Contains("minimum file format", save.ToString(), StringComparison.Ordinal);
+        Assert.Equal(before, Snapshot(directory));
+    }
+
+    [Theory]
+    [InlineData(Keys.Encryption)]
+    [InlineData(Keys.Integrity)]
+    public async Task AReaderWithoutAStoreFileRefusesAnOldRecordUnderTheMinimumFormat(Keys keys)
+    {
+        var directory = NewDirectory();
+        await AddAsync(directory, keys, "a");
+        await AddAsync(directory, keys, "b");
+        var options = Options(directory, keys);
+        var record = Records(directory)[1];
+        var plain = JsonColdStorePayloadCodec.Decode(
+            File.ReadAllBytes(record), options, JsonColdStoreFilePath.In(directory, record));
+        File.WriteAllBytes(record, JsonColdStorePayloadCodec.Encode(plain, options));
+        File.Delete(Path.Combine(directory, "_store.json"));
+        var before = Snapshot(directory);
+
+        await using var context = new BoundContext(directory, keys, minimumFormat: 2);
+        await Assert.ThrowsAnyAsync<Exception>(() => context.Notes.AsNoTracking().ToListAsync());
+
+        Assert.False(File.Exists(Path.Combine(directory, "_store.json")));
         Assert.Equal(before, Snapshot(directory));
     }
 

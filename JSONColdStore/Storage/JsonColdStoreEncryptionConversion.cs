@@ -66,8 +66,11 @@ internal sealed class JsonColdStoreEncryptionConversion
         var metadata = await new JsonColdStoreCatalog(options)
             .LoadIfExistsOrCreateTransientAsync(cancellationToken)
             .ConfigureAwait(false);
-        // A bound store file has compared the key already, unless the integrity key is being added.
-        if (metadata.FileFormat >= JsonColdStoreFileBinding.BoundFormat
+        // A bound store file has compared the key already, unless the integrity key is being added. Without a store
+        // file the other files are compared, so a wrong key doesn't write a new one.
+        var storeFile = Path.Combine(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName);
+        if (JsonColdStoreCatalog.StoreFileExists(storeFile)
+            && metadata.FileFormat >= JsonColdStoreFileBinding.BoundFormat
             && (options.Integrity.Key is null || metadata.KeyedChecksums)
             && (options.Encryption is null || metadata.Policy.EncryptionEnabled))
         {

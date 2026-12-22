@@ -72,9 +72,10 @@ internal sealed class JsonColdStoreCatalog
         // A store with a key has bound files from the start. Files already bound keep their store id, so a lost
         // _store.json doesn't make them unreadable.
         var protects = _options.Encryption is not null || _options.Integrity.Key is not null;
+        var found = protects ? FindBoundFile() : null;
+        ThrowIfFoundFilesAreBelowMinimum(found);
         if (protects)
         {
-            var found = FindBoundFile();
             var empty = found is null && !FolderHoldsFilesBesidesLocks();
             metadata = metadata with
             {
@@ -92,16 +93,6 @@ internal sealed class JsonColdStoreCatalog
             && !wasEncrypted && FolderHoldsFilesBesidesLocks())
             metadata = metadata with { EncryptionPending = true };
 
-        // A folder with files has to pass the minimum format like a loaded store. An unfinished temporary file,
-        // which the next opening deletes, is not one.
-        if (JsonColdStoreDirectoryWalker.EnumerateFiles(
-                _options.DatabaseDirectory,
-                shouldSkipDirectory: directory => Path.GetFileName(directory) == "_locks")
-            .Any(file => !Path.GetFileName(file).Contains(".tmp-", StringComparison.Ordinal)))
-        {
-            ThrowIfBelowMinimum(metadata);
-        }
-
         return metadata;
     }
 
@@ -116,6 +107,28 @@ internal sealed class JsonColdStoreCatalog
             throw new InvalidOperationException(
                 $"The configured minimum file format is {_options.MinimumFileFormat}, and the store's files are not "
                 + "all in it. To convert a store, open it once without MinimumFileFormat, then set it.");
+        }
+    }
+
+    // Locks and an unfinished temporary file, which the next opening for writing deletes, are no content of a store.
+    private bool HoldsStoreContent() =>
+        Directory.Exists(_options.DatabaseDirectory)
+        && JsonColdStoreDirectoryWalker.EnumerateFiles(
+                _options.DatabaseDirectory,
+                shouldSkipDirectory: directory => Path.GetFileName(directory) == "_locks")
+            .Any(file => !Path.GetFileName(file).Contains(".tmp-", StringComparison.Ordinal));
+
+    // Without a store file there is only what the files show, and the minimum format holds for them too.
+    private void ThrowIfFoundFilesAreBelowMinimum((Guid StoreId, bool Keyed)? found)
+    {
+        if (_options.MinimumFileFormat > 1
+            && HoldsStoreContent()
+            && (found is null || (_options.Integrity.Key is not null && found is not { Keyed: true })))
+        {
+            throw new InvalidOperationException(
+                $"The configured minimum file format is {_options.MinimumFileFormat}, the folder has no _store.json, "
+                + "and its files don't show that they are in that format. Nothing was changed. Restore _store.json "
+                + "from a backup.");
         }
     }
 
@@ -255,8 +268,13 @@ internal sealed class JsonColdStoreCatalog
         JsonColdStoreDirectoryGuard.ThrowIfExistingDatabaseRootIsReparsePoint(_options.DatabaseDirectory);
 
         var storeFile = GetStoreFilePath();
-        return StoreFileExists(storeFile)
-            ? await LoadAndValidateAsync(cancellationToken)
+        if (StoreFileExists(storeFile))
+            return await LoadAndValidateAsync(cancellationToken);
+
+        // A reader of a folder with files and no store file holds it to the same minimum as a writer, and reads it
+        // as the writer's new store file would say.
+        return _options.MinimumFileFormat > 1 && HoldsStoreContent()
+            ? NewStoreMetadata()
             : JsonColdStoreStoreMetadata.CreateNew(_options, JsonColdStoreProviderInfo.Version);
     }
 
