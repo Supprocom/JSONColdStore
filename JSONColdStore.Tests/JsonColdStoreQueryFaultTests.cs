@@ -187,3 +187,32 @@ public sealed class JsonColdStoreSetNavigationTests
         public bool Hidden { get; set; }
     }
 }
+
+// The snapshot of an object of one's own is a copy, also when the copy is written differently, so a change inside
+// the object is seen.
+public sealed class JsonColdStorePlainSnapshotTests
+{
+    [Fact]
+    public void AChangeInsideAValueThatIsWrittenDifferentlyEachTimeIsSaved()
+    {
+        var directory = QueryFaultContext.NewDirectory();
+        var options = new DbContextOptionsBuilder()
+            .UseJsonColdStoreDatabase(directory, store => store.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .LogTo(_ => { }, Microsoft.Extensions.Logging.LogLevel.Warning)
+            .Options;
+        using (var seed = new RtDb<RtHolder<RtTimed>>(options))
+        {
+            seed.Add(new RtHolder<RtTimed> { Id = 1, P = new RtTimed { Name = "x" } });
+            seed.SaveChanges();
+        }
+
+        using (var db = new RtDb<RtHolder<RtTimed>>(options))
+        {
+            db.Set<RtHolder<RtTimed>>().Single().P!.Name = "y";
+            db.SaveChanges();
+        }
+
+        using var after = new RtDb<RtHolder<RtTimed>>(options);
+        Assert.Equal("y", after.Set<RtHolder<RtTimed>>().Single().P!.Name);
+    }
+}
