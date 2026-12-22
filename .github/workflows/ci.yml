@@ -22,10 +22,10 @@ jobs:
         include:
           - os: ubuntu-24.04
             rid: linux-x64
-            exe: NotesSample
+            exe: NotesApp
           - os: windows-2025
             rid: win-x64
-            exe: NotesSample.exe
+            exe: NotesApp.exe
     steps:
       - uses: actions/checkout@v5
         with:
@@ -36,40 +36,30 @@ jobs:
           dotnet-version: 10.0.x
 
       - name: Restore
-        shell: pwsh
+        shell: bash
         run: dotnet restore JSONColdStore.slnx
 
       - name: Build
-        shell: pwsh
+        shell: bash
         run: dotnet build JSONColdStore.slnx -c Release --no-restore
 
+      # The detailed console log prints each test's name, its failure message and the output of the kill tests (seed, rounds, saves hit).
       - name: Test
-        shell: pwsh
+        shell: bash
         run: dotnet test JSONColdStore.Tests/JSONColdStore.Tests.csproj -c Release --no-build --logger "trx;LogFileName=tests.trx" --logger "console;verbosity=detailed"
 
-      - name: Kill test counts
+      - name: Pack and publish the app
         if: ${{ !cancelled() }}
-        shell: pwsh
-        run: |
-          $trx = Get-ChildItem JSONColdStore.Tests/TestResults -Filter tests.trx -Recurse | Select-Object -First 1
-          if (-not $trx) { throw 'The test run wrote no trx file.' }
-          ([xml](Get-Content $trx.FullName -Raw)).GetElementsByTagName('StdOut') |
-            ForEach-Object { $_.InnerText -split '\r?\n' } |
-            Where-Object { $_ -match '^\s*(seed|round \d+:|rounds) ' } |
-            ForEach-Object { $_.Trim() }
+        shell: bash
+        run: ./.github/scripts/publish-app.sh ${{ matrix.rid }} published-app-${{ matrix.rid }}
 
-      - name: Pack and publish the sample
+      - name: Run the published app three times
         if: ${{ !cancelled() }}
-        shell: pwsh
-        run: ./.github/scripts/publish-sample.ps1 -Rid ${{ matrix.rid }} -Name notes-${{ matrix.rid }}
+        shell: bash
+        run: ./.github/scripts/run-app.sh "$RUNNER_TEMP/published/published-app-${{ matrix.rid }}/${{ matrix.exe }}"
 
-      - name: Run the published sample three times
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: ./.github/scripts/run-sample.ps1 -Exe "${{ runner.temp }}/published/notes-${{ matrix.rid }}/${{ matrix.exe }}"
-
-  publish-sample:
-    name: publish the sample (linux-x64)
+  publish-app:
+    name: publish the app (linux-x64)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -81,36 +71,36 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Publish the sample
-        shell: pwsh
-        run: ./.github/scripts/publish-sample.ps1 -Rid linux-x64 -Name notes
+      - name: Publish the app
+        shell: bash
+        run: ./.github/scripts/publish-app.sh linux-x64 published-app
 
-      - name: Publish the sample with invariant globalization
-        shell: pwsh
-        run: ./.github/scripts/publish-sample.ps1 -Rid linux-x64 -Name notes-invariant -Invariant
+      - name: Publish the app with invariant globalization
+        shell: bash
+        run: ./.github/scripts/publish-app.sh linux-x64 published-app-invariant invariant
 
       - uses: actions/upload-artifact@v4
         with:
-          name: notes
-          path: ${{ runner.temp }}/published/notes/NotesSample
+          name: published-app
+          path: ${{ runner.temp }}/published/published-app/NotesApp
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
-          name: notes-invariant
-          path: ${{ runner.temp }}/published/notes-invariant/NotesSample
+          name: published-app-invariant
+          path: ${{ runner.temp }}/published/published-app-invariant/NotesApp
           if-no-files-found: error
 
   clean-system:
     name: clean system (debian trixie slim)
-    needs: publish-sample
+    needs: publish-app
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     container: debian:trixie-slim
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: notes*
+          pattern: published-app*
           path: ${{ runner.temp }}/exe
 
       - name: The system
@@ -124,11 +114,11 @@ jobs:
           if [ -n "$found" ]; then echo "$found"; echo 'libicu is installed'; exit 1; fi
           echo 'libicu: no file'
 
-      - name: The sample
+      - name: The published app
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          exe="${{ runner.temp }}/exe/notes/NotesSample"
+          exe="$RUNNER_TEMP/exe/published-app/NotesApp"
           chmod +x "$exe"
           folder=$(mktemp -d)
           cp "$exe" "$folder/"
@@ -136,18 +126,18 @@ jobs:
           ls -la
           for count in 1 2; do
             code=0
-            output=$(./NotesSample) || code=$?
+            output=$(./NotesApp) || code=$?
             echo "run $count, exit code $code"
             echo "$output"
             if [ "$code" -ne 0 ]; then echo "run $count exited with $code"; exit 1; fi
             if ! echo "$output" | grep -qx "$count work note(s)"; then echo "run $count did not print '$count work note(s)'"; exit 1; fi
           done
 
-      - name: The sample with invariant globalization
+      - name: The published app with invariant globalization
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          exe="${{ runner.temp }}/exe/notes-invariant/NotesSample"
+          exe="$RUNNER_TEMP/exe/published-app-invariant/NotesApp"
           chmod +x "$exe"
           folder=$(mktemp -d)
           cp "$exe" "$folder/"
@@ -155,7 +145,7 @@ jobs:
           ls -la
           for count in 1 2; do
             code=0
-            output=$(./NotesSample) || code=$?
+            output=$(./NotesApp) || code=$?
             echo "run $count, exit code $code"
             echo "$output"
             if [ "$code" -ne 0 ]; then echo "run $count exited with $code"; exit 1; fi
