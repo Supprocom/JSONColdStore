@@ -165,7 +165,15 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         foreach (var operation in checkedOperations)
             JsonColdStoreKeyCheck.ThrowIfRecordCannotTellTheKey(operation);
         // Before anything of this save is staged: indexes, hashes and stamps of records changed by hand.
-        await entityStore.AbsorbHandEditsAsync(_logger, cancellationToken);
+        await entityStore.AbsorbHandEditsAsync(
+            entries
+                .Where(entry => entry.EntityState is EntityState.Added or EntityState.Modified or EntityState.Deleted)
+                // Owned records are removed with an owner that is deleted, and before one that is inserted.
+                .Select(entry => (
+                    modelDescriptor.FindEntity(entry.EntityType),
+                    entry.EntityState is EntityState.Added or EntityState.Deleted)),
+            _logger,
+            cancellationToken);
         var pendingChanges = await CreatePendingChangesAsync(entries, modelDescriptor, entityStore, cancellationToken);
         await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
         var replacedRecordIds = pendingChanges.ReplacedRecordIdsByEntity();

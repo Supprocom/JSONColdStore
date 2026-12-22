@@ -45,6 +45,9 @@ internal sealed class JsonColdStoreJournalBatch
 
     internal bool IsEmpty => _files.Count == 0 && _trailing.Count == 0;
 
+    /// <summary>Rises with every change: what was read through the batch holds while it stays.</summary>
+    internal long Version { get; private set; }
+
     /// <summary>The changes in the order they were first made. A held document's content is empty until <see cref="Materialize"/>.</summary>
     internal IReadOnlyList<JsonColdStoreJournalPlannedFile> Files => _files;
 
@@ -55,8 +58,11 @@ internal sealed class JsonColdStoreJournalBatch
     }
 
     /// <summary>A held document that is written after every other change.</summary>
-    internal void StageTrailingDocument(string[] target, IJsonColdStoreBatchDocument document) =>
+    internal void StageTrailingDocument(string[] target, IJsonColdStoreBatchDocument document)
+    {
         _trailing = _trailing.SetItem(Key(target), (target, document));
+        Version++;
+    }
 
     internal IJsonColdStoreBatchDocument? FindDocument(IReadOnlyList<string> target)
     {
@@ -97,6 +103,7 @@ internal sealed class JsonColdStoreJournalBatch
         _recordNamesIgnoringCase = _recordNamesIgnoringCase.Clear();
         ModelCatalogInLine = false;
         _trailing = _trailing.Clear();
+        Version++;
     }
 
     /// <summary>A batch with the same changes, to stage a save into: kept only if the whole save succeeds.</summary>
@@ -111,6 +118,7 @@ internal sealed class JsonColdStoreJournalBatch
             _recordNames = _recordNames,
             _recordNamesIgnoringCase = _recordNamesIgnoringCase,
             ModelCatalogInLine = ModelCatalogInLine,
+            Version = Version,
         };
     }
 
@@ -166,6 +174,7 @@ internal sealed class JsonColdStoreJournalBatch
             _recordNamesIgnoringCase = _recordNamesIgnoringCase.SetItem(target[1], caseless.Add(name));
         }
 
+        Version++;
         var key = Key(target);
         _documents = _documents.Remove(key);
         _trailing = _trailing.Remove(key);

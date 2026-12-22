@@ -308,6 +308,93 @@ public sealed class JsonColdStoreHandEditTests : IDisposable
         Assert.Equal("a", Assert.Single(found).Id);
     }
 
+    [Fact]
+    public async Task AQueryForSeveralValuesLooksAtTheRecordsOnce()
+    {
+        await SeedAsync();
+        Edit("a", "\"OLD\"", "\"NEW\"");
+        await using var context = Open();
+        var tags = new List<string> { "OLD", "NEW", "NONE", "OTHER" };
+        var looks = new List<string>();
+        JsonColdStoreRecordWatch.LooksForTests.Value = looks;
+
+        var found = await context.Items.AsNoTracking().Where(x => tags.Contains(x.Tag)).ToListAsync();
+
+        Assert.Equal(2, found.Count);
+        Assert.Equal(typeof(Item).FullName, Assert.Single(looks));
+    }
+
+    [Fact]
+    public async Task ASaveTakesInTheEditsOfItsOwnTypesOnly()
+    {
+        await SeedAsync();
+        Edit("k", "\"a\"", "\"b\"");
+        var indexes = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(RecordPath("k"))!)!, "indexes");
+        var before = Text(indexes);
+
+        await using (var context = Open())
+        {
+            context.Items.Add(new Item { Id = "c", Tag = "x", Code = "3" });
+            await context.SaveChangesAsync();
+        }
+
+        Assert.Equal(before, Text(indexes));
+        await using (var context = Open())
+        {
+            Assert.Single(await context.Children.AsNoTracking().Where(x => x.ItemId == "b").ToListAsync());
+            context.Children.Add(new Child { Id = "m", ItemId = "c" });
+            await context.SaveChangesAsync();
+        }
+
+        Assert.NotEqual(before, Text(indexes));
+        await using (var context = Open())
+        {
+            Assert.Equal("k", Assert.Single(
+                await context.Database.ReadJsonColdStoreIndexAsync<Child>(nameof(Child.ItemId), "b")).Id);
+            await context.Database.VerifyJsonColdStoreAsync();
+        }
+
+        static string Text(string directory) => string.Join('\n', Directory
+            .EnumerateFiles(directory)
+            .Order(StringComparer.Ordinal)
+            .Select(file => File.ReadAllText(file)));
+    }
+
+    [Fact]
+    public async Task AWatchedStoreThatIsReplacedByACopyUnderItsNameIsLookedAtAgain()
+    {
+        // Windows doesn't let a watched folder's parent be renamed.
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        JsonColdStoreRecordWatch.LimitForTests.Value = 0;
+        await SeedAsync();
+        await using (var context = Open())
+            Assert.Empty(await context.Items.AsNoTracking().Where(x => x.Tag == "NEW").ToListAsync());
+
+        var away = _directory + "-away";
+        Directory.Move(_directory, away);
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(away, "*", SearchOption.AllDirectories))
+            {
+                var target = Path.Combine(_directory, Path.GetRelativePath(away, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(file, target);
+            }
+
+            Edit("a", "\"OLD\"", "\"NEW\"");
+
+            // At once: no notification tells of this, the folder itself does.
+            await using var context = Open();
+            Assert.Equal("a", Assert.Single(await context.Items.AsNoTracking().Where(x => x.Tag == "NEW").ToListAsync()).Id);
+        }
+        finally
+        {
+            Directory.Delete(away, recursive: true);
+        }
+    }
+
     private async Task SeedAsync()
     {
         await using var context = Open();

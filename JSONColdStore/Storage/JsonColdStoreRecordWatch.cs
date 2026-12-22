@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 
 namespace JSONColdStore.Storage;
 
@@ -18,12 +19,16 @@ internal sealed class JsonColdStoreRecordWatch
     /// <summary>For tests: another limit, so that a few records are watched.</summary>
     internal static readonly AsyncLocal<int?> LimitForTests = new();
 
+    /// <summary>For tests: the entity name of every look at a folder's records.</summary>
+    internal static readonly AsyncLocal<List<string>?> LooksForTests = new();
+
     private static readonly ConcurrentDictionary<string, JsonColdStoreRecordWatch> Stores = new(StringComparer.Ordinal);
 
     private readonly string _entitiesDirectory;
     private readonly ConcurrentDictionary<string, Folder> _folders = new(StringComparer.Ordinal);
     private readonly object _gate = new();
     private FileSystemWatcher? _watcher;
+    private JsonColdStoreFolderIdentity? _watched;
 
     private JsonColdStoreRecordWatch(string databaseDirectory) =>
         _entitiesDirectory = Path.Combine(databaseDirectory, "entities");
@@ -48,9 +53,7 @@ internal sealed class JsonColdStoreRecordWatch
         {
             lock (_gate)
             {
-                if (_watcher is not null && !Directory.Exists(_entitiesDirectory))
-                    StopLocked();
-
+                StopIfReplacedLocked();
                 return _watcher is not null;
             }
         }
@@ -61,8 +64,14 @@ internal sealed class JsonColdStoreRecordWatch
     {
         lock (_gate)
         {
+            StopIfReplacedLocked();
             if (_watcher is not null)
                 return true;
+
+            // Asked before the watcher starts: a folder swapped in between is then seen as another one.
+            var folder = JsonColdStoreFolderIdentity.Of(_entitiesDirectory);
+            if (folder is null)
+                return false;
 
             FileSystemWatcher? watcher = null;
             try
@@ -86,6 +95,7 @@ internal sealed class JsonColdStoreRecordWatch
                 watcher.Error += (_, _) => Stop();
                 watcher.EnableRaisingEvents = true;
                 _watcher = watcher;
+                _watched = folder;
                 return true;
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
@@ -100,6 +110,13 @@ internal sealed class JsonColdStoreRecordWatch
     internal void Stop()
     {
         lock (_gate)
+            StopLocked();
+    }
+
+    // The store folder was renamed away, say, and a backup put under its name: the watcher follows the old one.
+    private void StopIfReplacedLocked()
+    {
+        if (_watcher is not null && JsonColdStoreFolderIdentity.Of(_entitiesDirectory) != _watched)
             StopLocked();
     }
 
@@ -150,6 +167,9 @@ internal sealed class JsonColdStoreRecordWatch
 
         /// <param name="generation">The generation at the start of the look: one lost since then keeps it not current.</param>
         internal void MarkLooked(long generation) => Interlocked.Exchange(ref _lookedAt, generation);
+
+        /// <summary>The records folder as it was when everything in it was looked at.</summary>
+        internal StrongBox<JsonColdStoreFolderIdentity?> Records { get; set; } = new();
 
         internal Suspect Add(string recordId, string? fileName) =>
             Suspects[recordId] = new Suspect(Interlocked.Increment(ref _sequence), fileName);

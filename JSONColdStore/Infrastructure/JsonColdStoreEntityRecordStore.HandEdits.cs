@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -22,6 +23,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     private readonly Dictionary<string, List<UnindexedRecord>> _unindexed = new(StringComparer.Ordinal);
 
     private readonly List<(object Instance, string Hash)> _written = [];
+
+    // One look per entity for the queries of this object: a query that looks up many values looks once.
+    private readonly Dictionary<string, QueryLook> _queryLooks = new(StringComparer.Ordinal);
 
     /// <summary>What this store instance wrote, to be remembered once it is committed.</summary>
     internal IReadOnlyList<(object Instance, string Hash)> Written => _written;
@@ -60,6 +64,15 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         internal List<string> UnnamedFiles { get; } = [];
     }
 
+    // What a look found, the changed records read since, and the batch version it holds for.
+    private sealed record QueryLook(long BatchVersion, HandEdits Edits)
+    {
+        internal Dictionary<string, string> Changed { get; } = Edits.Changed
+            .ToDictionary(record => record.RecordId, record => record.Path, StringComparer.Ordinal);
+
+        internal Dictionary<string, JsonColdStoreRecord> Read { get; } = new(StringComparer.Ordinal);
+    }
+
     // Which records to look at, then what each of them is.
     private async Task<HandEdits> FindHandEditsAsync(
         JsonColdStoreEntityDescriptor descriptor,
@@ -67,6 +80,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         CancellationToken cancellationToken)
     {
         var entityName = descriptor.EntityName;
+        JsonColdStoreRecordWatch.LooksForTests.Value?.Add(entityName);
         var edits = new HandEdits();
         var watch = JsonColdStoreRecordWatch.For(_session.Options.DatabaseDirectory);
         var folder = watch.Entity(JsonColdStoreNameEncoder.EncodePathSegment(entityName));
@@ -75,7 +89,15 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         (bool Exists, ImmutableSortedDictionary<string, JsonColdStoreFileStamp> Stamps)? stampDocument = null;
         Dictionary<string, string>? hashDocument = null;
 
-        if (look != Look.Everything && watch.IsWatching && folder.IsCurrent)
+        var watching = look != Look.Everything && watch.IsWatching && folder.IsCurrent;
+        // A records folder swapped for another raises a notification, but it may still be on its way.
+        if (watching && JsonColdStoreFolderIdentity.Of(directory) != folder.Records.Value)
+        {
+            watch.Stop();
+            watching = false;
+        }
+
+        if (watching)
         {
             foreach (var (recordId, suspect) in folder.Suspects)
                 candidates[recordId] = suspect;
@@ -93,13 +115,18 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         else
         {
             var generation = folder.Generation;
+            var recordsFolder = JsonColdStoreFolderIdentity.Of(directory);
             var files = _session.Records.ListStoredRecordFiles(entityName);
             // The watcher starts before the files are looked at, so that nothing is missed in between.
             var watched = look != Look.Everything
                 && files.Length > JsonColdStoreRecordWatch.Limit
                 && watch.TryStart();
             if (watched)
+            {
+                // Starting it may have stopped an old one, which counts a new generation.
+                generation = folder.Generation;
                 files = _session.Records.ListStoredRecordFiles(entityName);
+            }
 
             var unnamed = new List<string>();
             var found = new Dictionary<string, string?>(StringComparer.Ordinal);
@@ -137,6 +164,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 foreach (var file in unnamed)
                     folder.Unnamed[Path.GetFileName(file)] = 0;
 
+                folder.Records = new StrongBox<JsonColdStoreFolderIdentity?>(recordsFolder);
                 folder.MarkLooked(generation);
             }
         }
@@ -297,42 +325,47 @@ internal sealed partial class JsonColdStoreEntityRecordStore
 
     // For a query by index: the ids of the index plus the changed records, which are read by their files. The
     // filters then judge the current values.
-    private async Task<(IReadOnlyList<string> RecordIds, IReadOnlyDictionary<string, string> Changed)> WithHandEditsAsync(
+    private async Task<(IReadOnlyList<string> RecordIds, QueryLook? Look)> WithHandEditsAsync(
         JsonColdStoreEntityDescriptor descriptor,
         IReadOnlyList<string> indexRecordIds,
         CancellationToken cancellationToken)
     {
-        var changed = new Dictionary<string, string>(StringComparer.Ordinal);
         if (!TracksHandEdits)
-            return (indexRecordIds, changed);
+            return (indexRecordIds, null);
 
-        var edits = await FindHandEditsAsync(descriptor, Look.Query, cancellationToken).ConfigureAwait(false);
-        if (edits.UnnamedFiles.Count > 0)
+        if (!_queryLooks.TryGetValue(descriptor.EntityName, out var look) || look.BatchVersion != _batch.Version)
+        {
+            var edits = await FindHandEditsAsync(descriptor, Look.Query, cancellationToken).ConfigureAwait(false);
+            _queryLooks[descriptor.EntityName] = look = new QueryLook(_batch.Version, edits);
+        }
+
+        if (look.Edits.UnnamedFiles.Count > 0)
         {
             // As a scan says it: a record is never left out without a word.
             throw new InvalidDataException(
-                $"Record file '{edits.UnnamedFiles[0]}': the file name is not a valid record name.");
+                $"Record file '{look.Edits.UnnamedFiles[0]}': the file name is not a valid record name.");
         }
 
-        foreach (var record in edits.Changed)
-            changed[record.RecordId] = record.Path;
-
-        return changed.Count == 0
-            ? (indexRecordIds, changed)
-            : (indexRecordIds.Union(changed.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray(), changed);
+        return look.Changed.Count == 0
+            ? (indexRecordIds, look)
+            : (indexRecordIds.Union(look.Changed.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray(), look);
     }
 
     private async Task<JsonColdStoreRecord?> ReadIndexedRecordAsync(
         JsonColdStoreEntityDescriptor descriptor,
         string recordId,
-        IReadOnlyDictionary<string, string> changed,
+        QueryLook? look,
         CancellationToken cancellationToken)
     {
-        if (changed.TryGetValue(recordId, out var path))
+        if (look is not null && look.Changed.TryGetValue(recordId, out var path))
         {
+            if (look.Read.TryGetValue(recordId, out var read))
+                return read;
+
             try
             {
-                return await _session.Records.ReadFileAsync(recordId, path, cancellationToken).ConfigureAwait(false);
+                return look.Read[recordId] =
+                    await _session.Records.ReadFileAsync(recordId, path, cancellationToken).ConfigureAwait(false);
             }
             catch (FileNotFoundException)
             {
@@ -352,17 +385,36 @@ internal sealed partial class JsonColdStoreEntityRecordStore
 
     /// <summary>
     /// Run by a save before its own work, under the writer lock: stages indexes, hashes and stamps of every record
-    /// that was added, changed or deleted by hand.
+    /// that was added, changed or deleted by hand. Only of the types the save works with: those given, the other
+    /// types of their hierarchies, and, where told so, the owned types that are read or removed with them. A query
+    /// is right for the other types without it, and their own next save takes their edits in.
     /// </summary>
     internal async Task AbsorbHandEditsAsync(
+        IEnumerable<(JsonColdStoreEntityDescriptor Type, bool WithOwned)> types,
         IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger,
         CancellationToken cancellationToken)
     {
         if (!TracksHandEdits)
             return;
 
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var withOwned = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Stack<(JsonColdStoreEntityDescriptor Type, bool WithOwned)>(types);
+        while (pending.TryPop(out var item))
+        {
+            foreach (var type in _modelDescriptor.TypesOfHierarchy(item.Type))
+            {
+                names.Add(type.EntityName);
+                if (!item.WithOwned || !withOwned.Add(type.EntityName))
+                    continue;
+
+                foreach (var navigation in type.OwnedNavigations)
+                    pending.Push((_modelDescriptor.FindEntity(navigation.TargetEntityName), true));
+            }
+        }
+
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken).ConfigureAwait(false);
-        foreach (var descriptor in _modelDescriptor.Entities)
+        foreach (var descriptor in _modelDescriptor.Entities.Where(entity => names.Contains(entity.EntityName)))
         {
             cancellationToken.ThrowIfCancellationRequested();
             try

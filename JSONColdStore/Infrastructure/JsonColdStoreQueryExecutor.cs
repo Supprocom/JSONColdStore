@@ -547,6 +547,7 @@ internal static class JsonColdStoreQueryExecutor
         await entityStore.ConvertStoredValuesAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.AbsorbHandEditsAsync(
+                [(entityDescriptor, true)],
                 queryContext.Context.GetService<IDiagnosticsLogger<DbLoggerCategory.Infrastructure>>(),
                 cancellationToken)
             .ConfigureAwait(false);
