@@ -208,6 +208,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
             _session = await OpenSessionAsync(modelDescriptor, cancellationToken).ConfigureAwait(false);
             JsonColdStoreWriterOpenLog.Report(_session, _logger);
             _session.Records.Overlay = Batch;
+            _session.LegacyRecords.Overlay = Batch;
             _modelDescriptor = modelDescriptor;
             _model = model;
         }
@@ -224,7 +225,10 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         _keyedOperations.AddRange(keyed);
         Batch = batch;
         if (_session is not null)
+        {
             _session.Records.Overlay = batch;
+            _session.LegacyRecords.Overlay = batch;
+        }
     }
 
     private Task<JsonColdStoreDatabaseSession> OpenSessionAsync(

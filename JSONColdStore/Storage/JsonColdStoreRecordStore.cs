@@ -304,11 +304,14 @@ internal sealed class JsonColdStoreRecordStore
     // the ones the transaction deleted, plus the ones it wrote, in the order of the stored store.
     private IEnumerable<string> ListRecordFiles(string entityName, string recordsDirectory)
     {
-        var files = new List<string>();
+        var files = new HashSet<string>(StringComparer.Ordinal);
         if (CurrentRecordsDirectoryExistsAndIsSafe(recordsDirectory))
         {
-            files.AddRange(Directory.EnumerateFiles(recordsDirectory)
-                .Where(file => !(TryGetStaged(file, out var content) && content is null)));
+            foreach (var file in Directory.EnumerateFiles(recordsDirectory))
+            {
+                if (!(TryGetStaged(file, out var content) && content is null))
+                    files.Add(file);
+            }
         }
 
         var entityDirectory = JsonColdStoreNameEncoder.EncodePathSegment(entityName);
@@ -320,9 +323,7 @@ internal sealed class JsonColdStoreRecordStore
                 && file.Target[1] == entityDirectory
                 && file.Target[2] == "records")
             {
-                var full = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, file.Target);
-                if (!files.Contains(full, StringComparer.Ordinal))
-                    files.Add(full);
+                files.Add(JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, file.Target));
             }
         }
 

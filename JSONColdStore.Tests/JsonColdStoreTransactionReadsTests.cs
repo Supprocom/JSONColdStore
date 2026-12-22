@@ -303,4 +303,137 @@ public sealed class JsonColdStoreTransactionReadsTests
         Assert.Equal(commit ? [G(11), G(12)] : [G(1), G(2)], ids);
         Assert.All(await read.Recs.AsNoTracking().ToListAsync(), r => Assert.Equal(commit ? "new" : "old", r.Value));
     }
+
+    // A store in the old layout: <entity>/<id>.json at the top of the folder.
+    private static async Task<string> SeedOldLayoutAsync(bool encrypted)
+    {
+        var directory = NewDirectory();
+        await using (var init = new Db(directory, encrypted))
+            await init.Database.EnsureCreatedAsync();
+        Directory.CreateDirectory(Path.Combine(directory, "Item"));
+        File.WriteAllText(Path.Combine(directory, "Item", "5.json"), "{\"Id\":5,\"Tag\":\"old\",\"Text\":\"legacy five\"}");
+        File.WriteAllText(Path.Combine(directory, "Item", "6.json"), "{\"Id\":6,\"Tag\":\"old\",\"Text\":\"legacy six\"}");
+        return directory;
+    }
+
+    [Theory]
+    [InlineData(false, "delete")]
+    [InlineData(false, "change")]
+    [InlineData(false, "delete-add-back")]
+    [InlineData(false, "all")]
+    public async Task ARecordOfTheOldLayoutThatTheTransactionDeletedOrChangedIsReadAsThePostTransactionStore(
+        bool encrypted,
+        string scenario)
+    {
+        foreach (var outcome in new[] { "before", "rollback", "commit" })
+        {
+            var directory = await SeedOldLayoutAsync(encrypted);
+            await using (var db = new Db(directory, encrypted))
+            {
+                await using var transaction = await db.Database.BeginTransactionAsync();
+                var five = await db.Items.SingleAsync(x => x.Id == 5);
+                switch (scenario)
+                {
+                    case "delete" or "all":
+                        db.Items.Remove(five);
+                        break;
+                    case "change":
+                        five.Text = "changed five";
+                        five.Tag = "new";
+                        break;
+                    case "delete-add-back":
+                        db.Items.Remove(five);
+                        await db.SaveChangesAsync();
+                        db.ChangeTracker.Clear();
+                        db.Items.Add(new Item { Id = 5, Tag = "back", Text = "back five" });
+                        break;
+                }
+
+                await db.SaveChangesAsync();
+                db.ChangeTracker.Clear();
+
+                var expected = scenario switch
+                {
+                    "delete" or "all" => (IReadOnlyList<string>)["legacy six"],
+                    "change" => ["changed five", "legacy six"],
+                    _ => ["back five", "legacy six"],
+                };
+                var all = (await db.Items.AsNoTracking().ToListAsync()).Select(x => x.Text).Order().ToArray();
+                Assert.Equal(expected, all);
+                Assert.Equal(scenario is "delete" or "all" ? null : expected[0], (await db.Items.FindAsync(5))?.Text);
+                db.ChangeTracker.Clear();
+                Assert.Equal(expected.Count, await db.Items.CountAsync());
+
+                if (outcome == "commit")
+                    await transaction.CommitAsync();
+                else if (outcome == "rollback")
+                    await transaction.RollbackAsync();
+                else
+                {
+                    await using var other = new Db(directory, encrypted);
+                    Assert.Equal(["legacy five", "legacy six"], (await other.Items.AsNoTracking().ToListAsync()).Select(x => x.Text).Order());
+                    await transaction.RollbackAsync();
+                }
+            }
+
+            await using var read = new Db(directory, encrypted);
+            var final = (await read.Items.AsNoTracking().ToListAsync()).Select(x => x.Text).Order().ToArray();
+            Assert.Equal(
+                outcome == "commit" && scenario == "delete" || outcome == "commit" && scenario == "all" ? ["legacy six"]
+                : outcome == "commit" && scenario == "change" ? ["changed five", "legacy six"]
+                : outcome == "commit" ? ["back five", "legacy six"]
+                : ["legacy five", "legacy six"],
+                final);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Both))]
+    public async Task AReadOnlyQueryInATransactionThatHasNotSavedYetWorksWhileAnotherContextWaitsForTheLock(bool encrypted)
+    {
+        var directory = NewDirectory();
+        await SeedItemsAsync(directory, encrypted);
+        await using var first = new Db(directory, encrypted);
+        await using var transaction = await first.Database.BeginTransactionAsync();
+        await using var second = new Db(directory, encrypted);
+        second.Items.Add(new Item { Id = 9, Tag = "x", Text = "waiting" });
+        var waiting = second.SaveChangesAsync();
+
+        Assert.Equal(2, await first.Items.CountAsync());
+        Assert.Equal("one", (await first.Items.AsNoTracking().SingleAsync(x => x.Id == 1)).Text);
+        Assert.False(waiting.IsCompleted);
+
+        await transaction.CommitAsync();
+        await waiting;
+        await using var read = new Db(directory, encrypted);
+        Assert.Equal(3, await read.Items.CountAsync());
+    }
+
+    [Theory]
+    [MemberData(nameof(Both))]
+    public async Task ARefusedSaveInTheMiddleThenACorrectedSaveStoresExactlyTheAcceptedChanges(bool encrypted)
+    {
+        var directory = NewDirectory();
+        await SeedItemsAsync(directory, encrypted);
+        await using (var db = new Db(directory, encrypted))
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            db.Items.Add(new Item { Id = 3, Tag = "a", Text = "three" });
+            await db.SaveChangesAsync();
+            db.ChangeTracker.Clear();
+            db.Items.Add(new Item { Id = 3, Tag = "a", Text = "three again" });
+            db.Items.Add(new Item { Id = 4, Tag = "a", Text = "four" });
+            await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
+            db.ChangeTracker.Clear();
+            db.Items.Add(new Item { Id = 4, Tag = "a", Text = "four corrected" });
+            await db.SaveChangesAsync();
+            db.ChangeTracker.Clear();
+            Assert.Equal(["four corrected", "one", "three", "two"], (await db.Items.AsNoTracking().ToListAsync()).Select(x => x.Text).Order());
+            await transaction.CommitAsync();
+        }
+
+        await using var read = new Db(directory, encrypted);
+        Assert.Equal(["four corrected", "one", "three", "two"], (await read.Items.AsNoTracking().ToListAsync()).Select(x => x.Text).Order());
+    }
+
 }
