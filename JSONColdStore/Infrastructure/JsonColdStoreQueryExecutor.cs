@@ -1671,6 +1671,14 @@ internal static class JsonColdStoreQueryExecutor
         return entity =>
         {
             var value = ConvertAssignmentValue(valueFactory(entity), property.ClrType);
+            // A property that needs a value would be silently set to its default.
+            if (value is null && property.ClrType.IsValueType && Nullable.GetUnderlyingType(property.ClrType) is null)
+            {
+                throw new InvalidOperationException(
+                    $"ExecuteUpdate property '{assignment.PropertyName}' needs a value, and the value is computed "
+                    + "from something that is missing.");
+            }
+
             property.SetValue(entity, value);
         };
     }
