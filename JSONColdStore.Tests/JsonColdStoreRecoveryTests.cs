@@ -619,6 +619,54 @@ public sealed class JsonColdStoreRecoveryTests
         }
     }
 
+    private const string Id = "{ID}";
+    private const string OldTarget = "\"targetPathSegments\":[\"entities\",\"x\",\"records\",\"1.json\"]";
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("\"x\"")]
+    [InlineData("{\"operations\":null}")]
+    [InlineData("{\"operations\":[]}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":null}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":[null]}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":[{\"action\":\"publish\",\"target\":null,\"staged\":[\"a\"]}]}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":[{\"action\":\"publish\",\"target\":[],\"staged\":[\"a\"]}]}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":[{\"action\":\"publish\",\"target\":[\"a\"]}]}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":[{\"action\":\"publish\",\"target\":[\"a\"],\"staged\":[]}]}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":[{\"action\":\"publish\",\"target\":[null],\"staged\":[\"a\"]}]}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":[{\"action\":\"delete\"}]}")]
+    [InlineData("{\"journalId\":\"" + Id + "\",\"operations\":[{\"target\":[\"a\"]}]}")]
+    [InlineData("{\"journalId\":\"00000000-0000-0000-0000-000000000001\",\"operations\":[]}")]
+    [InlineData("{\"manifestId\":\"" + Id + "\"}")]
+    [InlineData("{\"manifestId\":\"" + Id + "\",\"targetPathSegments\":[]}")]
+    [InlineData("{\"manifestId\":\"" + Id + "\",\"targetPathSegments\":[null]}")]
+    [InlineData("{\"manifestId\":\"" + Id + "\"," + OldTarget + ",\"stagedPathSegments\":[]}")]
+    [InlineData("{\"manifestId\":\"" + Id + "\"," + OldTarget + ",\"stagedPathSegments\":[\"\"]}")]
+    [InlineData("{\"manifestId\":\"" + Id + "\"," + OldTarget + ",\"operation\":99}")]
+    public async Task AManifestThatParsesButLacksWhatAReplayNeedsIsSetAsideOnceAndNeverBreaksTheOpening(string json)
+    {
+        var root = NewDirectory();
+        SeedStore(root);
+        var options = FastOptionsFor(root);
+        var id = Guid.NewGuid().ToString("N");
+        var pending = Path.Combine(root, "_transactions", "pending");
+        Directory.CreateDirectory(pending);
+        await File.WriteAllTextAsync(Path.Combine(pending, id + ".json"), json.Replace(Id, id, StringComparison.Ordinal));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => JsonColdStoreDatabaseSession.OpenAsync(options));
+
+        Assert.Empty(Directory.GetFiles(pending));
+        Assert.True(File.Exists(Path.Combine(root, "_transactions", "failed", id + ".json")));
+        await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(options))
+            Assert.Equal(0, session.RecoveryResult.CompletedManifests);
+
+        using var context = NewContext(root);
+        Assert.Equal(2, context.Accounts.AsNoTracking().Count());
+        Assert.Equal(1, (await context.Database.GetJsonColdStoreDiagnosticsAsync()).FailedManifestCount);
+    }
+
     private static async Task OpenAndDisposeAsync(JsonColdStoreOptions options, string hold)
     {
         // A second handle that shares nothing: the manifest can't be read while it is open.
