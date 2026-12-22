@@ -23,6 +23,8 @@ Fixed: a transaction now sees its own saves.
 Fixed: filters on enums found nothing, and filters on dates and times ignored fractions of a second.
 Fixed: HasData rows and seeding callbacks were not run by EnsureCreated.
 Fixed: several ways in which a crash, a missing index file or a file that could not be read lost data or gave too few rows without an error.
+Fixed: 0.2.0 replaced a stored record without an error when a new one with the same key was added and the stored one was still in the old file layout. Now the save stops with an error, and Update replaces the record.
+Changed: while an index of a type was not built yet, 0.2.0 ran every query on that type as a full scan, even when full scans are not allowed. Now only a query that filters on such an index does; any other stops with a message. To list small stores, set UseFullScanPolicy(AllowSilentScans).
 Changed: queries that need related records that are not loaded, and FromSql, now stop with a message. Quarantined files are kept until you delete them.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>

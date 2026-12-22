@@ -164,6 +164,7 @@ public sealed class JsonColdStorePlainDocumentTests
             optionsBuilder.UseJsonColdStoreDatabase(directory, builder =>
             {
                 builder.UseFsyncOnWrite(false);
+                builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
                 builder.UseEncryption(new JsonColdStoreEncryptionOptions
                 {
                     Key = key,
