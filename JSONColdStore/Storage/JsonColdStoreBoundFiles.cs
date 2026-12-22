@@ -380,9 +380,20 @@ internal static class JsonColdStoreHeads
     private static IEnumerable<string> EntityDirectories(JsonColdStoreOptions options)
     {
         var entities = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, "entities");
-        return JsonColdStoreFileSystem.DirectoryExists(entities)
-            ? Directory.EnumerateDirectories(entities).Order(StringComparer.Ordinal)
-            : [];
+        if (!JsonColdStoreFileSystem.DirectoryExists(entities))
+            return [];
+
+        // Behind a link, files outside the store would be hashed and taken for its own.
+        JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(entities);
+        var directories = Directory.EnumerateDirectories(entities).Order(StringComparer.Ordinal).ToArray();
+        foreach (var directory in directories)
+        {
+            JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(directory);
+            foreach (var child in Directory.EnumerateDirectories(directory))
+                JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(child);
+        }
+
+        return directories;
     }
 
     // The record files a read would take, each with its record id. A file whose name is no record name is left out.

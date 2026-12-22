@@ -19,6 +19,9 @@ internal sealed class JsonColdStoreRecordStore
     private readonly bool _allowStorageMutations;
     private readonly JsonColdStoreEventLog _eventLog;
 
+    // The entity folders that were found to have no link above their record files.
+    private readonly HashSet<string> _foldersWithoutLink = new(StringComparer.Ordinal);
+
     internal JsonColdStoreRecordStore(
         JsonColdStoreOptions options,
         bool protectManifests = false,
@@ -55,6 +58,7 @@ internal sealed class JsonColdStoreRecordStore
         RequireStorageMutations();
         ThrowIfRecordNameTooLong(entityName, recordId);
         var recordPath = GetRecordPathSegments(entityName, recordId);
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, recordPath);
         var payload = JsonColdStorePayloadCodec.Encode(
             utf8Json.Span,
             _writeOptions,
@@ -169,7 +173,9 @@ internal sealed class JsonColdStoreRecordStore
             return;
         }
 
+        // Before anything is written: a pending save that can't be applied would stop every later opening.
         var recordPath = GetRecordPathSegments(entityName, recordId);
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, recordPath);
         var payload = JsonColdStorePayloadCodec.Encode(
             utf8Json.Span,
             _writeOptions,
@@ -269,6 +275,7 @@ internal sealed class JsonColdStoreRecordStore
         }
         else
         {
+            ThrowIfLinkAbove(recordPath);
             payload = await JsonColdStoreAtomicFileWriter.ReadAsync(
                 _options,
                 recordPath,
@@ -302,11 +309,15 @@ internal sealed class JsonColdStoreRecordStore
             path,
             "The JSONColdStore current record cannot be a reparse point.");
 
-        var exists = File.Exists(path);
-        if (!exists && Checked)
-            ThrowIfListedRecordIsMissing(entityName, recordId);
+        if (!File.Exists(path))
+        {
+            if (Checked)
+                ThrowIfListedRecordIsMissing(entityName, recordId);
+            return false;
+        }
 
-        return exists;
+        ThrowIfLinkAbove(recordPath);
+        return true;
     }
 
     internal bool EntityHasRecords(string entityName)
@@ -367,7 +378,7 @@ internal sealed class JsonColdStoreRecordStore
     private JsonColdStoreFilePath PlaceOf(string fullPath) =>
         JsonColdStoreFilePath.In(_options.DatabaseDirectory, fullPath);
 
-    private static bool CurrentRecordsDirectoryExistsAndIsSafe(string recordsDirectory)
+    private bool CurrentRecordsDirectoryExistsAndIsSafe(string recordsDirectory)
     {
         if (!Directory.Exists(recordsDirectory))
             return false;
@@ -378,7 +389,19 @@ internal sealed class JsonColdStoreRecordStore
                 "The JSONColdStore current records directory cannot be a reparse point.");
         }
 
+        ThrowIfLinkAbove(["entities", Path.GetFileName(Path.GetDirectoryName(recordsDirectory))!, "records"]);
         return true;
+    }
+
+    // Behind a link among the folders above it, a file outside the store looks like one of its own. Looked at once
+    // per entity: one lookup can read many records.
+    private void ThrowIfLinkAbove(string[] recordPath)
+    {
+        if (_foldersWithoutLink.Contains(recordPath[1]))
+            return;
+
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, recordPath);
+        _foldersWithoutLink.Add(recordPath[1]);
     }
 
     internal async Task<JsonColdStoreStartupValidationResult> VerifyAllRecordsAsync(
@@ -1207,6 +1230,11 @@ internal sealed class JsonColdStoreRecordStore
 
         if (!File.Exists(recordPath))
             return;
+
+        // Only a file of the store is moved, never one behind a link.
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(
+            _options.DatabaseDirectory,
+            Path.GetRelativePath(_options.DatabaseDirectory, recordPath).Split(Path.DirectorySeparatorChar));
 
         var quarantineDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
             _options.DatabaseDirectory,
