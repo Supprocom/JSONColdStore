@@ -457,6 +457,89 @@ public sealed class JsonColdStoreKeepDataTests
         Assert.True(File.Exists(files[2]));
     }
 
+    [Fact]
+    public async Task RebuildingTheIndexesOverADamagedRecordThrowsWithThePathAndChangesNothing()
+    {
+        var directory = await SeedAsync("ck", count: 4);
+        var damaged = RecordFile(directory, "i1");
+        FlipLastByte(damaged);
+        var before = Directory.GetFiles(directory, "*", SearchOption.AllDirectories)
+            .Where(f => !f.Contains("_locks") && !f.Contains("_events"))
+            .ToDictionary(f => f, f => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(f))));
+
+        await using var db = new Db(directory, "ck");
+        await Assert.ThrowsAsync<InvalidDataException>(() => db.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), "t1"));
+        var exception = await Assert.ThrowsAsync<InvalidDataException>(() => db.Database.RebuildJsonColdStoreIndexesAsync());
+        Assert.Contains(damaged, exception.Message);
+        await Assert.ThrowsAsync<InvalidDataException>(() => db.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), "t1"));
+
+        var after = Directory.GetFiles(directory, "*", SearchOption.AllDirectories)
+            .Where(f => !f.Contains("_locks") && !f.Contains("_events"))
+            .ToDictionary(f => f, f => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(f))));
+        Assert.Equal(before, after);
+
+        var repaired = await db.Database.RepairJsonColdStoreAsync();
+        Assert.Equal(damaged, Assert.Single(repaired.QuarantinedFiles).OriginalPath);
+        Assert.Equal(3, (await db.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), "t0")).Count
+            + (await db.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), "t1")).Count
+            + (await db.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), "t2")).Count);
+    }
+
+    // ------------------------------------------------------------------ G22
+
+    private static readonly JsonColdStoreOptions EncOptions =
+        new JsonColdStoreOptionsBuilder("x").UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(Key(7))).Build();
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnEncryptedStoreWithoutItsStoreFileNeedsTheKeyBeforeAnythingIsWritten(bool alsoWithoutModelFile)
+    {
+        var directory = await SeedAsync("enc");
+        File.Delete(Path.Combine(directory, "_store.json"));
+        if (alsoWithoutModelFile)
+            File.Delete(Path.Combine(directory, "_model.json"));
+        var before = HashRecords(directory);
+
+        await using var db = new Db(directory, "plain");
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            db.Items.Add(new Item { Id = "new1" });
+            await db.SaveChangesAsync();
+        });
+
+        Assert.Contains("requires a configured encryption key", exception.Message);
+        Assert.False(File.Exists(Path.Combine(directory, "_store.json")));
+        Assert.Equal(before, HashRecords(directory));
+
+        await using var right = new Db(directory, "enc");
+        right.Items.Add(new Item { Id = "new2", Text = "n" });
+        await right.SaveChangesAsync();
+        Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(File.ReadAllBytes(Path.Combine(directory, "_store.json"))));
+        for (var i = 0; i < 12; i++)
+            Assert.Equal("x" + i, (await right.Database.ReadJsonColdStoreAsync<Item>("i" + i))!.Text);
+        await right.Database.VerifyJsonColdStoreAsync();
+    }
+
+    [Fact]
+    public async Task AStoreThatZeroPointTwoPointZeroLeftWithAPlainStoreFileOpensWithTheRightKey()
+    {
+        var directory = await SeedAsync("enc");
+        var storeFile = Path.Combine(directory, "_store.json");
+        var json = System.Text.Encoding.UTF8.GetString(
+            JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(storeFile), EncOptions with { Encryption = EncOptions.Encryption! with { KeyId = null } }));
+        Assert.Contains("\"encryptionEnabled\": true", json);
+        File.WriteAllText(storeFile, json.Replace("\"encryptionEnabled\": true", "\"encryptionEnabled\": false"));
+
+        await using var right = new Db(directory, "enc");
+        for (var i = 0; i < 12; i++)
+            Assert.Equal("x" + i, (await right.Database.ReadJsonColdStoreAsync<Item>("i" + i))!.Text);
+        right.Items.Add(new Item { Id = "new2", Text = "n" });
+        await right.SaveChangesAsync();
+        await right.Database.VerifyJsonColdStoreAsync();
+        Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(File.ReadAllBytes(storeFile)));
+    }
+
     // ------------------------------------------------------------------ diagnostics and notice
 
     [Fact]
