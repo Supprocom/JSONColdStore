@@ -123,6 +123,7 @@ internal static class JsonColdStoreHeads
     internal static byte[]? ReadChecked(JsonColdStoreOptions options, string[] segments)
     {
         var path = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, segments);
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(options.DatabaseDirectory, segments);
         var bytes = ReadIfExists(path);
         var expected = Load(options).Files.GetValueOrDefault(string.Join('/', segments));
         if (string.Equals(Hash(bytes), expected, StringComparison.Ordinal))
@@ -537,12 +538,22 @@ internal static class JsonColdStoreHeads
     private static bool IsDamage(Exception exception) =>
         exception is InvalidDataException or CryptographicException or JsonException or InvalidOperationException;
 
+    // What lies behind a link is not the store's: taken as it is, it would count as what was saved.
     private static IEnumerable<string> EntityDirectories(JsonColdStoreOptions options)
     {
         var entities = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, "entities");
-        return JsonColdStoreFileSystem.DirectoryExists(entities)
-            ? Directory.EnumerateDirectories(entities).Order(StringComparer.Ordinal)
-            : [];
+        if (!JsonColdStoreFileSystem.DirectoryExists(entities))
+            yield break;
+
+        JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(entities);
+        foreach (var entity in Directory.EnumerateDirectories(entities).Order(StringComparer.Ordinal))
+        {
+            JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(entity);
+            foreach (var folder in Directory.EnumerateDirectories(entity))
+                JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(folder);
+
+            yield return entity;
+        }
     }
 
     // The record files a read would take, each with its record id, or null where the name gives none.

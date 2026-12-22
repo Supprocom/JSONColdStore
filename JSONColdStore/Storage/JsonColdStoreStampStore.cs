@@ -51,6 +51,8 @@ internal sealed class JsonColdStoreStampStore
         if (!JsonColdStoreFileSystem.FileExists(path))
             return (false, empty);
 
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, segments);
+
         var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
             .ConfigureAwait(false);
         Dictionary<string, long[]>? document;
