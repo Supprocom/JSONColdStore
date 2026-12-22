@@ -93,7 +93,10 @@ public sealed class JsonColdStoreOldLayoutKeyTests
 
         await db.Database.EnsureCreatedAsync();
 
-        Assert.Single(await db.Set<Dictionary<string, object>>("Label").ToListAsync());
+        // A shared-type set can't be queried, so the stored record files are counted.
+        Assert.Single(
+            Directory.GetFiles(directory, "*.jcs", SearchOption.AllDirectories),
+            path => Path.GetFileName(Path.GetDirectoryName(path)) == "records");
     }
 
     // Every file of the store's folder with its bytes, without the writer lock's own folder.
