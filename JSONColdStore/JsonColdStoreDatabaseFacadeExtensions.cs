@@ -35,11 +35,17 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                     storeOptions,
                     acquireWriterLock: false,
                     token);
-                var entityStore = new JsonColdStoreEntityRecordStore(
-                    session,
-                    JsonColdStoreModelDescriptor.Create(context.Model));
+                var modelDescriptor = JsonColdStoreModelDescriptor.Create(context.Model);
+                var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
 
-                return await entityStore.ReadEntityAsync<TEntity>(keyValue, token);
+                var entity = await entityStore.ReadEntityAsync<TEntity>(keyValue, token);
+                if (entity is not null)
+                {
+                    await JsonColdStoreOwnedLoader.LoadAsync(
+                        entityStore, modelDescriptor, modelDescriptor.FindEntity(typeof(TEntity)), [entity], token);
+                }
+
+                return entity;
             },
             cancellationToken);
     }
@@ -67,14 +73,15 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                     storeOptions,
                     acquireWriterLock: false,
                     token);
-                var entityStore = new JsonColdStoreEntityRecordStore(
-                    session,
-                    JsonColdStoreModelDescriptor.Create(context.Model));
+                var modelDescriptor = JsonColdStoreModelDescriptor.Create(context.Model);
+                var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
                 var results = new List<TEntity>();
 
                 await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(token))
                     results.Add(entity);
 
+                await JsonColdStoreOwnedLoader.LoadAsync(
+                    entityStore, modelDescriptor, modelDescriptor.FindEntity(typeof(TEntity)), results.Cast<object>().ToList(), token);
                 return results;
             },
             cancellationToken);
@@ -107,14 +114,16 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                     storeOptions,
                     acquireWriterLock: false,
                     token);
-                var entityStore = new JsonColdStoreEntityRecordStore(
-                    session,
-                    JsonColdStoreModelDescriptor.Create(context.Model));
+                var modelDescriptor = JsonColdStoreModelDescriptor.Create(context.Model);
+                var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
 
-                return await entityStore.ReadEntitiesByIndexAsync<TEntity>(
+                var indexed = await entityStore.ReadEntitiesByIndexAsync<TEntity>(
                     propertyName,
                     indexValue,
                     token);
+                await JsonColdStoreOwnedLoader.LoadAsync(
+                    entityStore, modelDescriptor, modelDescriptor.FindEntity(typeof(TEntity)), indexed.Cast<object>().ToList(), token);
+                return indexed;
             },
             cancellationToken);
     }

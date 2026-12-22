@@ -285,6 +285,8 @@ internal static class JsonColdStoreQueryExecutor
                 plan,
                 cancellationToken)
             .ConfigureAwait(false);
+        await LoadOwnedForQueryAsync(entityStore, modelDescriptor, entityDescriptor, plan, candidates, cancellationToken)
+            .ConfigureAwait(false);
         var trackEntityResults = ShouldTrackEntityResults(queryContext, entityDescriptor, plan);
         var loadIncludes = ShouldLoadIncludes(entityDescriptor, plan);
         if (loadIncludes && plan.Filters.Any(ContainsAnyOperator))
@@ -353,6 +355,34 @@ internal static class JsonColdStoreQueryExecutor
         return new SequenceRead<TEntity>(filtered, includedEntities, entityDescriptor, trackEntityResults);
     }
 
+    // Owned objects are part of their owner: loaded before the filters, which may use them. A count
+    // without a filter cannot see them, so it does not load them.
+    private static Task LoadOwnedForQueryAsync<TEntity>(
+        JsonColdStoreEntityRecordStore entityStore,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        JsonColdStoreEntityDescriptor entityDescriptor,
+        JsonColdStoreQueryPlan plan,
+        List<TEntity> candidates,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        if (entityDescriptor.OwnedNavigations.Count == 0 || entityDescriptor.IsSharedType)
+            return Task.CompletedTask;
+
+        if (plan.Filters.Count == 0
+            && plan.Terminal is JsonColdStoreQueryTerminal.Count or JsonColdStoreQueryTerminal.LongCount)
+        {
+            return Task.CompletedTask;
+        }
+
+        return JsonColdStoreOwnedLoader.LoadAsync(
+            entityStore,
+            modelDescriptor,
+            entityDescriptor,
+            candidates.Cast<object>().ToList(),
+            cancellationToken);
+    }
+
     private static bool ContainsAnyOperator(LambdaExpression filter)
     {
         var visitor = new AnyMethodVisitor();
@@ -405,6 +435,8 @@ internal static class JsonColdStoreQueryExecutor
                 entityDescriptor,
                 plan,
                 cancellationToken)
+            .ConfigureAwait(false);
+        await LoadOwnedForQueryAsync(entityStore, modelDescriptor, entityDescriptor, plan, candidates, cancellationToken)
             .ConfigureAwait(false);
         var predicates = plan.Filters
             .Select(filter => CreatePredicate<TEntity>(queryContext, filter))
@@ -764,6 +796,10 @@ internal static class JsonColdStoreQueryExecutor
             return;
         }
 
+        // An owned navigation is always loaded with its owner; including it changes nothing.
+        if (sourceDescriptor.FindOwnedNavigation(navigationName) is not null)
+            return;
+
         throw Unsupported(
             $"Include navigation '{navigationName}' is not a supported reference, collection, or skip-collection navigation.");
     }
@@ -781,6 +817,8 @@ internal static class JsonColdStoreQueryExecutor
         bool resolveTrackedEntities,
         CancellationToken cancellationToken)
     {
+        await JsonColdStoreOwnedLoader.LoadAsync(entityStore, modelDescriptor, targetDescriptor, related, cancellationToken)
+            .ConfigureAwait(false);
         var deeperDropped = new HashSet<object>(ReferenceEqualityComparer.Instance);
         await LoadIncludePathAsync(
                 entityStore,
@@ -1110,6 +1148,7 @@ internal static class JsonColdStoreQueryExecutor
         entry.State = EntityState.Unchanged;
         JsonColdStoreShadowPropertyStore.ApplyTo(queryContext.Context, entity, entityDescriptor);
         entry.State = EntityState.Unchanged;
+        JsonColdStoreOwnedLoader.Track(queryContext.Context, entity, entityDescriptor);
         return entity;
     }
 

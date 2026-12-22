@@ -1,0 +1,140 @@
+using System.Globalization;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Metadata;
+
+namespace JSONColdStore.Infrastructure;
+
+internal sealed record JsonColdStoreOwnedNavigationDescriptor(
+    string Name,
+    string TargetEntityName,
+    Type TargetClrType,
+    System.Reflection.PropertyInfo PropertyInfo,
+    bool IsCollection,
+    IReadOnlyList<string> ForeignKeyPropertyNames,
+    IReadOnlyList<string> PrincipalKeyPropertyNames);
+
+// Owned objects (OwnsOne, OwnsMany, nested) are stored in a folder of their own, one record per object, with
+// the owner's key as foreign key. They belong to their owner: every read of an owner loads them, as EF does.
+internal static class JsonColdStoreOwnedLoader
+{
+    internal static async Task LoadAsync(
+        JsonColdStoreEntityRecordStore store,
+        JsonColdStoreModelDescriptor model,
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlyList<object> owners,
+        CancellationToken cancellationToken)
+    {
+        if (owners.Count == 0 || descriptor.OwnedNavigations.Count == 0)
+            return;
+
+        foreach (var navigation in descriptor.OwnedNavigations)
+        {
+            // An owned type used twice has a shared CLR type, but its instances are of that CLR type.
+            var target = model.FindEntity(navigation.TargetEntityName) with { IsSharedType = false };
+            var loaded = new List<object>();
+            var keyIsForeignKey = target.Key.PropertyNames.SequenceEqual(navigation.ForeignKeyPropertyNames);
+            if (!navigation.IsCollection && keyIsForeignKey)
+            {
+                foreach (var owner in owners)
+                {
+                    var values = OwnerKey(descriptor, navigation, owner);
+                    if (values.Any(value => value is null))
+                        continue;
+
+                    var owned = await store.ReadEntityAsync(
+                            target,
+                            values.Length == 1 ? values[0]! : values,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (owned is null)
+                        continue;
+
+                    navigation.PropertyInfo.SetValue(owner, owned);
+                    loaded.Add(owned);
+                }
+            }
+            else
+            {
+                var groups = new Dictionary<string, List<object>>(StringComparer.Ordinal);
+                await foreach (var owned in store.ScanEntitiesAsync(target, cancellationToken).ConfigureAwait(false))
+                {
+                    var values = navigation.ForeignKeyPropertyNames
+                        .Select(name => target.FindProperty(name).GetValue(owned))
+                        .ToArray();
+                    if (values.Any(value => value is null))
+                        continue;
+
+                    var text = KeyText(values);
+                    if (!groups.TryGetValue(text, out var group))
+                        groups[text] = group = [];
+                    group.Add(owned);
+                }
+
+                foreach (var owner in owners)
+                {
+                    var values = OwnerKey(descriptor, navigation, owner);
+                    var group = values.Any(value => value is null)
+                        || !groups.TryGetValue(KeyText(values), out var found)
+                            ? []
+                            : found;
+                    if (navigation.IsCollection)
+                    {
+                        JsonColdStoreCollectionAccessor.Set(
+                            navigation.PropertyInfo, navigation.Name, navigation.TargetClrType, owner, group);
+                        loaded.AddRange(group);
+                    }
+                    else if (group.Count > 0)
+                    {
+                        navigation.PropertyInfo.SetValue(owner, group[0]);
+                        loaded.Add(group[0]);
+                    }
+                }
+            }
+
+            await LoadAsync(store, model, target, loaded, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    // Tracks the owned objects of a newly tracked owner, with their shadow keys, so that a change, a
+    // replacement or a removal of one of them, or of the owner, is saved. Other navigations are left alone.
+    internal static void Track(DbContext context, object owner, JsonColdStoreEntityDescriptor descriptor)
+    {
+        if (descriptor.OwnedNavigations.Count == 0)
+            return;
+
+        context.ChangeTracker.TrackGraph(owner, 0, node =>
+        {
+            if (node.InboundNavigation is not null && node.InboundNavigation is not INavigation { ForeignKey.IsOwnership: true })
+                return false;
+            if (node.Entry.State != EntityState.Detached)
+                return true;
+
+            foreach (var property in node.Entry.Metadata.GetProperties().Where(property => property.IsShadowProperty()))
+            {
+                if (JsonColdStoreShadowPropertyStore.TryGet(node.Entry.Entity, property.Name, out var value))
+                    node.Entry.Property(property.Name).CurrentValue = value;
+            }
+
+            node.Entry.State = EntityState.Unchanged;
+            return true;
+        });
+    }
+
+    private static object?[] OwnerKey(
+        JsonColdStoreEntityDescriptor descriptor,
+        JsonColdStoreOwnedNavigationDescriptor navigation,
+        object owner) =>
+        navigation.PrincipalKeyPropertyNames
+            .Select(name => descriptor.FindProperty(name).GetValue(owner))
+            .ToArray();
+
+    private static string KeyText(object?[] values) =>
+        string.Join(
+            "\u001F",
+            values.Select(value => value switch
+            {
+                byte[] bytes => Convert.ToHexString(bytes),
+                _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,
+            }));
+}

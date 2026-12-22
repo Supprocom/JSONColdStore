@@ -115,8 +115,27 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             indexes,
             referenceNavigations,
             collectionNavigations,
-            skipCollectionNavigations);
+            skipCollectionNavigations,
+            CreateOwnedNavigationDescriptors(entityType));
     }
+
+    // The owner's side of an ownership: the reference of an OwnsOne or the collection of an OwnsMany.
+    private static JsonColdStoreOwnedNavigationDescriptor[] CreateOwnedNavigationDescriptors(IEntityType entityType) =>
+        entityType.GetNavigations()
+            .Where(navigation => !navigation.IsOnDependent
+                && navigation.ForeignKey.IsOwnership
+                && navigation.PropertyInfo is not null
+                && navigation.PropertyInfo.GetIndexParameters().Length == 0)
+            .Select(navigation => new JsonColdStoreOwnedNavigationDescriptor(
+                navigation.Name,
+                GetStorageEntityName(navigation.TargetEntityType),
+                navigation.TargetEntityType.ClrType,
+                navigation.PropertyInfo!,
+                navigation.IsCollection,
+                navigation.ForeignKey.Properties.Select(property => property.Name).ToArray(),
+                navigation.ForeignKey.PrincipalKey.Properties.Select(property => property.Name).ToArray()))
+            .OrderBy(navigation => navigation.Name, StringComparer.Ordinal)
+            .ToArray();
 
     private static JsonColdStorePropertyDescriptor CreatePropertyDescriptor(
         IEntityType entityType,
@@ -214,8 +233,16 @@ internal sealed record JsonColdStoreEntityDescriptor(
     IReadOnlyList<JsonColdStoreIndexDescriptor> Indexes,
     IReadOnlyList<JsonColdStoreReferenceNavigationDescriptor> ReferenceNavigations,
     IReadOnlyList<JsonColdStoreCollectionNavigationDescriptor> CollectionNavigations,
-    IReadOnlyList<JsonColdStoreSkipCollectionNavigationDescriptor> SkipCollectionNavigations)
+    IReadOnlyList<JsonColdStoreSkipCollectionNavigationDescriptor> SkipCollectionNavigations,
+    IReadOnlyList<JsonColdStoreOwnedNavigationDescriptor>? OwnedNavigationList = null)
 {
+    internal IReadOnlyList<JsonColdStoreOwnedNavigationDescriptor> OwnedNavigations =>
+        OwnedNavigationList ?? [];
+
+    internal JsonColdStoreOwnedNavigationDescriptor? FindOwnedNavigation(string navigationName) =>
+        OwnedNavigations.FirstOrDefault(navigation =>
+            string.Equals(navigation.Name, navigationName, StringComparison.Ordinal));
+
     internal string CreateRecordId(object? keyValue) => Key.CreateRecordId(keyValue);
 
     internal string CreateRecordIdFromEntity(object entity, IUpdateEntry? updateEntry = null)
