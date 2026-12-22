@@ -146,7 +146,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
             try
             {
                 var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken);
-                record = new JsonColdStoreLegacyRecord(recordId, Decode(bytes));
+                record = new JsonColdStoreLegacyRecord(recordId, Decode(bytes), file);
             }
             catch (Exception exception) when (onUnreadable is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
             {
@@ -680,7 +680,8 @@ internal sealed class JsonColdStoreLegacyRecordStore
         [.. model.Entities.Select(GetLegacyEntityDirectoryName).Distinct(StringComparer.Ordinal)];
 }
 
-internal sealed record JsonColdStoreLegacyRecord(string RecordId, byte[] Payload);
+/// <summary><c>FilePath</c> is null for a row of a shared type, which has no file of its own.</summary>
+internal sealed record JsonColdStoreLegacyRecord(string RecordId, byte[] Payload, string? FilePath = null);
 
 internal sealed record JsonColdStoreLegacySharedRow(
     string RecordId,

@@ -674,7 +674,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             }
             catch (Exception exception) when (report is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
             {
-                report.Unreadable.Add(record.RecordId, exception);
+                report.Unreadable.Add(record.PlainFilePath ?? record.EnvelopeFilePath ?? record.RecordId, exception);
                 unreadableIds.Add(record.RecordId);
                 continue;
             }
@@ -703,7 +703,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             }
             catch (Exception exception) when (report is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
             {
-                report.Unreadable.Add(legacyRecord.RecordId, exception);
+                report.Unreadable.Add(legacyRecord.FilePath ?? $"{descriptor.EntityName} {legacyRecord.RecordId}", exception);
                 continue;
             }
 
