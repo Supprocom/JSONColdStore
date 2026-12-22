@@ -90,6 +90,13 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
                 }
             }
 
+            // The holder deleted the store and its folder: the next attempt starts a new one.
+            if (busy is DirectoryNotFoundException)
+            {
+                JsonColdStoreDirectoryGuard.CreateDatabaseRoot(options);
+                JsonColdStoreDirectoryGuard.CreateDirectory(options.DatabaseDirectory, LockDirectoryName);
+            }
+
             if (stopwatch.Elapsed >= options.WriterLockTimeout)
                 throw CreateLockFailure(lockPath, ownerPath, busy!);
 
@@ -150,14 +157,10 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
         if (_ownerPath is not null)
             TryDeleteFile(_ownerPath);
 
-        // Unlink while the lock is still held on Unix so a waiter never sees the
-        // path free before the file is gone; Windows cannot delete an open file.
-        if (!OperatingSystem.IsWindows())
-            TryDeleteFile(_lockPath);
-
+        // Unlinked while the lock is still held: once it is released, the file of that name can be the next
+        // writer's. On Windows the handle shares deletion for this.
+        TryDeleteFile(_lockPath);
         _stream.Dispose();
-        if (OperatingSystem.IsWindows())
-            TryDeleteFile(_lockPath);
     }
 
     private static InvalidOperationException CreateLockFailure(string lockPath, string ownerPath, Exception innerException)
