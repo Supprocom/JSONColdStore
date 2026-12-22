@@ -963,7 +963,6 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             descriptor,
             index,
             indexKey,
-            indexValue,
             seenRecordIds,
             results,
             maxResults,
@@ -2312,15 +2311,13 @@ internal sealed partial class JsonColdStoreEntityRecordStore
 
             ThrowIfHandEditHoldsValue(descriptor, index, indexKey, recordId, ignoredRecordIds);
 
-            await EnsureUniqueInOtherTypesAsync(descriptor, index, entity, indexKey, updateEntry, cancellationToken);
+            await EnsureUniqueInOtherTypesAsync(descriptor, index, indexKey, cancellationToken);
             await EnsureLegacyUniqueIndexAsync(
                 descriptor,
                 index,
-                entity,
                 recordId,
                 indexKey,
                 ignoredRecordIds,
-                updateEntry,
                 cancellationToken);
         }
     }
@@ -2330,9 +2327,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     private async Task EnsureUniqueInOtherTypesAsync(
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreIndexDescriptor index,
-        object entity,
         string indexKey,
-        IUpdateEntry? updateEntry,
         CancellationToken cancellationToken)
     {
         foreach (var other in _modelDescriptor.TypesOfHierarchy(descriptor))
@@ -2374,87 +2369,19 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 otherIndex,
                 recordId: string.Empty,
                 indexKey,
-                index.Properties[0].GetValue(entity, updateEntry) ?? string.Empty,
                 ignored,
                 cancellationToken);
         }
     }
 
-    private Task EnsureLegacyUniqueIndexAsync(
-        JsonColdStoreEntityDescriptor descriptor,
-        JsonColdStoreIndexDescriptor index,
-        object entity,
-        string recordId,
-        string indexKey,
-        IReadOnlySet<string>? ignoredRecordIds,
-        CancellationToken cancellationToken) =>
-        EnsureLegacyUniqueIndexAsync(
-            descriptor,
-            index,
-            entity,
-            recordId,
-            indexKey,
-            ignoredRecordIds,
-            updateEntry: null,
-            cancellationToken);
-
-    private async Task EnsureLegacyUniqueIndexAsync(
-        JsonColdStoreEntityDescriptor descriptor,
-        JsonColdStoreIndexDescriptor index,
-        object entity,
-        string recordId,
-        string indexKey,
-        IReadOnlySet<string>? ignoredRecordIds,
-        IUpdateEntry? updateEntry,
-        CancellationToken cancellationToken)
-    {
-        await EnsureLegacyUniqueIndexAsync(
-            descriptor,
-            index,
-            recordId,
-            indexKey,
-            index.Properties[0].GetValue(entity, updateEntry) ?? string.Empty,
-            ignoredRecordIds,
-            cancellationToken);
-    }
-
     private async Task EnsureLegacyUniqueIndexAsync(
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreIndexDescriptor index,
         string recordId,
         string indexKey,
-        object indexValue,
         IReadOnlySet<string>? ignoredRecordIds,
         CancellationToken cancellationToken)
     {
-        if (index.Properties.Length == 1)
-        {
-            var lookup = await _session.LegacyRecords.LookupIndexAsync(
-                descriptor,
-                index,
-                indexKey,
-                indexValue,
-                cancellationToken);
-
-            if (lookup.UseIndex)
-            {
-                foreach (var legacyRecordId in lookup.RecordIds)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (IsSameRecord(legacyRecordId, recordId)
-                        || IsIgnoredRecord(legacyRecordId, ignoredRecordIds))
-                    {
-                        continue;
-                    }
-
-                    if (_session.LegacyRecords.RecordExists(descriptor, legacyRecordId))
-                        ThrowUniqueIndexConflict(descriptor, index);
-                }
-
-                return;
-            }
-        }
-
         await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(
             descriptor,
             cancellationToken))
@@ -2550,46 +2477,12 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         JsonColdStoreEntityDescriptor descriptor,
         JsonColdStoreIndexDescriptor index,
         string indexKey,
-        object indexValue,
         HashSet<string> seenRecordIds,
         List<TEntity> results,
         int? maxResults,
         CancellationToken cancellationToken)
         where TEntity : class
     {
-        var lookup = await _session.LegacyRecords.LookupIndexAsync(
-            descriptor,
-            index,
-            indexKey,
-            indexValue,
-            cancellationToken);
-
-        if (lookup.UseIndex)
-        {
-            foreach (var recordId in lookup.RecordIds)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!seenRecordIds.Add(recordId))
-                    continue;
-                if (!_session.LegacyRecords.RecordExists(descriptor, recordId))
-                    continue;
-
-                var payload = await _session.LegacyRecords.ReadRecordAsync(
-                    descriptor,
-                    recordId,
-                    cancellationToken);
-                var entity = (TEntity?)DeserializeEntity(payload, descriptor);
-                if (entity is not null && EntityMatchesIndexKey(index, entity, indexKey))
-                {
-                    results.Add(entity);
-                    if (HasReachedLimit(results, maxResults))
-                        return;
-                }
-            }
-
-            return;
-        }
-
         await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(
             descriptor,
             cancellationToken))

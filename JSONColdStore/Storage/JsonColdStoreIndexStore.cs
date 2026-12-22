@@ -230,7 +230,15 @@ internal sealed class JsonColdStoreIndexStore
             json,
             IndexJsonOptions);
 
-        return document ?? new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
+        // Taken as an empty index, or one with an empty bucket, it would answer queries with too few records.
+        if (document is null || document.Buckets is null || document.Buckets.Values.Any(bucket => bucket is null))
+        {
+            throw new InvalidDataException(
+                $"The JSONColdStore index file '{GetIndexPath(entityName, indexName)}' is damaged: it holds null "
+                + "where record ids belong. It was not used. Rebuild the JSONColdStore indexes to replace it.");
+        }
+
+        return document;
     }
 
     private async Task WriteDocumentAsync(

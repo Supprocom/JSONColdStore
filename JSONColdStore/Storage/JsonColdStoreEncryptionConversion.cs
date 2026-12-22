@@ -761,21 +761,29 @@ internal sealed class JsonColdStoreEncryptionConversion
         foreach (var directory in Directory.EnumerateDirectories(_root).Order(StringComparer.Ordinal).ToArray())
         {
             var name = Path.GetFileName(directory);
-            if (name.StartsWith('_') || name.StartsWith('.') || string.Equals(name, "entities", StringComparison.Ordinal))
+            if (JsonColdStoreOldLayout.IsStoreFolder(name))
                 continue;
 
-            if (IsLink(directory))
+            // A folder of such a name is a tool's (.git, .vs), unless it is the folder of a type of the model.
+            if (!_legacyFolders.Contains(name) && (name.StartsWith('_') || name.StartsWith('.')))
                 continue;
 
             // Only the folders the old-layout reader reads for this model are ours; any other folder
             // (a project's Properties or obj folder, a type that left the model) is not touched, only named.
             if (!_legacyFolders.Contains(name))
             {
-                if (Directory.EnumerateFiles(directory, "*.json").Any(JsonColdStoreOldLayout.IsNotTheList))
+                if (!IsLink(directory)
+                    && Directory.EnumerateFiles(directory, "*.json").Any(JsonColdStoreOldLayout.IsNotTheList))
+                {
                     _notEncrypted.Add(name);
+                }
 
                 continue;
             }
+
+            // Passed over, its records would stay plain.
+            if (JsonColdStoreFileSystem.IsReparsePoint(directory))
+                throw JsonColdStoreLegacyRecordStore.LinkedFolder(_options.DatabaseDirectory, directory);
 
             foreach (var child in Directory.EnumerateDirectories(directory).Order(StringComparer.Ordinal).ToArray())
             {
@@ -784,8 +792,8 @@ internal sealed class JsonColdStoreEncryptionConversion
                 if (IsLink(child))
                     continue;
 
-                // The reader treats a key-scoped index folder as the whole index, so it goes in one step:
-                // renamed out of the reader's sight, then deleted. A crash between leaves a folder the next walk deletes.
+                // A key-scoped index folder holds values from the records, and goes in one step: renamed, then
+                // deleted. A crash between leaves a folder the next walk deletes.
                 if (childName.StartsWith(ConvertingPrefix, StringComparison.Ordinal))
                 {
                     JsonColdStoreSafeFiles.DeleteFolder(_options.RootDirectory, child, recursive: true);
@@ -804,7 +812,7 @@ internal sealed class JsonColdStoreEncryptionConversion
                 var fileName = Path.GetFileName(file);
                 if (fileName.StartsWith(LegacyIndexPrefix, StringComparison.Ordinal))
                 {
-                    // Its keys are values from the records. Without it the reader falls back to the records.
+                    // Its keys are values from the records, and nothing reads it: the records answer.
                     JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, file);
                     continue;
                 }
