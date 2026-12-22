@@ -197,6 +197,7 @@ public sealed class JsonColdStoreValueRoundTripTests
                 .UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
                 // A warning that nobody hears goes to standard error, which other tests look at.
                 .LogTo(_ => { }, Microsoft.Extensions.Logging.LogLevel.Warning)
+                .EnableSensitiveDataLogging()
                 .Options,
             directory);
     }
@@ -468,6 +469,7 @@ public sealed class JsonColdStoreValueRoundTripTests
         var directory = Path.Combine(Path.GetTempPath(), "jcs-rt-" + Guid.NewGuid().ToString("N"));
         var options = new DbContextOptionsBuilder<PlacedDb>()
             .UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .EnableSensitiveDataLogging()
             .Options;
         await using (var context = new PlacedDb(options))
         {
@@ -625,6 +627,7 @@ public sealed class JsonColdStoreValueRoundTripTests
         var directory = Path.Combine(Path.GetTempPath(), "jcs-rt-" + Guid.NewGuid().ToString("N"));
         var options = new DbContextOptionsBuilder<PlacedDb>()
             .UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
+            .EnableSensitiveDataLogging()
             .Options;
         await using (var context = new PlacedDb(options))
         {

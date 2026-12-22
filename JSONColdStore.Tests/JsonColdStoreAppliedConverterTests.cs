@@ -387,6 +387,7 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
                 _root,
                 store => store.UseFsyncOnWrite(false).UseSnapshots(true, TimeSpan.FromHours(1), 3))
             .LogTo(_log.Add, Microsoft.Extensions.Logging.LogLevel.Warning)
+            .EnableSensitiveDataLogging()
             .ReplaceService<IModelCacheKeyFactory, ModeKeyFactory>()
             .Options;
         return new NoteContext(options, mode);

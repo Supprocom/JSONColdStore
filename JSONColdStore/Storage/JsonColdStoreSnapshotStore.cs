@@ -13,10 +13,16 @@ internal sealed class JsonColdStoreSnapshotStore
     internal const string IncompletePrefix = ".incomplete-";
 
     private readonly JsonColdStoreOptions _options;
+    private readonly HashSet<string> _recordFolders;
 
-    internal JsonColdStoreSnapshotStore(JsonColdStoreOptions options)
+    /// <param name="options">The store's options.</param>
+    /// <param name="legacyFolders">The folders of the old layout that hold records of this model.</param>
+    internal JsonColdStoreSnapshotStore(
+        JsonColdStoreOptions options,
+        IReadOnlyCollection<string>? legacyFolders = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
+        _recordFolders = new HashSet<string>(legacyFolders ?? [], StringComparer.Ordinal) { "entities" };
     }
 
     internal async Task<JsonColdStoreSnapshotResult> CreateSnapshotAsync(
@@ -202,14 +208,14 @@ internal sealed class JsonColdStoreSnapshotStore
         return false;
     }
 
-    private static IEnumerable<string> EnumerateSnapshotSourceFiles(string directory)
+    private IEnumerable<string> EnumerateSnapshotSourceFiles(string directory)
     {
         // What cannot be looked at stops the snapshot: a copy without it would look complete.
         foreach (var file in JsonColdStoreDirectoryWalker.EnumerateFiles(
                      directory,
                      "*",
                      IsSkippedSnapshotDirectory,
-                     IsReparsePointStrict))
+                     IsLeftOut))
         {
             var isMetadataOfRestoredStore = string.Equals(
                 Path.GetRelativePath(directory, file),
@@ -221,6 +227,21 @@ internal sealed class JsonColdStoreSnapshotStore
     }
 
     private static bool IsReparsePointStrict(string path) => JsonColdStoreFileSystem.IsReparsePoint(path);
+
+    // A link beside the store's own folders is left out. One among the records would leave records out of a snapshot
+    // that looks complete, so there is none.
+    private bool IsLeftOut(string path)
+    {
+        if (!IsReparsePointStrict(path))
+            return false;
+
+        var relative = Path.GetRelativePath(_options.DatabaseDirectory, path);
+        if (!_recordFolders.Contains(relative.Split(Path.DirectorySeparatorChar)[0]))
+            return true;
+
+        throw new JsonColdStoreUnsafePathException(
+            $"The JSONColdStore snapshot was not made: '{relative}' is a link, so the snapshot would be incomplete.");
+    }
 
     private static bool IsSkippedSnapshotDirectory(string directory)
     {

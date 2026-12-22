@@ -96,4 +96,33 @@ public sealed class JsonColdStoreRetryPolicyTests
 
         Assert.Equal(1, attempts);
     }
+
+    [Fact]
+    public async Task AReadThatIsTriedAgainDoesNotFollowALinkMadeInTheMeantime()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "jsoncoldstore-tests", "retry-link-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var outside = Path.Combine(directory, "outside.txt");
+            await File.WriteAllTextAsync(outside, "outside");
+            var store = Path.Combine(directory, "store");
+            Directory.CreateDirectory(store);
+            var file = Path.Combine(store, "file.jcs");
+            var options = new JsonColdStoreOptionsBuilder(store).UseReadRetry(1, TimeSpan.FromSeconds(2)).Build();
+
+            // The first try finds no file and has failed when the call returns.
+            var read = JsonColdStoreFileReader.ReadAllBytesAsync(options, file);
+            JsonColdStoreReparsePointTestHelper.CreateRequiredFileLink(
+                file,
+                outside,
+                nameof(AReadThatIsTriedAgainDoesNotFollowALinkMadeInTheMeantime));
+
+            await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(() => read);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
 }

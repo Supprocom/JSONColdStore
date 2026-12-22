@@ -101,6 +101,13 @@ internal static class JsonColdStorePayloadCodec
         && encoded[4] is Version or BoundVersion
         && (encoded[5] & EncryptedFlag) != 0;
 
+    /// <summary>Whether the bytes are an envelope of a known version whose payload is not encrypted.</summary>
+    internal static bool IsPlainEnvelope(ReadOnlySpan<byte> encoded) =>
+        encoded.Length >= HeaderLength
+        && IsEnvelope(encoded)
+        && encoded[4] is Version or BoundVersion
+        && (encoded[5] & EncryptedFlag) == 0;
+
     internal static bool IsBoundEnvelope(ReadOnlySpan<byte> encoded) =>
         encoded.Length >= HeaderLength + StoreIdLength
         && IsEnvelope(encoded)
@@ -196,6 +203,10 @@ internal static class JsonColdStorePayloadCodec
         if (!envelope.Encrypted && options.Encryption?.RequireEncryptedStore == true)
             throw new InvalidOperationException("The store requires encrypted payloads.");
 
+        // Anybody can write a file with a plain checksum. In an encrypted store it is refused before it is unpacked.
+        if (!envelope.Encrypted && options.Files is { Strict: true, Encrypted: true })
+            throw new InvalidDataException("The payload is not encrypted, and the store's files are.");
+
         var bound = envelope.Version == BoundVersion;
         if (!bound && options.Files is { Strict: true })
         {
@@ -275,6 +286,36 @@ internal static class JsonColdStorePayloadCodec
         return payload;
     }
 
+    /// <summary>
+    /// Whether the store's key decrypts the bytes, but they name another key id than the configured one: a setting,
+    /// not damage.
+    /// </summary>
+    internal static bool IsOfAnotherKeyId(
+        ReadOnlySpan<byte> encoded,
+        JsonColdStoreOptions options,
+        JsonColdStoreFilePath file)
+    {
+        if (options.Encryption is not { KeyId.Length: > 0 } encryption || !IsEncryptedEnvelope(encoded))
+            return false;
+
+        Envelope envelope;
+        try
+        {
+            envelope = ReadEnvelope(encoded);
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+
+        return envelope.KeyId.Length > 0
+            && !string.Equals(envelope.KeyId, encryption.KeyId, StringComparison.Ordinal)
+            && Decrypts(
+                envelope,
+                options with { Encryption = encryption with { KeyId = null } },
+                envelope.Version == BoundVersion ? Context(envelope, file) : []);
+    }
+
     private static string NotConverted(JsonColdStoreFilePath file) =>
         $"The file couldn't be decrypted with the store's key and wasn't converted. File: {file.Value}";
 
@@ -324,7 +365,15 @@ internal static class JsonColdStorePayloadCodec
         using var source = new MemoryStream(input.ToArray());
         using var brotli = new BrotliStream(source, CompressionMode.Decompress);
         using var output = new MemoryStream();
-        brotli.CopyTo(output);
+        try
+        {
+            brotli.CopyTo(output);
+        }
+        catch (InvalidOperationException exception)
+        {
+            throw new InvalidDataException("The payload's compressed content is damaged.", exception);
+        }
+
         return output.ToArray();
     }
 

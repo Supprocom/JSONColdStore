@@ -444,7 +444,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 var (secondId, _) = await FindRecordIdAsync(type, keyValues, cancellationToken).ConfigureAwait(false);
                 throw KeyInTwoTypes(
                     _session.Options,
-                    descriptor.Key.DescribeKey(keyValues),
+                    descriptor.Key.ShowKey(keyValues),
                     (foundIn!.EntityName, firstId!),
                     (type.EntityName, secondId!));
             }
@@ -524,6 +524,15 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         return $"entities/{names.Folder}/records/{names.Name(record.RecordId)}";
     }
 
+    // The names the record files really have: in an encrypted store they don't show the key.
+    private string FileNames(string entityName, IEnumerable<string> recordIds)
+    {
+        var names = JsonColdStoreRecordNames.ForEntity(_session.Options, entityName);
+        return string.Join(", ", recordIds.Select(names.Name).Order(StringComparer.Ordinal));
+    }
+
+    private string FileName(string entityName, string recordId) => FileNames(entityName, [recordId]);
+
     // Whether the type itself (not a derived one) stores a record of this key, the saves of a transaction included.
     internal async Task<bool> IsStoredAsync(
         JsonColdStoreEntityDescriptor descriptor,
@@ -549,6 +558,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             var stored = await ReadStoredKeysAsync(descriptor, name, cancellationToken).ConfigureAwait(false);
             if (stored.Count == 0 || IsKey(descriptor, stored[0], keyValues))
                 return "";
+
+            if (!descriptor.Key.ShowsValues)
+                return " (the file of that name holds another key)";
 
             return " (the file of that name holds key "
                 + (descriptor.Key.ReadsBackExactly()
@@ -829,7 +841,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 {
                     throw KeyInTwoTypes(
                         _session.Options,
-                        type.Key.DescribeKey(type.Key.GetKeyValues(entity)),
+                        type.Key.ShowKey(type.Key.GetKeyValues(entity)),
                         first,
                         (type.EntityName, recordId));
                 }
@@ -1310,7 +1322,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             }
             catch (Exception exception) when (report is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
             {
-                report.Unreadable.Add(legacyRecord.FilePath ?? $"{descriptor.EntityName} {legacyRecord.RecordId}", exception);
+                report.Unreadable.Add(legacyRecord.FilePath ?? RecordFile(_session.Options, (descriptor.EntityName, legacyRecord.RecordId)), exception);
                 continue;
             }
 
@@ -1327,14 +1339,15 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             if (enforceUnique && index.IsUnique && duplicate.Value is not null)
             {
                 throw new InvalidDataException(
-                    $"The unique index '{index.StorageName}' of '{descriptor.EntityName}' has the value "
-                    + $"'{duplicate.Key}' in records {string.Join(", ", duplicate.Value.Order(StringComparer.Ordinal))}.");
+                    $"The unique index '{index.StorageName}' of '{descriptor.EntityName}' has "
+                    + (descriptor.Key.ShowsValues ? $"the value '{duplicate.Key}'" : "one value")
+                    + $" in the record files {FileNames(descriptor.EntityName, duplicate.Value)}.");
             }
 
             if (report is not null && index.IsUnique)
             {
                 foreach (var (_, ids) in buckets.Where(pair => pair.Value.Count > 1))
-                    report.Duplicates.Add($"{descriptor.EntityName}.{index.StorageName}: records {string.Join(", ", ids.Order(StringComparer.Ordinal))} hold the same value");
+                    report.Duplicates.Add($"{descriptor.EntityName}.{index.StorageName}: records {FileNames(descriptor.EntityName, ids)} hold the same value");
             }
 
             if (unreadableIds.Count > 0)
@@ -1655,7 +1668,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             entity is null || !descriptor.Key.ReadsBackExactly() ? recordId : JsonColdStoreKeyNames.Identity(descriptor, entity));
         if (keyOwners.TryGetValue(keyName, out var owner) && !string.Equals(owner.Entity, descriptor.EntityName, StringComparison.Ordinal))
         {
-            var key = entity is null ? recordId : descriptor.Key.DescribeKey(descriptor.Key.GetKeyValues(entity));
+            var key = entity is null ? descriptor.Key.Show(recordId) : descriptor.Key.ShowKey(descriptor.Key.GetKeyValues(entity));
             throw new InvalidDataException(
                 KeyInTwoTypes(_session.Options, key, owner, (descriptor.EntityName, recordId)).Message);
         }
@@ -1672,7 +1685,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             {
                 throw new InvalidDataException(
                     $"The unique index '{index.StorageName}' holds one value for two records of one hierarchy: "
-                    + $"'{other.Entity}' record '{other.RecordId}' and '{descriptor.EntityName}' record '{recordId}'. "
+                    + $"'{RecordFile(_session.Options, other)}' of '{other.Entity}' and "
+                    + $"'{RecordFile(_session.Options, (descriptor.EntityName, recordId))}' of "
+                    + $"'{descriptor.EntityName}'. "
                     + "Version 0.2.0 allowed this. Change or delete one of the two records, then call VerifyJsonColdStoreAsync.");
             }
 
@@ -1725,7 +1740,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
 
                 throw new InvalidDataException(
                     $"The JSONColdStore index '{index.StorageName}' for entity '{descriptor.EntityName}' "
-                    + $"references missing record '{recordId}'.");
+                    + $"references missing record '{FileName(descriptor.EntityName, recordId)}'.");
             }
 
             var expectedBuckets = CreateExpectedIndexBuckets(index, indexRecords);
@@ -2693,7 +2708,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                     throw JsonColdStorePlainRecord.Error(
                         filePath,
                         PositionOf(property.Name),
-                        $"property '{property.Name}' value {JsonColdStorePlainValueCheck.Describe(value)} "
+                        $"property '{property.Name}' value "
+                        + (descriptor.Key.ShowsValues ? JsonColdStorePlainValueCheck.Describe(value) : $"of kind {value.ValueKind}") + " "
                         + $"cannot be read as {JsonColdStorePlainValueCheck.DescribeType(property.StoredType)}: {problem}.");
                 }
             }
@@ -2711,7 +2727,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 throw JsonColdStorePlainRecord.Error(
                     filePath,
                     PositionOf(name),
-                    $"property '{name}' cannot be read: {JsonColdStorePlainRecord.Describe(ex)}");
+                    descriptor.Key.ShowsValues
+                        ? $"property '{name}' cannot be read: {JsonColdStorePlainRecord.Describe(ex)}"
+                        : $"property '{name}' cannot be read.");
             }
             catch (InvalidDataException ex)
             {
@@ -2742,7 +2760,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 throw JsonColdStorePlainRecord.Error(
                     filePath,
                     PositionOf(string.Empty),
-                    $"the key values give record id '{computedRecordId}' but the file name gives '{record.RecordId}'.");
+                    descriptor.Key.ShowsValues
+                        ? $"the key values give record id '{computedRecordId}' but the file name gives '{record.RecordId}'."
+                        : "the key values in the file belong to another file name.");
             }
 
             if (record.FileHash is not null)

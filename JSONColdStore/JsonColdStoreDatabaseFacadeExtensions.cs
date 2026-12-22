@@ -392,15 +392,16 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             .FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
 
+        var legacyFolders = JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+            JsonColdStoreModelDescriptor.Create(context));
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             storeOptions,
             acquireWriterLock: true,
             cancellationToken,
-            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context)),
+            legacyFolders: legacyFolders,
             onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
         JsonColdStoreWriterOpenLog.Report(session, database);
-        var snapshots = new JsonColdStoreSnapshotStore(session.Options);
+        var snapshots = new JsonColdStoreSnapshotStore(session.Options, legacyFolders);
         return await snapshots.CreateSnapshotAsync(cancellationToken);
     }
 
