@@ -1,5 +1,7 @@
 using JSONColdStore.Infrastructure;
 using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 
 namespace JSONColdStore;
@@ -26,7 +28,35 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             .FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
 
-        // Read between saves: a save being applied is waited for, one applied during the read repeats it.
+        return await ReadAsync(
+            database,
+            context,
+            storeOptions,
+            (entityStore, token) => entityStore.ReadEntityAsync<TEntity>(keyValue, token),
+            cancellationToken);
+    }
+
+    // Read between saves: a save being applied is waited for, one applied during the read repeats it. A context with
+    // a transaction that has saved reads through the transaction, which sees its own saves and nobody else's.
+    private static async Task<TResult> ReadAsync<TResult>(
+        DatabaseFacade database,
+        DbContext context,
+        JsonColdStoreOptions storeOptions,
+        Func<JsonColdStoreEntityRecordStore, CancellationToken, Task<TResult>> read,
+        CancellationToken cancellationToken)
+    {
+        var transaction = (database.GetService<IDbContextTransactionManager>() as JsonColdStoreTransactionManager)
+            ?.CurrentJsonColdStoreTransaction;
+        if (transaction?.Session is { } transactionSession)
+        {
+            return await read(
+                new JsonColdStoreEntityRecordStore(
+                    transactionSession,
+                    JsonColdStoreModelDescriptor.Create(context),
+                    transaction.Batch.Clone()),
+                cancellationToken);
+        }
+
         return await JsonColdStoreCommitSequence.ReadConsistentAsync(
             storeOptions,
             async token =>
@@ -35,11 +65,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                     storeOptions,
                     acquireWriterLock: false,
                     token);
-                var entityStore = new JsonColdStoreEntityRecordStore(
-                    session,
-                    JsonColdStoreModelDescriptor.Create(context));
-
-                return await entityStore.ReadEntityAsync<TEntity>(keyValue, token);
+                return await read(
+                    new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context)),
+                    token);
             },
             cancellationToken);
     }
@@ -59,17 +87,12 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             .FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
 
-        return await JsonColdStoreCommitSequence.ReadConsistentAsync<IReadOnlyList<TEntity>>(
+        return await ReadAsync<IReadOnlyList<TEntity>>(
+            database,
+            context,
             storeOptions,
-            async token =>
+            async (entityStore, token) =>
             {
-                await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
-                    storeOptions,
-                    acquireWriterLock: false,
-                    token);
-                var entityStore = new JsonColdStoreEntityRecordStore(
-                    session,
-                    JsonColdStoreModelDescriptor.Create(context));
                 var results = new List<TEntity>();
 
                 await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(token))
@@ -99,23 +122,11 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             .FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
 
-        return await JsonColdStoreCommitSequence.ReadConsistentAsync(
+        return await ReadAsync(
+            database,
+            context,
             storeOptions,
-            async token =>
-            {
-                await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
-                    storeOptions,
-                    acquireWriterLock: false,
-                    token);
-                var entityStore = new JsonColdStoreEntityRecordStore(
-                    session,
-                    JsonColdStoreModelDescriptor.Create(context));
-
-                return await entityStore.ReadEntitiesByIndexAsync<TEntity>(
-                    propertyName,
-                    indexValue,
-                    token);
-            },
+            (entityStore, token) => entityStore.ReadEntitiesByIndexAsync<TEntity>(propertyName, indexValue, token),
             cancellationToken);
     }
 
