@@ -33,6 +33,29 @@ public sealed class JsonColdStoreAddedKeyTests
     }
 
     [Fact]
+    public async Task TheDiagnosticsNameTheFoldersThatStayUnencrypted()
+    {
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
+        await BuildPlainStoreAsync(store);
+        var other = Directory.CreateDirectory(Path.Combine(store.Directory, "Other")).FullName;
+        File.WriteAllText(Path.Combine(other, "1.json"), "{}");
+        Directory.CreateDirectory(Path.Combine(store.Directory, "Empty"));
+        await using (var plain = store.Context(withKey: false))
+            Assert.Empty((await plain.Database.GetJsonColdStoreDiagnosticsAsync()).NotEncryptedFolders);
+
+        await AddAsync(store, withKey: true, 4);
+
+        Assert.Equal("{}", File.ReadAllText(Path.Combine(other, "1.json")));
+        await using var context = store.Context(withKey: true);
+        Assert.Equal(["Other"], (await context.Database.GetJsonColdStoreDiagnosticsAsync()).NotEncryptedFolders);
+        var inSnapshot = Directory.CreateDirectory(Path.Combine(store.Directory, "_snapshots", "one", "Other")).FullName;
+        File.WriteAllText(Path.Combine(inSnapshot, "1.json"), "{}");
+        Assert.Equal(
+            ["Other", "_snapshots/one/Other"],
+            (await context.Database.GetJsonColdStoreDiagnosticsAsync()).NotEncryptedFolders);
+    }
+
+    [Fact]
     public async Task AConversionStoppedAfterAnyStepIsFinishedByTheNextWrite()
     {
         var steps = 0;

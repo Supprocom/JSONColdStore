@@ -60,6 +60,10 @@ internal sealed class JsonColdStoreDiagnosticsStore
             ? CountPlaintextProtectedDocuments(skippedUnsafePaths)
             : DiagnosticCounter.Empty;
 
+        var notEncryptedFolders = metadata?.EncryptedExistingStoreAt is null
+            ? []
+            : FindNotEncryptedFolders(skippedUnsafePaths);
+
         return CreateResult(
             metadataDiagnostics,
             entityDiagnostics,
@@ -71,7 +75,68 @@ internal sealed class JsonColdStoreDiagnosticsStore
             eventLogs,
             temporaryFiles,
             plaintextProtectedDocuments,
-            skippedUnsafePaths);
+            skippedUnsafePaths) with
+        {
+            NotEncryptedFolders = notEncryptedFolders,
+        };
+    }
+
+    // The folders that the conversion to encrypted left alone, in the store and in each snapshot: an old-layout
+    // folder of no type in the model, with JSON files in it.
+    private List<string> FindNotEncryptedFolders(ISet<string> skippedUnsafePaths)
+    {
+        var modelFolders = new HashSet<string>(
+            JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(_modelDescriptor),
+            StringComparer.Ordinal);
+        var root = _options.DatabaseDirectory;
+        var found = new List<string>();
+        AddFolders(root, prefix: "");
+        var snapshots = Path.Combine(root, "_snapshots");
+        foreach (var snapshot in FoldersIn(snapshots))
+            AddFolders(snapshot, $"_snapshots/{Path.GetFileName(snapshot)}/");
+
+        return found;
+
+        void AddFolders(string store, string prefix)
+        {
+            foreach (var directory in FoldersIn(store))
+            {
+                var name = Path.GetFileName(directory);
+                if (name.StartsWith('_') || name.StartsWith('.') || string.Equals(name, "entities", StringComparison.Ordinal)
+                    || modelFolders.Contains(name))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (Directory.EnumerateFiles(directory, "*.json").Any())
+                        found.Add(prefix + name);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    RecordSkippedUnsafePath(skippedUnsafePaths, directory);
+                }
+            }
+        }
+
+        // The folders directly in a folder, without links.
+        string[] FoldersIn(string parent)
+        {
+            try
+            {
+                return Directory.Exists(parent)
+                    ? [.. Directory.EnumerateDirectories(parent)
+                        .Where(child => (File.GetAttributes(child) & FileAttributes.ReparsePoint) == 0)
+                        .Order(StringComparer.Ordinal)]
+                    : [];
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                RecordSkippedUnsafePath(skippedUnsafePaths, parent);
+                return [];
+            }
+        }
     }
 
     private JsonColdStoreDiagnosticsResult CreateResult(

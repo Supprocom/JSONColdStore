@@ -11,9 +11,9 @@
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
     <PackageReleaseNotes>0.1.3.1 is a security update. Please update. Make a copy of your store first: once it's encrypted, there's no way back.
 Security: == on a byte[] property, or on a value type of your own without ToString, matched every record. Now the values are compared.
-Security: global query filters (HasQueryFilter) had no effect, and FromSql ignored the SQL. Now the filters are applied, and FromSql stops with an error.
-Security: EF Core value converters (HasConversion) are not applied and were silently ignored. A model that has one now stops at first use; allow a property with the annotation JSONColdStore:StoreWithoutConverter.
-Security: adding an encryption key to an existing store encrypted nothing. Now the first write with the key encrypts the whole store, and RequireEncryptedStore refuses store files that are not encrypted.
+Security: global query filters (HasQueryFilter) had no effect, and FromSql ignored the SQL. Now the filters are applied, one that reads related records stops with an error, and so does FromSql.
+Security: EF Core value converters (HasConversion) are not applied and were silently ignored. A model that has one now stops at first use; allow a property with the annotation JSONColdStore:StoreWithoutConverter. Converters between an enum and its number or text need nothing.
+Security: adding an encryption key to an existing store encrypted nothing. Now the first write with the key encrypts it. Folders that don't belong to the model stay as they are. RequireEncryptedStore refuses store files that are not encrypted.
 Security: links in the store's folder are no longer followed when an interrupted save is completed.
 Fixed: adding a record with a key that is already stored replaced the stored record. Now it fails.
 Fixed: a text key that was too long, or a local date at the edge of its range, could block saving or reading.

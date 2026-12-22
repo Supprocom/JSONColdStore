@@ -32,6 +32,12 @@ public sealed record JsonColdStoreDiagnosticsResult
     /// <summary>When a key added to a plain store finished encrypting it, or <see langword="null"/> when that never happened.</summary>
     public DateTimeOffset? EncryptedExistingStoreAt { get; init; }
 
+    /// <summary>
+    /// The folders with JSON files that stayed unencrypted when a key added to a plain store encrypted it, because
+    /// they don't belong to the model. Paths are relative to the store's folder. Empty when that never happened.
+    /// </summary>
+    public IReadOnlyList<string> NotEncryptedFolders { get; init; } = [];
+
     /// <summary>Whether payload integrity tags are enabled by current options.</summary>
     public bool IntegrityChecksumsEnabled { get; init; }
 
