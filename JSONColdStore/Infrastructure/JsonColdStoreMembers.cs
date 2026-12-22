@@ -36,7 +36,7 @@ internal static class JsonColdStoreMembers
         }
     }
 
-    private static bool IsFrameworkType(Type type) =>
+    internal static bool IsFrameworkType(Type type) =>
         type.Namespace is { } space
         && (space == "System" || space.StartsWith("System.", StringComparison.Ordinal)
             || space.StartsWith("Microsoft.", StringComparison.Ordinal));

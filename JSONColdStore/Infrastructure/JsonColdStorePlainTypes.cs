@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 
@@ -15,6 +16,12 @@ internal static class JsonColdStorePlainTypes
     private static readonly ConcurrentDictionary<Type, bool> Unchanging = new();
 
     private static readonly JsonSerializerOptions InfoOptions = new() { TypeInfoResolver = JsonColdStoreMembers.Resolver };
+
+    // As a record is written, without the computed members.
+    private static readonly JsonSerializerOptions CompareOptions = new()
+    {
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver { Modifiers = { LeaveOutComputed } },
+    };
 
     internal static bool IsPlain(Type type) => Plain.GetOrAdd(type, static candidate => IsPlain(candidate, []));
 
@@ -106,7 +113,30 @@ internal static class JsonColdStorePlainTypes
         }
     }
 
-    /// <summary>Whether two values are stored the same.</summary>
+    // A member that reading does not set may give another text each time it is asked, such as the time of day: then
+    // every save would see a change and write the record again. What a record is read back from is compared.
+    private static void LeaveOutComputed(JsonTypeInfo info)
+    {
+        if (info.Kind != JsonTypeInfoKind.Object || JsonColdStoreMembers.IsFrameworkType(info.Type))
+            return;
+
+        var known = InfoOptions.GetTypeInfo(info.Type);
+        var computed = known.Properties
+            .Where(property => property.Set is null
+                && property.AssociatedParameter is null
+                && !property.IsExtensionData
+                && (property.ObjectCreationHandling ?? known.PreferredPropertyObjectCreationHandling)
+                    != JsonObjectCreationHandling.Populate)
+            .Select(property => property.Name)
+            .ToHashSet(StringComparer.Ordinal);
+        for (var index = info.Properties.Count - 1; index >= 0; index--)
+        {
+            if (computed.Contains(info.Properties[index].Name))
+                info.Properties.RemoveAt(index);
+        }
+    }
+
+    /// <summary>Whether two values are stored the same, computed members aside.</summary>
     internal static bool Same(object? left, object? right) =>
         ReferenceEquals(left, right) || (left is not null && right is not null && SameText(left, right));
 
@@ -116,8 +146,8 @@ internal static class JsonColdStorePlainTypes
         {
             return left.GetType() == right.GetType()
                 && string.Equals(
-                    JsonColdStoreEntityRecordStore.ToJson(left),
-                    JsonColdStoreEntityRecordStore.ToJson(right),
+                    JsonSerializer.Serialize(left, left.GetType(), CompareOptions),
+                    JsonSerializer.Serialize(right, right.GetType(), CompareOptions),
                     StringComparison.Ordinal);
         }
         catch (Exception)
