@@ -29,6 +29,9 @@ public sealed record JsonColdStoreDiagnosticsResult
     /// <summary>Whether payload encryption is enabled by metadata or current options.</summary>
     public bool EncryptionEnabled { get; init; }
 
+    /// <summary>When a key added to a plain store finished encrypting it, or <see langword="null"/> when that never happened.</summary>
+    public DateTimeOffset? EncryptedExistingStoreAt { get; init; }
+
     /// <summary>Whether payload integrity tags are enabled by current options.</summary>
     public bool IntegrityChecksumsEnabled { get; init; }
 

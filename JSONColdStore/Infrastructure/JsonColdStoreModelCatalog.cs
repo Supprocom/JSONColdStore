@@ -112,7 +112,7 @@ internal sealed class JsonColdStoreModelCatalog
             : json.ToArray();
 
     private byte[] DecodeDocument(ReadOnlySpan<byte> bytes) =>
-        _protectDocument && JsonColdStorePayloadCodec.IsEnvelope(bytes)
+        JsonColdStorePayloadCodec.IsEnvelope(bytes)
             ? JsonColdStorePayloadCodec.Decode(bytes, _options)
             : bytes.ToArray();
 

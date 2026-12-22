@@ -28,6 +28,51 @@ internal static class JsonColdStorePayloadCodec
     internal static bool IsEnvelope(ReadOnlySpan<byte> encoded) =>
         encoded.Length >= 4 && encoded[..4].SequenceEqual(Magic);
 
+    internal static bool HasChecksum(ReadOnlySpan<byte> encoded) =>
+        encoded.Length >= HeaderLength
+        && IsEnvelope(encoded)
+        && (encoded[5] & ChecksumFlag) != 0;
+
+    /// <summary>Whether the bytes are an envelope whose header says its checksum was made with an integrity key.</summary>
+    internal static bool HasKeyedChecksum(ReadOnlySpan<byte> encoded) =>
+        encoded.Length >= HeaderLength
+        && IsEnvelope(encoded)
+        && (encoded[5] & KeyedIntegrityFlag) != 0;
+
+    /// <summary>
+    /// Whether the key matches the keyed checksum the envelope carries, or null when the bytes are no envelope
+    /// or carry no keyed checksum (so they say nothing about the key).
+    /// </summary>
+    internal static bool? MatchesKeyedIntegrity(ReadOnlySpan<byte> encoded, JsonColdStoreIntegrityKey key)
+    {
+        if (encoded.Length < HeaderLength || !IsEnvelope(encoded))
+            return null;
+
+        Envelope envelope;
+        try
+        {
+            envelope = ReadEnvelope(encoded);
+        }
+        catch (InvalidDataException)
+        {
+            return null;
+        }
+
+        if (!envelope.HasChecksum || !envelope.HasKeyedIntegrity)
+            return null;
+
+        return CryptographicOperations.FixedTimeEquals(
+            ComputeIntegrityTag(envelope.Payload.Span, key),
+            envelope.Checksum.Span);
+    }
+
+    /// <summary>Whether the bytes are an envelope whose header says the payload is encrypted.</summary>
+    internal static bool IsEncryptedEnvelope(ReadOnlySpan<byte> encoded) =>
+        encoded.Length >= HeaderLength
+        && IsEnvelope(encoded)
+        && encoded[4] == Version
+        && (encoded[5] & EncryptedFlag) != 0;
+
     internal static byte[] Encode(ReadOnlySpan<byte> plaintext, JsonColdStoreOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);

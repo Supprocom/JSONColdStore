@@ -42,6 +42,13 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
             lockPath,
             "The JSONColdStore writer lock file cannot be a reparse point.");
 
+        // .NET takes an exclusive flock on Unix only for FileShare.None; any other share mode takes a shared
+        // lock that two writers can both hold. While a plain store is being encrypted no other writer may be
+        // at work, or it could go on writing plain files.
+        var share = !OperatingSystem.IsWindows() && await MayEncryptExistingStoreAsync(options, cancellationToken)
+            ? FileShare.None
+            : FileShare.Read | FileShare.Delete;
+
         FileStream stream;
         try
         {
@@ -49,7 +56,7 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
                 lockPath,
                 FileMode.OpenOrCreate,
                 FileAccess.ReadWrite,
-                FileShare.Read | FileShare.Delete,
+                share,
                 bufferSize: 4096,
                 FileOptions.Asynchronous);
         }
@@ -87,7 +94,49 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
 
         _disposed = true;
         _stream.Dispose();
-        TryDeleteLockFile(_lockPath);
+        DeleteLockFileIfNotHeld(_lockPath);
+    }
+
+    /// <summary>Whether this writer may have to encrypt what the folder already holds.</summary>
+    private static async Task<bool> MayEncryptExistingStoreAsync(
+        JsonColdStoreOptions options,
+        CancellationToken cancellationToken)
+    {
+        if (options.Encryption is null)
+            return false;
+
+        var storeFile = JsonColdStorePathValidator.GetSafeChildPath(
+            options.DatabaseDirectory,
+            JsonColdStoreCatalog.StoreFileName);
+        if (!JsonColdStoreCatalog.StoreFileExists(storeFile))
+            return true;
+
+        // A store never goes back from encrypted to plain, so a "no" read before the lock stays right.
+        var metadata = await new JsonColdStoreCatalog(options).LoadAndValidateAsync(cancellationToken);
+        return !metadata.Policy.EncryptionEnabled || metadata.EncryptionPending;
+    }
+
+    // Unlinking the file while another process holds a shared lock on it would let a later writer lock a new
+    // file and be "exclusive" beside it. So on Unix it is removed only by the last holder.
+    private static void DeleteLockFileIfNotHeld(string lockPath)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            TryDeleteLockFile(lockPath);
+            return;
+        }
+
+        try
+        {
+            using var only = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            TryDeleteLockFile(lockPath);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
     }
 
     private static InvalidOperationException CreateLockFailure(string lockPath, Exception innerException)

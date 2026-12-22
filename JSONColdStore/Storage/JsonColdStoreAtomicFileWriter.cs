@@ -6,7 +6,8 @@ internal static class JsonColdStoreAtomicFileWriter
         JsonColdStoreOptions options,
         IEnumerable<string> pathSegments,
         ReadOnlyMemory<byte> data,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        DateTime? lastWriteTimeUtc = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -20,7 +21,8 @@ internal static class JsonColdStoreAtomicFileWriter
                 targetPath,
                 data,
                 options.FsyncOnWrite,
-                token),
+                token,
+                lastWriteTimeUtc),
             IsTransientWriteException,
             cancellationToken);
     }
@@ -49,7 +51,8 @@ internal static class JsonColdStoreAtomicFileWriter
         string targetPath,
         ReadOnlyMemory<byte> data,
         bool fsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DateTime? lastWriteTimeUtc = null)
     {
         CreateSafeTargetDirectory(databaseDirectory, pathSegments);
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
@@ -71,6 +74,9 @@ internal static class JsonColdStoreAtomicFileWriter
                 if (fsync)
                     stream.Flush(flushToDisk: true);
             }
+
+            if (lastWriteTimeUtc is { } time)
+                File.SetLastWriteTimeUtc(tempPath, time);
 
             File.Move(tempPath, targetPath, overwrite: true);
         }

@@ -95,6 +95,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
             StoreMetadataProtected = metadataDiagnostics.Protected,
             StoreId = metadata?.StoreId,
             FormatVersion = metadata?.FormatVersion,
+            EncryptedExistingStoreAt = metadata?.EncryptedExistingStoreAt,
             ProviderVersion = metadata?.ProviderVersion,
             Compression = metadata?.Policy.Compression ?? _options.Compression,
             EncryptionEnabled = metadata?.Policy.EncryptionEnabled

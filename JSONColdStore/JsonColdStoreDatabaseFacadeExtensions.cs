@@ -118,7 +118,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             storeOptions,
             acquireWriterLock: true,
-            cancellationToken);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+                JsonColdStoreModelDescriptor.Create(context.Model)));
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context.Model));
@@ -143,7 +145,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             storeOptions,
             acquireWriterLock: true,
-            cancellationToken);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+                JsonColdStoreModelDescriptor.Create(context.Model)));
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context.Model));
@@ -213,7 +217,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             repairOptions,
             acquireWriterLock: true,
-            cancellationToken);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+                JsonColdStoreModelDescriptor.Create(context.Model)));
 
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
@@ -245,7 +251,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             storeOptions,
             acquireWriterLock: true,
-            cancellationToken);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+                JsonColdStoreModelDescriptor.Create(context.Model)));
         var snapshots = new JsonColdStoreSnapshotStore(session.Options);
         return await snapshots.CreateSnapshotAsync(cancellationToken);
     }

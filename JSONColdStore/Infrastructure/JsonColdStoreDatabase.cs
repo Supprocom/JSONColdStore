@@ -91,7 +91,9 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             _options,
             acquireWriterLock: true,
-            cancellationToken);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+                modelDescriptor));
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
         await ValidatePendingUniqueIndexesAsync(

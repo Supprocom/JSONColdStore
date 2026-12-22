@@ -115,7 +115,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             _options,
             acquireWriterLock: true,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+                JsonColdStoreModelDescriptor.Create(_currentDbContext.Context.Model))).ConfigureAwait(false);
         var modelCatalog = new JsonColdStoreModelCatalog(
             _options,
             session.Metadata.Policy.EncryptionEnabled);

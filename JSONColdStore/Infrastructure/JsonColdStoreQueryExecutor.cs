@@ -338,7 +338,9 @@ internal static class JsonColdStoreQueryExecutor
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
                 options,
                 acquireWriterLock: true,
-                cancellationToken)
+                cancellationToken,
+                legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+                    JsonColdStoreModelDescriptor.Create(queryContext.Context.Model)))
             .ConfigureAwait(false);
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context.Model);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);

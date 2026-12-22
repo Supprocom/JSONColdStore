@@ -41,20 +41,25 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
     internal static async Task<JsonColdStoreDatabaseSession> OpenAsync(
         JsonColdStoreOptions options,
         bool acquireWriterLock = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlyCollection<string>? legacyFolders = null,
+        JsonColdStoreEncryptionConversionSettings? conversionSettings = null)
     {
         return await OpenCoreAsync(
             options,
             acquireWriterLock,
             existingWriterLock: null,
             ownsWriterLock: acquireWriterLock,
+            legacyFolders,
+            conversionSettings,
             cancellationToken);
     }
 
     internal static async Task<JsonColdStoreDatabaseSession> OpenWithExistingWriterLockAsync(
         JsonColdStoreOptions options,
         JsonColdStoreDatabaseLock writerLock,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlyCollection<string>? legacyFolders = null)
     {
         ArgumentNullException.ThrowIfNull(writerLock);
 
@@ -63,6 +68,8 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             acquireWriterLock: true,
             existingWriterLock: writerLock,
             ownsWriterLock: false,
+            legacyFolders,
+            conversionSettings: null,
             cancellationToken);
     }
 
@@ -71,6 +78,8 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         bool acquireWriterLock,
         JsonColdStoreDatabaseLock? existingWriterLock,
         bool ownsWriterLock,
+        IReadOnlyCollection<string>? legacyFolders,
+        JsonColdStoreEncryptionConversionSettings? conversionSettings,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -80,6 +89,10 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         {
             if (acquireWriterLock && writerLock is null)
                 writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(options, cancellationToken);
+
+            // A wrong integrity key is refused before the first file of a plain store is touched.
+            if (acquireWriterLock)
+                await JsonColdStoreEncryptionConversion.RefuseWrongIntegrityKeyAsync(options, cancellationToken);
 
             var deletedTemporaryFiles = acquireWriterLock
                 ? JsonColdStoreTemporaryFileCleaner.DeleteOrphanedAtomicTempFiles(options.DatabaseDirectory)
@@ -101,6 +114,20 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             {
                 DeletedTemporaryFiles = deletedTemporaryFiles,
             };
+            // A key on a plain store (or a conversion a crash left half done) is finished by a writer, never a reader.
+            // Recovery comes first: a pending save of a plain store is described by a plain file.
+            if (acquireWriterLock)
+            {
+                (metadata, records) = await JsonColdStoreEncryptionConversion.EnsureEncryptedAsync(
+                    options,
+                    catalog,
+                    metadata,
+                    records,
+                    conversionSettings,
+                    legacyFolders,
+                    cancellationToken);
+            }
+
             var startupValidationResult = options.StartupMode == JsonColdStoreStartupMode.FullHydration
                 ? await records.VerifyAllRecordsAsync(cancellationToken)
                 : new JsonColdStoreStartupValidationResult(0);
