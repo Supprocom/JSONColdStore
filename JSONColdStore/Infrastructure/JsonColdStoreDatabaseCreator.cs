@@ -176,16 +176,38 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         var existed = JsonColdStoreCatalog.StoreFileExists(storeFilePath)
             && JsonColdStoreModelCatalog.ModelFileExists(modelFilePath);
 
-        await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context);
+        using var writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(_options, cancellationToken).ConfigureAwait(false);
+
+        // Before anything is written: records of the old layout that can't all be brought over. A store that must
+        // be encrypted has its plain files encrypted first, so it is looked at once the session is open.
+        var encryptedOnly = _options.Encryption?.RequireEncryptedStore == true;
+        if (!encryptedOnly)
+        {
+            await JsonColdStoreEntityRecordStore.ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(
+                new JsonColdStoreLegacyRecordStore(_options),
+                modelDescriptor,
+                _options.DatabaseDirectory,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        await using var session = await JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(
             _options,
-            acquireWriterLock: true,
+            writerLock,
             cancellationToken,
-            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(_currentDbContext.Context))).ConfigureAwait(false);
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor)).ConfigureAwait(false);
         var modelCatalog = new JsonColdStoreModelCatalog(
             session.Options,
             session.Metadata.Policy.EncryptionEnabled);
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context);
+        if (encryptedOnly)
+        {
+            await JsonColdStoreEntityRecordStore.ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(
+                session.LegacyRecords,
+                modelDescriptor,
+                session.Options.DatabaseDirectory,
+                cancellationToken).ConfigureAwait(false);
+        }
+
         await modelCatalog.EnsureCompatibleAsync(
             modelDescriptor,
             createIfMissing: true,

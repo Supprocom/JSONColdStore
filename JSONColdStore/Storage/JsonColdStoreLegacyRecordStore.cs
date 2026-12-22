@@ -132,7 +132,8 @@ internal sealed class JsonColdStoreLegacyRecordStore
             ThrowIfNotAsListed(folder, recordId, file, bytes);
             yield return new JsonColdStoreLegacyRecord(
                 recordId,
-                Decode(bytes));
+                Decode(bytes),
+                file);
         }
     }
 
@@ -180,7 +181,11 @@ internal sealed class JsonColdStoreLegacyRecordStore
             var entity = CreateSharedRowEntity(descriptor, row, rowIndex);
             var recordId = descriptor.CreateRecordIdFromEntity(entity);
             var normalizedPayload = JsonSerializer.SerializeToUtf8Bytes(entity, SharedRowsJsonOptions);
-            yield return new JsonColdStoreLegacySharedRow(recordId, entity, normalizedPayload);
+            yield return new JsonColdStoreLegacySharedRow(
+                recordId,
+                entity,
+                normalizedPayload,
+                JsonSerializer.SerializeToUtf8Bytes(row));
         }
     }
 
@@ -732,12 +737,15 @@ internal sealed class JsonColdStoreLegacyRecordStore
         [.. model.Entities.Select(GetLegacyEntityDirectoryName).Distinct(StringComparer.Ordinal)];
 }
 
-internal sealed record JsonColdStoreLegacyRecord(string RecordId, byte[] Payload);
+/// <summary><c>FilePath</c> is null for a row of a shared type, which has no file of its own.</summary>
+internal sealed record JsonColdStoreLegacyRecord(string RecordId, byte[] Payload, string? FilePath = null);
 
+/// <summary>Payload is written from what was read; Source is the row as the document has it.</summary>
 internal sealed record JsonColdStoreLegacySharedRow(
     string RecordId,
     IReadOnlyDictionary<string, object?> Entity,
-    byte[] Payload);
+    byte[] Payload,
+    byte[] Source);
 
 internal sealed record JsonColdStoreLegacyIndexLookup(bool UseIndex, IReadOnlyList<string> RecordIds)
 {
