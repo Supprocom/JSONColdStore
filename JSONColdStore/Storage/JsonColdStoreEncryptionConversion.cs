@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -130,7 +131,7 @@ internal sealed class JsonColdStoreEncryptionConversion
     {
         var files = 0;
         var entitiesDirectory = Path.Combine(_root, "entities");
-        if (Directory.Exists(entitiesDirectory))
+        if (Exists(entitiesDirectory))
         {
             foreach (var entityDirectory in EnumerateSafeDirectories(entitiesDirectory))
                 files += await ConvertEntityAsync(entityDirectory, cancellationToken).ConfigureAwait(false);
@@ -189,14 +190,14 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         var hashStore = new JsonColdStoreHashStore(_options, protectDocuments: true, _batch);
         var hashesPath = Path.Combine(entityDirectory, "hashes.json");
-        var hashesWerePlain = File.Exists(hashesPath) && !IsEncrypted(
+        var hashesWerePlain = Exists(hashesPath) && !IsEncrypted(
             await JsonColdStoreFileReader.ReadAllBytesAsync(_options, hashesPath, cancellationToken)
                 .ConfigureAwait(false));
 
         _hashes = null;
         _hashesEntity = entityName;
         _hashesChanged = false;
-        if (File.Exists(hashesPath))
+        if (Exists(hashesPath))
         {
             try
             {
@@ -210,11 +211,11 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         var files = 0;
         var recordsDirectory = Path.Combine(entityDirectory, RecordsDirectoryName);
-        if (Directory.Exists(recordsDirectory))
+        if (Exists(recordsDirectory))
             files += await ConvertRecordsAsync(segment, recordsDirectory, cancellationToken).ConfigureAwait(false);
 
         var indexesDirectory = Path.Combine(entityDirectory, "indexes");
-        if (Directory.Exists(indexesDirectory))
+        if (Exists(indexesDirectory))
         {
             JsonColdStoreDirectoryGuard.ThrowIfReparsePoint(indexesDirectory);
             foreach (var indexPath in Directory.EnumerateFiles(indexesDirectory, "*.json").Order(StringComparer.Ordinal))
@@ -290,7 +291,7 @@ internal sealed class JsonColdStoreEncryptionConversion
     private async Task<int> ConvertDocumentAsync(string[] segments, CancellationToken cancellationToken)
     {
         var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, segments);
-        if (!File.Exists(path))
+        if (!Exists(path))
             return 0;
 
         var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
@@ -338,14 +339,15 @@ internal sealed class JsonColdStoreEncryptionConversion
         Func<byte[], byte[]?> transform,
         CancellationToken cancellationToken)
     {
-        if (!Directory.Exists(directory))
+        if (!Exists(directory))
             return 0;
 
         var files = 0;
         foreach (var path in JsonColdStoreDirectoryWalker.EnumerateFiles(
             directory,
             pattern,
-            shouldSkipDirectory: recursive ? null : _ => true).ToArray())
+            recursive ? null : _ => true,
+            IsLink).ToArray())
         {
             cancellationToken.ThrowIfCancellationRequested();
             var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
@@ -415,7 +417,7 @@ internal sealed class JsonColdStoreEncryptionConversion
             if (name.StartsWith('_') || name.StartsWith('.') || string.Equals(name, "entities", StringComparison.Ordinal))
                 continue;
 
-            if (JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
+            if (IsLink(directory))
                 continue;
 
             // Only the folders the old-layout reader reads for this model are ours; any other folder
@@ -432,7 +434,7 @@ internal sealed class JsonColdStoreEncryptionConversion
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var childName = Path.GetFileName(child);
-                if (JsonColdStoreDirectoryWalker.IsReparsePoint(child))
+                if (IsLink(child))
                     continue;
 
                 // The reader treats a key-scoped index folder as the whole index, so it goes in one step:
@@ -483,29 +485,50 @@ internal sealed class JsonColdStoreEncryptionConversion
 
     // ----- snapshots ----------------------------------------------------------------------------
 
-    /// <summary>Each snapshot is a store: opening a writer session on it with the same options converts it.</summary>
+    /// <summary>
+    /// Each snapshot is a store: opening a writer session on it with the same options converts it. A snapshot that
+    /// cannot be opened (a copy killed halfway can leave a cut-off _store.json) does not stop the others; the
+    /// error comes last, after the store itself and every other snapshot are encrypted, and names the folders.
+    /// </summary>
     private async Task<int> ConvertSnapshotsAsync(CancellationToken cancellationToken)
     {
         var snapshotsDirectory = Path.Combine(_root, "_snapshots");
-        if (!Directory.Exists(snapshotsDirectory))
+        if (!Exists(snapshotsDirectory))
             return 0;
 
         var files = 0;
+        var failures = new List<string>();
         foreach (var snapshot in Directory.EnumerateDirectories(snapshotsDirectory).Order(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (JsonColdStoreDirectoryWalker.IsReparsePoint(snapshot))
+            if (IsLink(snapshot))
                 continue;
 
-            await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
-                _options with { DatabaseDirectory = snapshot },
-                acquireWriterLock: true,
-                cancellationToken,
-                _settings,
-                _legacyFolders).ConfigureAwait(false);
-            files += session.EncryptionConversion?.Files ?? 0;
-            foreach (var name in session.EncryptionConversion?.NotEncrypted ?? [])
-                _notEncrypted.Add($"_snapshots/{Path.GetFileName(snapshot)}/{name}");
+            try
+            {
+                await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+                    _options with { DatabaseDirectory = snapshot },
+                    acquireWriterLock: true,
+                    cancellationToken,
+                    _settings,
+                    _legacyFolders).ConfigureAwait(false);
+                files += session.EncryptionConversion?.Files ?? 0;
+                foreach (var name in session.EncryptionConversion?.NotEncrypted ?? [])
+                    _notEncrypted.Add($"_snapshots/{Path.GetFileName(snapshot)}/{name}");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
+                or InvalidDataException or NotSupportedException or InvalidOperationException or CryptographicException)
+            {
+                failures.Add($"'{snapshot}' ({ex.GetType().Name}: {ex.Message})");
+            }
+        }
+
+        if (failures.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "The store is encrypted, but these snapshot folders could not be: "
+                + string.Join("; ", failures)
+                + ". Repair or delete that folder; the conversion finishes on the next write.");
         }
 
         return files;
@@ -542,6 +565,68 @@ internal sealed class JsonColdStoreEncryptionConversion
         {
             return JsonColdStorePayloadCodec.Encode(bytes, _options);
         }
+    }
+
+    /// <summary>
+    /// Whether a file or folder exists. Unlike File.Exists and Directory.Exists, a path that cannot be looked
+    /// at (no permission) is an error naming it, never "not there": a conversion that skipped it would end
+    /// with pending cleared and plain text left behind.
+    /// </summary>
+    private static bool Exists(string path)
+    {
+        try
+        {
+            _ = File.GetAttributes(path);
+            return true;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether the path is a link, which the conversion never follows. An error looking at it is an error,
+    /// not a "yes". A link that leads to files is named with the folders that were not encrypted.
+    /// </summary>
+    private bool IsLink(string path)
+    {
+        FileAttributes attributes;
+        try
+        {
+            attributes = File.GetAttributes(path);
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+
+        if ((attributes & FileAttributes.ReparsePoint) == 0)
+            return false;
+
+        bool holdsFiles;
+        try
+        {
+            holdsFiles = !Directory.Exists(path)
+                || Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            holdsFiles = true;
+        }
+
+        if (holdsFiles)
+            _notEncrypted.Add(Path.GetRelativePath(_root, path).Replace('\\', '/'));
+
+        return true;
     }
 
     private static bool IsEncrypted(byte[] bytes) => JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes);
