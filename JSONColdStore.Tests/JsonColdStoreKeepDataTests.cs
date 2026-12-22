@@ -331,6 +331,132 @@ public sealed class JsonColdStoreKeepDataTests
         await db.Database.VerifyJsonColdStoreAsync();
     }
 
+    // ------------------------------------------------------------------ G5
+
+    [Fact]
+    public async Task RepairRebuildsTheIndexesEvenWhenItMovedNothing()
+    {
+        var directory = await SeedAsync("plain");
+        var index = Directory.GetFiles(Path.Combine(Directory.GetDirectories(Path.Combine(directory, "entities")).Single(), "indexes")).Single();
+        File.WriteAllText(index, File.ReadAllText(index).Replace("\"i1\"", "\"gone\""));
+
+        await using var db = new Db(directory, "plain");
+        await Assert.ThrowsAsync<InvalidDataException>(() => db.Database.VerifyJsonColdStoreAsync());
+        var result = await db.Database.RepairJsonColdStoreAsync();
+
+        Assert.Equal(0, result.QuarantinedRecords);
+        Assert.Equal(12, result.RebuiltIndexRecordCount);
+        await db.Database.VerifyJsonColdStoreAsync();
+    }
+
+    // ------------------------------------------------------------------ places
+
+    public sealed class Note
+    {
+        public string Id { get; set; } = "";
+
+        public string Text { get; set; } = "";
+    }
+
+    private sealed class TwoDb(string path) : DbContext
+    {
+        public DbSet<Item> Items => Set<Item>();
+
+        public DbSet<Note> Notes => Set<Note>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Item>().HasKey(i => i.Id);
+            modelBuilder.Entity<Note>().HasKey(n => n.Id);
+        }
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(path, builder => builder.UseFsyncOnWrite(false).UseChecksums());
+    }
+
+    [Fact]
+    public async Task QuarantinedFilesKeepTheirEntityAndPuttingThemBackByTheFolderGivesTheOriginalStore()
+    {
+        var directory = NewDirectory();
+        await using (var db = new TwoDb(directory))
+        {
+            await db.Database.EnsureCreatedAsync();
+            for (var i = 0; i < 4; i++)
+            {
+                db.Items.Add(new Item { Id = "same" + i, Text = "item" + i });
+                db.Notes.Add(new Note { Id = "same" + i, Text = "note" + i });
+            }
+
+            await db.SaveChangesAsync();
+        }
+
+        var originals = Directory.GetFiles(Path.Combine(directory, "entities"), "*", SearchOption.AllDirectories)
+            .Where(f => Path.GetFileName(Path.GetDirectoryName(f)) == "records")
+            .ToDictionary(f => f, f => File.ReadAllBytes(f));
+        Assert.Equal(8, originals.Count);
+        foreach (var file in originals.Keys)
+            FlipLastByte(file);
+
+        await using (var db = new TwoDb(directory))
+        {
+            var result = await db.Database.RepairJsonColdStoreAsync();
+            Assert.Equal(8, result.QuarantinedFiles.Count);
+            Assert.Equal(originals.Keys.Order(), result.QuarantinedFiles.Select(f => f.OriginalPath).Order());
+            foreach (var moved in result.QuarantinedFiles)
+            {
+                Assert.True(File.Exists(moved.QuarantinePath));
+                Assert.Equal(
+                    Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(moved.OriginalPath))),
+                    Path.GetFileName(Path.GetDirectoryName(moved.QuarantinePath)));
+            }
+
+            // put back by the folder: entities/<folder>/records/<name after time and guid>
+            foreach (var moved in result.QuarantinedFiles)
+            {
+                var folder = Path.GetFileName(Path.GetDirectoryName(moved.QuarantinePath))!;
+                var name = string.Join('-', Path.GetFileName(moved.QuarantinePath).Split('-').Skip(2));
+                File.Move(moved.QuarantinePath, Path.Combine(directory, "entities", folder, "records", name));
+            }
+        }
+
+        foreach (var (file, bytes) in originals)
+        {
+            var expected = (byte[])bytes.Clone();
+            expected[^1] ^= 0x7F;
+            Assert.Equal(expected, File.ReadAllBytes(file));
+        }
+
+        Assert.Empty(Quarantined(directory));
+    }
+
+    [Fact]
+    public async Task ARetentionTimeDeletesOldFilesInTheEntityFoldersAndTheFlatOnesOf020ButNeverKept()
+    {
+        var directory = await SeedAsync("ck", count: 2);
+        var records = Path.Combine(directory, "_quarantine", "records");
+        var kept = Path.Combine(directory, "_quarantine", "kept", "n_SXRlbQ");
+        Directory.CreateDirectory(Path.Combine(records, "n_SXRlbQ"));
+        Directory.CreateDirectory(kept);
+        var files = new[]
+        {
+            Path.Combine(records, "flat.jcs"),
+            Path.Combine(records, "n_SXRlbQ", "nested.jcs"),
+            Path.Combine(kept, "kept.jcs"),
+        };
+        foreach (var file in files)
+        {
+            File.WriteAllBytes(file, new byte[5]);
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-5));
+        }
+
+        await using var db = new Db(directory, "ck+ret1");
+        await db.Database.RepairJsonColdStoreAsync();
+
+        Assert.False(File.Exists(files[0]));
+        Assert.False(File.Exists(files[1]));
+        Assert.True(File.Exists(files[2]));
+    }
+
     // ------------------------------------------------------------------ diagnostics and notice
 
     [Fact]
