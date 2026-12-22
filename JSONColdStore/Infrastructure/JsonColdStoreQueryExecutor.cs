@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Collections;
+using System.Collections.Immutable;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Globalization;
@@ -2373,6 +2374,9 @@ internal static class JsonColdStoreQueryExecutor
             var contains = TryCreateContains(queryContext, filter);
             if (contains is not null && string.Equals(contains.PropertyName, keyName, StringComparison.Ordinal))
             {
+                if (contains.OwnEquality)
+                    return new JsonColdStoreKeyEqualityAccess(null);
+
                 var matchers = new List<Func<string, bool>>();
                 var unjudged = false;
                 foreach (var value in contains.Values.Where(value => value is not null))
@@ -2459,7 +2463,7 @@ internal static class JsonColdStoreQueryExecutor
         where TEntity : class
     {
         var results = new List<TEntity>();
-        if (contains.Values.Count == 0)
+        if (contains.Values.Count == 0 && !contains.OwnEquality)
             return results;
 
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
@@ -2494,7 +2498,7 @@ internal static class JsonColdStoreQueryExecutor
         var lookups = contains.Values
             .Select(value => JsonColdStoreIndexLookup.ForIndex(property, value))
             .ToArray();
-        if (lookups.Any(lookup => lookup.Kind == JsonColdStoreLookupKind.All))
+        if (contains.OwnEquality || lookups.Any(lookup => lookup.Kind == JsonColdStoreLookupKind.All))
         {
             return await ReadIndexLookupAsync<TEntity>(
                     entityStore,
@@ -2550,7 +2554,7 @@ internal static class JsonColdStoreQueryExecutor
         if (IsSinglePropertyKeyContains(descriptor, contains))
         {
             var keyProperty = descriptor.FindProperty(contains.PropertyName);
-            return contains.Values.All(value =>
+            return !contains.OwnEquality && contains.Values.All(value =>
                 value is null || JsonColdStoreIndexLookup.ForKey(keyProperty, value) is not null);
         }
 
@@ -2652,11 +2656,62 @@ internal static class JsonColdStoreQueryExecutor
         if (propertyName is null)
             return null;
 
-        var values = EnumerateContainsValues(
-                Evaluate(queryContext, collectionExpression))
+        // EF Core asks a collection's own Contains through AsQueryable: what is searched is the collection itself.
+        var collection = Evaluate(
+            queryContext,
+            collectionExpression is MethodCallExpression { Arguments.Count: 1 } wrapper
+                && wrapper.Method.DeclaringType == typeof(Queryable)
+                && wrapper.Method.Name == nameof(Queryable.AsQueryable)
+                    ? wrapper.Arguments[0]
+                    : collectionExpression);
+        var values = EnumerateContainsValues(collection)
             .Distinct()
             .ToArray();
-        return new JsonColdStoreQueryContains(propertyName, values);
+        var ownEquality = collection is not null && HasOwnEquality(collection, call.Object is not null);
+        return new JsonColdStoreQueryContains(propertyName, values, ownEquality);
+    }
+
+    // Whether the collection's Contains may match a value that the type's own equality tells apart, as a set with a
+    // case-insensitive comparer does. A lookup finds equal values only.
+    private static bool HasOwnEquality(object collection, bool ownMethod)
+    {
+        var type = collection.GetType();
+        // LINQ's sequences and the lists the compiler makes for collection expressions compare as the type does.
+        if (type.IsArray
+            || type.Namespace == "System.Linq"
+            || type.Name.StartsWith("<>z__", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // A sequence that is no collection is compared item by item, unless it has a Contains of its own.
+        if (!ownMethod
+            && !type.GetInterfaces().Any(face => face.IsGenericType
+                && face.GetGenericTypeDefinition() == typeof(ICollection<>)))
+        {
+            return false;
+        }
+
+        if (!type.IsGenericType)
+            return true;
+
+        var definition = type.GetGenericTypeDefinition();
+        if (definition == typeof(List<>)
+            || definition == typeof(ImmutableArray<>)
+            || definition == typeof(ImmutableList<>))
+        {
+            return false;
+        }
+
+        if (definition != typeof(HashSet<>))
+            return true;
+
+        var comparer = type.GetProperty(nameof(HashSet<object>.Comparer))?.GetValue(collection);
+        var standard = typeof(EqualityComparer<>)
+            .MakeGenericType(type.GetGenericArguments())
+            .GetProperty(nameof(EqualityComparer<object>.Default))?
+            .GetValue(null);
+        return !ReferenceEquals(comparer, standard) && !ReferenceEquals(comparer, StringComparer.Ordinal);
     }
 
     private static IEnumerable<object?> EnumerateContainsValues(object? value)
@@ -3936,7 +3991,8 @@ internal sealed record JsonColdStoreQueryRangeCandidate(
 
 internal sealed record JsonColdStoreQueryContains(
     string PropertyName,
-    IReadOnlyList<object?> Values);
+    IReadOnlyList<object?> Values,
+    bool OwnEquality = false);
 
 internal sealed record JsonColdStoreUpdateAssignment(
     string PropertyName,
