@@ -47,8 +47,10 @@ internal sealed class JsonColdStoreCatalog
             metadata = metadata with { ProviderVersion = "unknown (no _store.json)" };
 
         // A key with files already in the folder (a lost _store.json, or the old layout): they were not
-        // written with this key, so the store starts out with the conversion still to do.
-        if (metadata.Policy.EncryptionEnabled && !wasEncrypted && FolderHoldsFilesBesidesLocks())
+        // written with this key, so the store starts out with the conversion still to do. With
+        // RequireEncryptedStore the store starts out encrypted, and a plain record is refused on reading.
+        if (metadata.Policy.EncryptionEnabled && _options.Encryption?.RequireEncryptedStore != true
+            && !wasEncrypted && FolderHoldsFilesBesidesLocks())
             metadata = metadata with { EncryptionPending = true };
 
         await WriteMetadataAsync(metadata, cancellationToken);
@@ -132,7 +134,7 @@ internal sealed class JsonColdStoreCatalog
         if (metadata is null)
             throw new InvalidDataException("The JSONColdStore metadata file is empty.");
 
-        Validate(metadata);
+        Validate(metadata, JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes));
         return metadata;
     }
 
@@ -171,7 +173,7 @@ internal sealed class JsonColdStoreCatalog
                 Encryption = _options.Encryption with { KeyId = null },
             };
 
-    private void Validate(JsonColdStoreStoreMetadata metadata)
+    private void Validate(JsonColdStoreStoreMetadata metadata, bool storeFileEncrypted)
     {
         if (metadata.StoreId == Guid.Empty)
             throw new InvalidDataException("The JSONColdStore metadata store id is invalid.");
@@ -199,10 +201,23 @@ internal sealed class JsonColdStoreCatalog
                 "This JSONColdStore database is encrypted and requires a configured encryption key.");
         }
 
-        if (_options.Encryption?.RequireEncryptedStore == true && !metadata.Policy.EncryptionEnabled)
+        if (_options.Encryption?.RequireEncryptedStore != true)
+            return;
+
+        if (!metadata.Policy.EncryptionEnabled)
         {
             throw new InvalidOperationException(
-                "The configured encryption policy requires an encrypted JSONColdStore database.");
+                "The configured encryption policy requires an encrypted JSONColdStore database. "
+                + "To convert a plain store, open it once with the key and without RequireEncryptedStore, then set it.");
+        }
+
+        // With RequireEncryptedStore the store file has to be encrypted too.
+        if (!storeFileEncrypted)
+        {
+            throw new InvalidOperationException(
+                "The configured encryption policy requires an encrypted JSONColdStore database, and _store.json says "
+                + "it is encrypted but is not encrypted itself, so it was not written with the key. Nothing was changed. "
+                + "Restore _store.json from a backup.");
         }
     }
 

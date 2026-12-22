@@ -59,7 +59,13 @@ internal static class JsonColdStoreAtomicFileWriter
             targetPath,
             "The target file cannot be a reparse point.");
 
-        var tempPath = targetPath + ".tmp-" + Guid.NewGuid().ToString("N");
+        // A record file name can already be close to the 255 characters a name may have, so the suffix
+        // does not always fit behind it. Both forms hold ".tmp-", which the cleanup looks for.
+        var suffix = ".tmp-" + Guid.NewGuid().ToString("N");
+        var tempPath = System.Text.Encoding.UTF8.GetByteCount(Path.GetFileName(targetPath)) + suffix.Length
+            <= JsonColdStoreNameEncoder.MaxFileNameLength
+                ? targetPath + suffix
+                : Path.Combine(Path.GetDirectoryName(targetPath)!, suffix);
         try
         {
             await using (var stream = new FileStream(

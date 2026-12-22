@@ -395,6 +395,71 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         Assert.Equal(13, (await reader.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
     }
 
+    private const string MissingIntegrityKeyMessage =
+        "This store was written with an integrity key, and none is configured. Nothing was changed. "
+        + "Configure the store's integrity key, then add the encryption key.";
+
+    private static Action<JsonColdStoreOptionsBuilder> WithoutIntegrityKey(JsonColdStoreEncryptionKey key) =>
+        builder => builder.UseFsyncOnWrite(false).UseChecksums().UseEncryptionKey(key);
+
+    [Fact]
+    public async Task AMissingIntegrityKeyRefusesTheConversionBeforeAnythingIsWrittenAndTheKeyConvertsAfterwards()
+    {
+        var integrity = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var directory = await BuildKeyedStoreAsync(integrity);
+        using var key = T.NewKey();
+        var before = FolderBytes(directory);
+
+        await using (var context = new T.StoreContext(directory, WithoutIntegrityKey(key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
+            Assert.Equal(MissingIntegrityKeyMessage, exception.Message);
+        }
+
+        Assert.Equal(before, FolderBytes(directory));
+
+        await using (var context = new T.StoreContext(directory, Keyed(integrity, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            await context.SaveChangesAsync();
+        }
+
+        await using var reader = new T.StoreContext(directory, Keyed(integrity, key, verifyOnRead: true));
+        Assert.Equal(13, (await reader.Database.ScanJsonColdStoreAsync<T.Customer>()).Count);
+    }
+
+    [Fact]
+    public async Task AMissingIntegrityKeyLeavesTheSnapshotsOfTheStoreAsTheyWere()
+    {
+        var integrity = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var directory = await BuildKeyedStoreAsync(integrity);
+        string snapshot;
+        await using (var context = new T.StoreContext(directory, Keyed(integrity)))
+            snapshot = (await context.Database.CreateJsonColdStoreSnapshotAsync()).SnapshotDirectory;
+        using var key = T.NewKey();
+        var before = FolderBytes(directory);
+        Assert.Contains(before.Keys, file => file.StartsWith("_snapshots", StringComparison.Ordinal) && file.EndsWith(".jcs", StringComparison.Ordinal));
+
+        await using (var context = new T.StoreContext(directory, WithoutIntegrityKey(key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
+            Assert.Equal(MissingIntegrityKeyMessage, exception.Message);
+        }
+
+        Assert.Equal(before, FolderBytes(directory));
+
+        await using (var context = new T.StoreContext(directory, Keyed(integrity, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            await context.SaveChangesAsync();
+        }
+
+        await using var restored = new T.StoreContext(snapshot, Keyed(integrity, key, verifyOnRead: true));
+        Assert.Equal(12, (await restored.Database.ScanJsonColdStoreAsync<T.Customer>()).Count);
+    }
+
     [Fact]
     public async Task AFewRecordsSavedUnderAWrongKeyDoNotStopTheConversionWhenTheFirstRecordMatches()
     {
@@ -474,5 +539,179 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         await SaveWithKeyAsync(store.Directory, key);
         Assert.Empty(T.FindMarkers(store.Directory, [.. store.Markers, leftover]));
         Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
+    }
+
+    // ----- 7. plain files in a store that requires encryption --------------------------------
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStoreFileWithoutEncryptionIsRefusedWithRequireEncryptedStore(bool pending)
+    {
+        var directory = T.NewDirectory();
+        using var key = T.NewKey();
+        var configure = RequiringEncryption(key);
+        await SaveTwoCustomersAsync(directory, configure);
+        var (source, added) = await AddPlainRecordAsync(directory);
+
+        // The _store.json of a plain store, changed to say that it is encrypted.
+        var json = File.ReadAllText(Path.Combine(source, "_store.json"))
+            .Replace("\"encryptionEnabled\": false", "\"encryptionEnabled\": true");
+        Assert.Contains("\"encryptionEnabled\": true", json);
+        if (pending)
+            json = json.Replace("\"policy\"", "\"encryptionPending\": true,\n  \"policy\"");
+        File.WriteAllText(Path.Combine(directory, "_store.json"), json);
+        var before = FolderBytes(CustomerRecordsDirectory(directory));
+
+        await using (var context = new T.StoreContext(directory, configure))
+        {
+            context.Customers.Add(T.NewCustomer(3));
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
+            Assert.Contains("requires an encrypted", exception.Message);
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                async () => await context.Database.ReadJsonColdStoreAsync<T.Customer>("a0"));
+        }
+
+        Assert.Equal(before, FolderBytes(CustomerRecordsDirectory(directory)));
+        Assert.False(JsonColdStorePayloadCodec.IsEnvelope(File.ReadAllBytes(added)));
+        Assert.Equal(json, File.ReadAllText(Path.Combine(directory, "_store.json")));
+    }
+
+    [Fact]
+    public async Task AMissingStoreAndModelFileStartNoConversionWithRequireEncryptedStore()
+    {
+        var directory = T.NewDirectory();
+        using var key = T.NewKey();
+        var configure = RequiringEncryption(key);
+        await SaveTwoCustomersAsync(directory, configure);
+        var (_, added) = await AddPlainRecordAsync(directory);
+
+        // The first record by name says whether a folder without _store.json and _model.json was encrypted.
+        Assert.Equal(
+            added,
+            Directory.GetFiles(CustomerRecordsDirectory(directory)).Order(StringComparer.Ordinal).First());
+        File.Delete(Path.Combine(directory, "_store.json"));
+        File.Delete(Path.Combine(directory, "_model.json"));
+        var addedBytes = File.ReadAllBytes(added);
+
+        await using (var context = new T.StoreContext(directory, configure))
+        {
+            context.Customers.Add(T.NewCustomer(3));
+            await context.SaveChangesAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                async () => await context.Database.ReadJsonColdStoreAsync<T.Customer>("a0"));
+            Assert.NotNull(await context.Database.ReadJsonColdStoreAsync<T.Customer>("c1"));
+        }
+
+        Assert.Equal(addedBytes, File.ReadAllBytes(added));
+        Assert.False((await DiagnosticsAsync(directory, key)).EncryptionPending);
+    }
+
+    private static Action<JsonColdStoreOptionsBuilder> RequiringEncryption(JsonColdStoreEncryptionKey key) =>
+        builder => builder
+            .UseFsyncOnWrite(false)
+            .UseEncryption(new JsonColdStoreEncryptionOptions { Key = key, RequireEncryptedStore = true });
+
+    private static async Task SaveTwoCustomersAsync(string directory, Action<JsonColdStoreOptionsBuilder> configure)
+    {
+        await using var context = new T.StoreContext(directory, configure);
+        context.Customers.Add(T.NewCustomer(1));
+        context.Customers.Add(T.NewCustomer(2));
+        await context.SaveChangesAsync();
+    }
+
+    /// <summary>Copies the record of customer a0 from a plain store, the source, into the store.</summary>
+    private static async Task<(string Source, string Added)> AddPlainRecordAsync(string directory)
+    {
+        var source = T.NewDirectory();
+        await using (var context = new T.StoreContext(source, builder => builder.UseFsyncOnWrite(false)))
+        {
+            context.Customers.Add(new T.Customer { Id = "a0", Name = "changed", City = "x", Code = "x" });
+            await context.SaveChangesAsync();
+        }
+
+        var record = Assert.Single(Directory.GetFiles(CustomerRecordsDirectory(source)));
+        var added = Path.Combine(CustomerRecordsDirectory(directory), Path.GetFileName(record));
+        File.Copy(record, added);
+        return (source, added);
+    }
+
+    // ----- 8. a plain manifest in a store that is fully encrypted -----------------------------
+
+    [Theory]
+    [InlineData("delete", false)]
+    [InlineData("delete", true)]
+    [InlineData("write", false)]
+    [InlineData("write", true)]
+    [InlineData("per-record delete", false)]
+    [InlineData("per-record delete", true)]
+    [InlineData("per-record write", false)]
+    [InlineData("per-record write", true)]
+    public async Task APlainManifestInAnEncryptedStoreChangesNothing(string kind, bool requireEncryptedStore)
+    {
+        var directory = T.NewDirectory();
+        using var key = T.NewKey();
+        Action<JsonColdStoreOptionsBuilder> configure = builder => builder
+            .UseFsyncOnWrite(false)
+            .UseEncryption(new JsonColdStoreEncryptionOptions { Key = key, RequireEncryptedStore = requireEncryptedStore });
+        await using (var context = new T.StoreContext(directory, configure))
+        {
+            context.Customers.Add(T.NewCustomer(1));
+            context.Customers.Add(T.NewCustomer(2));
+            await context.SaveChangesAsync();
+        }
+
+        var recordsDirectory = CustomerRecordsDirectory(directory);
+        var entitySegment = Path.GetFileName(Path.GetDirectoryName(recordsDirectory)!);
+        var targetFile = Path.GetFileName(Directory.GetFiles(recordsDirectory).Order(StringComparer.Ordinal).First());
+        var before = FolderBytes(recordsDirectory);
+
+        // A pending save written as plain JSON.
+        var id = "fedcba9876543210fedcba9876543210";
+        var guid = Guid.ParseExact(id, "N");
+        const string Changed = "{\"Id\":\"c1\",\"Name\":\"changed\",\"City\":\"x\",\"Code\":\"x\"}";
+        var target = new[] { "entities", entitySegment, "records", targetFile };
+        object manifest;
+        if (kind.EndsWith("delete", StringComparison.Ordinal))
+        {
+            manifest = kind == "delete"
+                ? new { journalId = guid, createdAt = DateTimeOffset.UtcNow, operations = new[] { new { action = "delete", target } } }
+                : new { manifestId = guid, createdAt = DateTimeOffset.UtcNow, targetPathSegments = target, payloadLength = 0, operation = 1 };
+        }
+        else if (kind == "write")
+        {
+            var staged = new[] { "_transactions", "staged", id, "0.json" };
+            WriteFile(directory, string.Join('/', staged), Changed);
+            manifest = new { journalId = guid, createdAt = DateTimeOffset.UtcNow, operations = new[] { new { action = "publish", target, staged } } };
+        }
+        else
+        {
+            var staged = new[] { "_transactions", "staged", id + ".jcs" };
+            WriteFile(directory, string.Join('/', staged), Changed);
+            manifest = new { manifestId = guid, createdAt = DateTimeOffset.UtcNow, targetPathSegments = target, payloadLength = Changed.Length, stagedPathSegments = staged, operation = 0 };
+        }
+
+        WriteFile(directory, $"_transactions/pending/{id}.json", JsonSerializer.Serialize(manifest));
+
+        // The first start sets it aside and says so, as for any save whose description is damaged.
+        await using (var context = new T.StoreContext(directory, configure))
+        {
+            context.Customers.Add(T.NewCustomer(3));
+            await Assert.ThrowsAsync<InvalidDataException>(() => context.SaveChangesAsync());
+        }
+
+        await using (var context = new T.StoreContext(directory, configure))
+        {
+            context.Customers.Add(T.NewCustomer(3));
+            await context.SaveChangesAsync();
+        }
+
+        var after = FolderBytes(recordsDirectory);
+        foreach (var (file, hash) in before)
+            Assert.Equal(hash, after[file]);
+        Assert.False(File.Exists(Path.Combine(directory, "_transactions", "pending", id + ".json")));
+        Assert.True(File.Exists(Path.Combine(directory, "_transactions", "failed", id + ".json")));
+        await using var reader = new T.StoreContext(directory, configure);
+        Assert.Equal(3, (await reader.Database.ScanJsonColdStoreAsync<T.Customer>()).Count);
     }
 }
