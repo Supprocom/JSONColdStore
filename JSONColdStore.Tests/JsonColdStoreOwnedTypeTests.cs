@@ -1,0 +1,371 @@
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+
+namespace JSONColdStore.Tests;
+
+// Every expected value is what EF Core's in-memory provider returns for the same data and the same query.
+public sealed class JsonColdStoreOwnedTypeTests
+{
+    public class OPart { public string? Code { get; set; } public string? Note { get; set; } }
+    public class OItem { public string Sku { get; set; } = ""; public int Qty { get; set; } }
+    public class OLine { public string Text { get; set; } = ""; }
+    public class OInner { public string? Deep { get; set; } }
+    public class OOuter { public string? Tag { get; set; } public OInner? Inner { get; set; } }
+    public class OAddr { public string? Street { get; set; } }
+    public class OSecret
+    {
+        public string Code { get; set; } = "";
+        public OSecret() { }
+        public OSecret(string code) { Code = code; }
+        public void Change(string code) { Code = code; }
+    }
+
+    public class OOwner
+    {
+        public string Id { get; set; } = "";
+        public string Name { get; set; } = "";
+        public OPart? Part { get; set; }
+        public List<OItem> Items { get; set; } = new();
+        public List<OLine> Lines { get; set; } = new();
+        public OOuter? Nested { get; set; }
+        public OAddr? Home { get; set; }
+        public OAddr? Work { get; set; }
+        public OPart Req { get; set; } = new();
+        public OSecret? Secret { get; private set; }
+        public void SetSecret(OSecret? secret) { Secret = secret; }
+    }
+
+    public sealed class OCtx(DbContextOptions options) : DbContext(options)
+    {
+        public DbSet<OOwner> Owners => Set<OOwner>();
+
+        protected override void OnModelCreating(ModelBuilder b)
+        {
+            b.Entity<OOwner>(x =>
+            {
+                x.HasKey(y => y.Id);
+                x.OwnsOne(y => y.Part);
+                x.OwnsOne(y => y.Req);
+                x.Navigation(y => y.Req).IsRequired();
+                x.OwnsMany(y => y.Items, i =>
+                {
+                    i.WithOwner().HasForeignKey("OwnerId");
+                    i.HasKey("OwnerId", "Sku");
+                });
+                x.OwnsMany(y => y.Lines, l =>
+                {
+                    l.WithOwner().HasForeignKey("OwnerId");
+                    l.HasKey("OwnerId", "Text");
+                });
+                x.OwnsOne(y => y.Nested, n => n.OwnsOne(z => z.Inner));
+                x.OwnsOne(y => y.Home);
+                x.OwnsOne(y => y.Work);
+                x.OwnsOne(y => y.Secret);
+            });
+        }
+    }
+
+    private static readonly byte[] Key = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
+
+    private sealed class Store(string kind, string path) : IDisposable
+    {
+        public string Kind { get; } = kind;
+        public string Path { get; } = path;
+
+        public OCtx Open()
+        {
+            var builder = new DbContextOptionsBuilder();
+            if (Kind == "mem")
+                builder.UseInMemoryDatabase(Path);
+            else
+            {
+                builder.UseJsonColdStoreDatabase(Path, o =>
+                {
+                    o.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
+                    if (Kind == "enc")
+                        o.UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(Key));
+                });
+            }
+
+            return new OCtx(builder.Options);
+        }
+
+        public void Dispose()
+        {
+            if (Kind != "mem" && Directory.Exists(Path))
+                Directory.Delete(Path, true);
+        }
+    }
+
+    private static Store Seeded(string kind)
+    {
+        var path = kind == "mem"
+            ? "mem-" + Guid.NewGuid().ToString("N")
+            : Directory.CreateTempSubdirectory("jcs-owned-").FullName;
+        var store = new Store(kind, path);
+        using var c = store.Open();
+        c.Owners.AddRange(
+            new OOwner
+            {
+                Id = "o1", Name = "n1", Part = new OPart { Code = "P1", Note = "pn" },
+                Items = { new OItem { Sku = "a", Qty = 1 }, new OItem { Sku = "b", Qty = 2 } },
+                Lines = { new OLine { Text = "l1" }, new OLine { Text = "l2" } },
+                Nested = new OOuter { Tag = "T", Inner = new OInner { Deep = "D" } },
+                Home = new OAddr { Street = "h1" }, Work = new OAddr { Street = "w1" },
+                Req = new OPart { Code = "R1" },
+            },
+            new OOwner { Id = "o2", Name = "n2", Home = new OAddr { Street = "h2" }, Work = new OAddr { Street = "w2" }, Req = new OPart { Code = "R2" } },
+            new OOwner
+            {
+                Id = "o3", Name = "n3", Part = new OPart { Code = "P3" },
+                Items = { new OItem { Sku = "a", Qty = 5 }, new OItem { Sku = "c", Qty = 3 }, new OItem { Sku = "d", Qty = 4 } },
+                Nested = new OOuter { Tag = "T3" }, Work = new OAddr { Street = "w3" }, Req = new OPart { Code = "R3" },
+            });
+        c.Owners.Local.First(x => x.Id == "o1").SetSecret(new OSecret("s1"));
+        c.SaveChanges();
+        return store;
+    }
+
+    private static string Render(object? value) => JsonSerializer.Serialize(value);
+
+    private static readonly Dictionary<string, Func<IQueryable<OOwner>, object?>> Cells = new()
+    {
+        ["all"] = q => q.OrderBy(x => x.Id).ToList(),
+        ["unordered"] = q => q.ToList(),
+        ["where-part-code"] = q => q.Where(x => x.Part!.Code == "P1").ToList(),
+        ["where-part-code-none"] = q => q.Where(x => x.Part!.Code == "ZZZ").ToList(),
+        ["where-part-null"] = q => q.Where(x => x.Part == null).Select(x => x.Id).ToList(),
+        ["where-items-any"] = q => q.Where(x => x.Items.Any(i => i.Sku == "a")).Select(x => x.Id).ToList(),
+        ["where-items-any-c"] = q => q.Where(x => x.Items.Any(i => i.Sku == "c")).ToList(),
+        ["where-items-count"] = q => q.Where(x => x.Items.Count > 1).Select(x => x.Id).ToList(),
+        ["where-items-all"] = q => q.Where(x => x.Items.All(i => i.Qty > 1)).Select(x => x.Id).ToList(),
+        ["where-nested-deep"] = q => q.Where(x => x.Nested!.Inner!.Deep == "D").ToList(),
+        ["where-nested-tag"] = q => q.Where(x => x.Nested!.Tag == "T3").ToList(),
+        ["where-home"] = q => q.Where(x => x.Home!.Street == "h1").ToList(),
+        ["where-work"] = q => q.Where(x => x.Work!.Street == "w3").ToList(),
+        ["where-req"] = q => q.Where(x => x.Req.Code == "R2").ToList(),
+        ["where-secret"] = q => q.Where(x => x.Secret!.Code == "s1").ToList(),
+        ["where-lines"] = q => q.Where(x => x.Lines.Any(l => l.Text == "l2")).ToList(),
+        ["orderby-part-code"] = q => q.OrderBy(x => x.Part!.Code).Select(x => x.Id).ToList(),
+        ["orderbydesc-part-code"] = q => q.OrderByDescending(x => x.Part!.Code).ThenBy(x => x.Id).Select(x => x.Id).ToList(),
+        ["select-part-code"] = q => q.OrderBy(x => x.Id).Select(x => x.Part!.Code).ToList(),
+        ["select-anon"] = q => q.OrderBy(x => x.Id).Select(x => new { x.Id, x.Part!.Code }).ToList(),
+        ["select-part"] = q => q.OrderBy(x => x.Id).Select(x => x.Part).ToList(),
+        ["select-items-count"] = q => q.OrderBy(x => x.Id).Select(x => x.Items.Count).ToList(),
+        ["select-items"] = q => q.OrderBy(x => x.Id).Select(x => x.Items).ToList(),
+        ["select-nested-deep"] = q => q.OrderBy(x => x.Id).Select(x => x.Nested!.Inner!.Deep).ToList(),
+        ["count-filter"] = q => q.Count(x => x.Part!.Code == "P1"),
+        ["count-items-filter"] = q => q.Count(x => x.Items.Any(i => i.Qty > 2)),
+        ["count"] = q => q.Count(),
+        ["any-filter"] = q => q.Any(x => x.Part!.Code == "P3"),
+        ["any-filter-none"] = q => q.Any(x => x.Part!.Code == "ZZ"),
+        ["first"] = q => q.OrderBy(x => x.Id).First(x => x.Part!.Code != null),
+        ["single"] = q => q.Single(x => x.Id == "o1"),
+        ["single-part"] = q => q.Single(x => x.Part!.Code == "P3"),
+        ["skip-take"] = q => q.OrderBy(x => x.Id).Skip(1).Take(1).ToList(),
+        ["skip-take-part"] = q => q.OrderBy(x => x.Part!.Code).ThenBy(x => x.Id).Skip(1).Take(1).Select(x => x.Id).ToList(),
+        ["include-part"] = q => q.Include(x => x.Part).OrderBy(x => x.Id).ToList(),
+        ["include-all"] = q => q.Include(x => x.Part).Include(x => x.Items).Include(x => x.Nested).Include(x => x.Home).OrderBy(x => x.Id).ToList(),
+        ["include-nested-inner"] = q => q.Include(x => x.Nested!.Inner).OrderBy(x => x.Id).ToList(),
+    };
+
+    public static TheoryData<string, string> AllCells()
+    {
+        var data = new TheoryData<string, string>();
+        foreach (var name in Cells.Keys)
+        {
+            data.Add(name, "track");
+            data.Add(name, "notrack");
+        }
+
+        return data;
+    }
+
+    private static string Outcome(Store store, string cell, string tracking)
+    {
+        try
+        {
+            using var c = store.Open();
+            IQueryable<OOwner> q = tracking == "track" ? c.Owners : c.Owners.AsNoTracking();
+            return Render(Cells[cell](q));
+        }
+        catch (Exception e)
+        {
+            return "EXC " + e.GetType().Name + " " + e.Message;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(AllCells))]
+    public void QueryAnswersLikeInMemory(string cell, string tracking)
+    {
+        using var mem = Seeded("mem");
+        using var jcs = Seeded("jcs");
+        var expected = Outcome(mem, cell, tracking);
+        var actual = Outcome(jcs, cell, tracking);
+        if (expected.StartsWith("EXC"))
+        {
+            // InMemory stops: so does JSONColdStore, with the same kind of error.
+            Assert.Equal(expected.Split(' ')[1], actual.Split(' ')[1]);
+            return;
+        }
+
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void EncryptedStoreAnswersLikeInMemory()
+    {
+        using var mem = Seeded("mem");
+        using var jcs = Seeded("enc");
+        foreach (var cell in new[] { "all", "where-part-code", "where-items-any", "where-nested-deep", "select-part-code", "include-all" })
+            Assert.Equal(Outcome(mem, cell, "track"), Outcome(jcs, cell, "track"));
+    }
+
+    [Fact]
+    public void FindLoadsOwnedObjects()
+    {
+        using var mem = Seeded("mem");
+        using var jcs = Seeded("jcs");
+        using var m = mem.Open();
+        using var j = jcs.Open();
+        Assert.Equal(Render(m.Owners.Find("o1")), Render(j.Owners.Find("o1")));
+        Assert.Equal(Render(m.Owners.Find("o3")), Render(j.Owners.Find("o3")));
+        Assert.Null(j.Owners.Find("zz"));
+    }
+
+    [Fact]
+    public async Task DirectReadsLoadOwnedObjects()
+    {
+        using var mem = Seeded("mem");
+        using var jcs = Seeded("jcs");
+        using var m = mem.Open();
+        using var j = jcs.Open();
+        var expected = Render(m.Owners.AsNoTracking().OrderBy(x => x.Id).ToList());
+        var scanned = (await j.Database.ScanJsonColdStoreAsync<OOwner>()).OrderBy(x => x.Id).ToList();
+        Assert.Equal(expected, Render(scanned));
+        var one = await j.Database.ReadJsonColdStoreAsync<OOwner>("o1");
+        Assert.Equal(Render(m.Owners.AsNoTracking().Single(x => x.Id == "o1")), Render(one));
+    }
+
+    [Fact]
+    public void ExecuteUpdateFiltersOnOwnedProperties()
+    {
+        using var mem = Seeded("mem");
+        using var jcs = Seeded("jcs");
+        int Run(Store s)
+        {
+            using var c = s.Open();
+            return c.Owners.Where(x => x.Part!.Code == "P3").ExecuteUpdate(u => u.SetProperty(x => x.Name, "changed"));
+        }
+
+        Assert.Equal(Run(mem), Run(jcs));
+        string Names(Store s) { using var c = s.Open(); return Render(c.Owners.AsNoTracking().OrderBy(x => x.Id).ToList()); }
+        Assert.Equal(Names(mem), Names(jcs));
+    }
+
+    public static TheoryData<string, string> Mutations()
+    {
+        var data = new TheoryData<string, string>();
+        foreach (var kind in new[] { "jcs", "enc" })
+            foreach (var m in new[] { "name", "part-inplace", "part-replace", "part-null", "item-remove", "item-add", "item-change", "item-replace-list",
+                "nested-inplace", "nested-replace", "home-change", "work-replace", "req-change", "secret-change", "remove-owner", "remove-owner-addback", "line-add" })
+                data.Add(kind, m);
+        return data;
+    }
+
+    private static void Mutate(OCtx c, string mutation)
+    {
+        var o = c.Owners.Single(x => x.Id == "o1");
+        switch (mutation)
+        {
+            case "name": o.Name = "changed"; break;
+            case "part-inplace": o.Part!.Code = "P9"; break;
+            case "part-replace": o.Part = new OPart { Code = "P2", Note = "new" }; break;
+            case "part-null": o.Part = null; break;
+            case "item-remove": o.Items.RemoveAt(0); break;
+            case "item-add": o.Items.Add(new OItem { Sku = "z", Qty = 9 }); break;
+            case "item-change": o.Items[1].Qty = 77; break;
+            case "item-replace-list": o.Items = new List<OItem> { new() { Sku = "q", Qty = 1 } }; break;
+            case "nested-inplace": o.Nested!.Inner!.Deep = "D2"; break;
+            case "nested-replace": o.Nested = new OOuter { Tag = "T2", Inner = new OInner { Deep = "X" } }; break;
+            case "home-change": o.Home!.Street = "h9"; break;
+            case "work-replace": o.Work = new OAddr { Street = "w9" }; break;
+            case "req-change": o.Req.Code = "R9"; break;
+            case "secret-change": o.Secret!.Change("s9"); break;
+            case "remove-owner": c.Owners.Remove(o); break;
+            case "remove-owner-addback":
+                c.Owners.Remove(o);
+                c.SaveChanges();
+                c.Owners.Add(new OOwner { Id = "o1", Name = "again", Req = new OPart { Code = "RA" }, Items = { new OItem { Sku = "n", Qty = 1 } } });
+                break;
+            case "line-add": o.Lines.Add(new OLine { Text = "l3" }); break;
+        }
+
+        c.SaveChanges();
+    }
+
+    [Theory]
+    [MemberData(nameof(Mutations))]
+    public void SavedChangesAreReadBackLikeInMemory(string kind, string mutation)
+    {
+        using var mem = Seeded("mem");
+        using var jcs = Seeded(kind);
+        using (var c = mem.Open()) Mutate(c, mutation);
+        using (var c = jcs.Open()) Mutate(c, mutation);
+        // A new context reads the store again: no tracked object helps.
+        string Read(Store s) { using var c = s.Open(); return Render(c.Owners.AsNoTracking().OrderBy(x => x.Id).ToList()); }
+        Assert.Equal(Read(mem), Read(jcs));
+        // Read tracked, then a save with no change writes nothing.
+        using (var c = jcs.Open())
+        {
+            var tracked = c.Owners.OrderBy(x => x.Id).ToList();
+            Assert.Equal(0, c.SaveChanges());
+            Assert.Equal(Render(tracked), Read(jcs));
+        }
+
+        if (mutation == "remove-owner" && kind == "jcs")
+        {
+            // Nothing of the removed owner is left in any record file.
+            var leftovers = Directory.EnumerateFiles(jcs.Path, "*.json", SearchOption.AllDirectories)
+                .Where(f => f.Contains("records") && File.ReadAllText(f).Contains("\"o1\""))
+                .ToList();
+            Assert.Empty(leftovers);
+        }
+    }
+
+    [Fact]
+    public void TrackedQueryTracksTheOwnedObjectsLikeInMemory()
+    {
+        using var mem = Seeded("mem");
+        using var jcs = Seeded("jcs");
+        string States(Store s)
+        {
+            using var c = s.Open();
+            _ = c.Owners.OrderBy(x => x.Id).ToList();
+            return string.Join(",", c.ChangeTracker.Entries().Select(e => e.Metadata.ShortName() + ":" + e.State).OrderBy(x => x, StringComparer.Ordinal));
+        }
+
+        Assert.Equal(States(mem), States(jcs));
+        using var c = jcs.Open();
+        _ = c.Owners.AsNoTracking().ToList();
+        Assert.Empty(c.ChangeTracker.Entries());
+    }
+
+    [Fact]
+    public void AnOwnerAlreadyTrackedKeepsItsOwnedObjects()
+    {
+        using var mem = Seeded("mem");
+        using var jcs = Seeded("jcs");
+        string Run(Store s)
+        {
+            using var c = s.Open();
+            var first = c.Owners.Single(x => x.Id == "o1");
+            first.Part!.Code = "edited";
+            var again = c.Owners.Where(x => x.Id == "o1").ToList();
+            return Render(again) + "|" + ReferenceEquals(first, again[0]);
+        }
+
+        Assert.Equal(Run(mem), Run(jcs));
+    }
+}

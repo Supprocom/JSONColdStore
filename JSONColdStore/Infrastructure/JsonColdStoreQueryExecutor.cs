@@ -516,7 +516,7 @@ internal static class JsonColdStoreQueryExecutor
             return results.Cast<TElement>().ToList();
         }
 
-        var projector = CreateProjection<TEntity, TElement>(queryContext, plan.Projection);
+        var projector = CreateProjection<TEntity, TElement>(queryContext, plan.Projection, plan);
         var projected = results.Select(projector).ToList();
         return plan.Distinct ? projected.Distinct().ToList() : projected;
     }
@@ -1267,9 +1267,28 @@ internal static class JsonColdStoreQueryExecutor
 
     private static Func<TEntity, TElement> CreateProjection<TEntity, TElement>(
         QueryContext queryContext,
-        LambdaExpression projection)
-        where TEntity : class =>
-        CompileLambda<TEntity, TElement>(queryContext, projection);
+        LambdaExpression projection,
+        JsonColdStoreQueryPlan? plan = null)
+        where TEntity : class
+    {
+        // EF Core refuses a tracking query that projects an owned object without its owner.
+        var tracking = (plan?.TrackingBehavior ?? queryContext.Context.ChangeTracker.QueryTrackingBehavior)
+            == QueryTrackingBehavior.TrackAll;
+        var elementType = TryGetSequenceElementType(typeof(TElement)) is { } sequence && typeof(TElement) != typeof(string)
+            ? sequence
+            : typeof(TElement);
+        if (tracking
+            && queryContext.Context.Model.FindEntityType(elementType) is { } projected
+            && projected.IsOwned())
+        {
+            throw new InvalidOperationException(
+                "A tracking query is attempting to project an owned entity without a corresponding owner in its result, "
+                + "but owned entities cannot be tracked without their owner. Either include the owner entity in the "
+                + "result or make the query non-tracking using 'AsNoTracking'.");
+        }
+
+        return CompileLambda<TEntity, TElement>(queryContext, projection);
+    }
 
     private static Func<TEntity, TResult> CompileLambda<TEntity, TResult>(
         QueryContext queryContext,
@@ -1282,6 +1301,7 @@ internal static class JsonColdStoreQueryExecutor
         var body = new QueryParameterBindingVisitor(queryContext).Visit(expression.Body)
             ?? throw Unsupported("The LINQ expression body is not supported.");
         body = JsonColdStoreByteArrayComparison.Rewrite(body);
+        body = JsonColdStoreOwnedNullPropagation.Rewrite(body, queryContext.Context.Model);
         if (body.Type != typeof(TResult))
             body = Expression.Convert(body, typeof(TResult));
 

@@ -200,13 +200,13 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 descriptor,
                 entity,
                 entry,
-                entry.EntityState == EntityState.Added ? JsonColdStoreKeyedKind.Insert : JsonColdStoreKeyedKind.Update);
+                IsInsert(entry) ? JsonColdStoreKeyedKind.Insert : JsonColdStoreKeyedKind.Update);
             operations.Add(new JsonColdStoreTransactionalWrite(
                 descriptor,
                 recordId,
                 payload,
                 indexValues,
-                IsInsert: entry.EntityState == EntityState.Added)
+                IsInsert: IsInsert(entry))
             {
                 KeyValues = writeKey?.KeyValues,
                 Entry = entry,
@@ -215,6 +215,11 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
         return new JsonColdStoreTransactionalSaveBatch(model, modelDescriptor, operations);
     }
+
+    // An owned object replaced by another with the same key is an Added entry that shares its identity with
+    // the Deleted one, which EF does not hand to the provider: it is an update of the stored record.
+    internal static bool IsInsert(IUpdateEntry entry) =>
+        entry.EntityState == EntityState.Added && entry.SharedIdentityEntry is null;
 
     private static JsonColdStorePendingChanges CreatePendingChanges(
         IEnumerable<IUpdateEntry> entries,
@@ -263,7 +268,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
     {
         foreach (var write in pendingChanges.Writes)
         {
-            if (write.Entry.EntityState != EntityState.Added)
+            if (!IsInsert(write.Entry))
                 continue;
 
             if (pendingChanges.DeletedRecordIdsByEntity.TryGetValue(write.Descriptor.EntityName, out var deleted)
