@@ -677,4 +677,58 @@ public sealed class JsonColdStoreOwnedTypeTests
 
         Assert.Equal(Run(mem), Run(jcs));
     }
+
+    public class XItem { public string Code { get; set; } = ""; }
+    public class XOwner { public string Id { get; set; } = ""; public List<XItem> Items { get; set; } = new(); public List<XItem> Swapped { get; set; } = new(); }
+    public sealed class XCtx(DbContextOptions options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder b) =>
+            b.Entity<XOwner>(x =>
+            {
+                x.HasKey(y => y.Id);
+                x.OwnsMany(y => y.Items, i => { i.WithOwner().HasForeignKey("OwnerId"); i.HasKey("OwnerId", "Code"); });
+                x.OwnsMany(y => y.Swapped, i => { i.WithOwner().HasForeignKey("OwnerId"); i.HasKey("Code", "OwnerId"); });
+            });
+    }
+
+    [Fact]
+    public void OwnedItemsAreFoundWhateverTheOwnerKeyAndTheOrderOfTheirKeyParts()
+    {
+        var memName = "x-" + Guid.NewGuid().ToString("N");
+        var path = Directory.CreateTempSubdirectory("jcs-x-").FullName;
+        try
+        {
+            XCtx OpenMem() => new(new DbContextOptionsBuilder().UseInMemoryDatabase(memName).Options);
+            XCtx OpenJcs() => new(new DbContextOptionsBuilder().UseJsonColdStoreDatabase(path, o => o.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans)).Options);
+            foreach (var open in new Func<XCtx>[] { OpenMem, OpenJcs })
+            {
+                using var c = open();
+                c.AddRange(
+                    new XOwner { Id = "a", Items = { new XItem { Code = "1" }, new XItem { Code = "2" } }, Swapped = { new XItem { Code = "s1" } } },
+                    new XOwner { Id = "a\u001Fb", Items = { new XItem { Code = "3" } }, Swapped = { new XItem { Code = "s2" }, new XItem { Code = "s3" } } },
+                    new XOwner { Id = "b", Items = { new XItem { Code = "4" } } });
+                c.SaveChanges();
+            }
+
+            string Read(Func<XCtx> open) { using var c = open(); return Render(c.Set<XOwner>().AsNoTracking().OrderBy(x => x.Id).ToList()); }
+            Assert.Equal(Read(OpenMem), Read(OpenJcs));
+            foreach (var open in new Func<XCtx>[] { OpenJcs })
+            {
+                using var c = open();
+                c.Remove(new XOwner { Id = "a\u001Fb" });
+                c.SaveChanges();
+            }
+
+            using var check = OpenJcs();
+            Assert.Equal(new[] { "a", "b" }, check.Set<XOwner>().AsNoTracking().OrderBy(x => x.Id).Select(x => x.Id).ToArray());
+            Assert.Equal(2, check.Set<XOwner>().AsNoTracking().Single(x => x.Id == "a").Items.Count);
+            Assert.DoesNotContain(
+                Directory.EnumerateFiles(path, "*.json", SearchOption.AllDirectories).Where(f => f.Contains("records")),
+                f => File.ReadAllText(f).Contains("a\\u001Fb"));
+        }
+        finally
+        {
+            Directory.Delete(path, true);
+        }
+    }
 }
