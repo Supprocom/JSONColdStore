@@ -278,6 +278,16 @@ public sealed class KeyCase<T> : IKeyCase where T : class
                 if (Name == "{string,PlainId}")
                     break;
                 var options = await SeedAsync(true);
+                if (Name == "PlainId struct")
+                {
+                    // A struct of one's own with a constructor and no setter is read back as its default value, so
+                    // no record can be found by it. EF Core's InMemory finds it; here it stops and says so, not null.
+                    await using var unreadable = new KeyDb<T>(options);
+                    var error = Assert.Throws<NotSupportedException>(() => unreadable.Find<T>(_keys(1)));
+                    Assert.Contains("PlainId", error.Message, StringComparison.Ordinal);
+                    break;
+                }
+
                 await using (var context = new KeyDb<T>(options))
                 {
                     var other = context.Find<T>(_keys(2));

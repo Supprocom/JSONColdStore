@@ -22,6 +22,13 @@ internal sealed class JsonColdStoreEntityRecordStore
         Converters = { new JsonStringEnumConverter(), new NullableGuidConverter() },
     };
 
+    /// <summary>The value as a stored record reads it back: written and read with the options of a record.</summary>
+    internal static object? ReadBack(object value) =>
+        JsonSerializer.Deserialize(
+            JsonSerializer.SerializeToUtf8Bytes(value, value.GetType(), EntityWriteJsonOptions),
+            value.GetType(),
+            EntityReadJsonOptions);
+
     private readonly JsonColdStoreDatabaseSession _session;
     private readonly JsonColdStoreModelDescriptor _modelDescriptor;
     private readonly JsonColdStoreModelCatalog _modelCatalog;
