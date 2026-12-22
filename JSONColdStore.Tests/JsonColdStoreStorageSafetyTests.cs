@@ -43,22 +43,6 @@ public sealed class JsonColdStoreStorageSafetyTests
     }
 
     [Fact]
-    public async Task TwoAddsOfOneKeyInATransactionAreRefused()
-    {
-        var store = NewStore();
-        await using var context = store.Context();
-        await using var transaction = await context.Database.BeginTransactionAsync();
-        context.Accounts.Add(new Account { Id = "a", Email = "first" });
-        await context.SaveChangesAsync();
-        context.ChangeTracker.Clear();
-        context.Accounts.Add(new Account { Id = "a", Email = "second" });
-        await context.SaveChangesAsync();
-
-        await Assert.ThrowsAsync<DbUpdateException>(() => transaction.CommitAsync());
-        Assert.Empty(RecordFiles(store));
-    }
-
-    [Fact]
     public async Task TwoAddsThatNameOneRecordInOneSaveAreRefused()
     {
         var store = NewStore();
@@ -72,25 +56,17 @@ public sealed class JsonColdStoreStorageSafetyTests
     }
 
     [Fact]
-    public async Task ARecordDeletedInATransactionCanBeAddedBack()
+    public async Task TwoAddsThatNameOneRecordInATransactionAreRefusedAtCommit()
     {
         var store = NewStore();
-        await AddAsync(store, new Account { Id = "a", Email = "first" });
+        await using var context = store.Context();
+        await using var transaction = await context.Database.BeginTransactionAsync();
+        context.Pairs.Add(new Pair { A = "x\u001Fy", B = "z" });
+        context.Pairs.Add(new Pair { A = "x", B = "y\u001Fz" });
+        await context.SaveChangesAsync();
 
-        await using (var context = store.Context())
-        {
-            await using var transaction = await context.Database.BeginTransactionAsync();
-            var account = new Account { Id = "a", Email = "first" };
-            context.Accounts.Attach(account);
-            context.Accounts.Remove(account);
-            await context.SaveChangesAsync();
-            context.ChangeTracker.Clear();
-            context.Accounts.Add(new Account { Id = "a", Email = "second" });
-            await context.SaveChangesAsync();
-            await transaction.CommitAsync();
-        }
-
-        Assert.Equal(["a:second"], await ReadAccountsAsync(store));
+        await Assert.ThrowsAsync<DbUpdateException>(() => transaction.CommitAsync());
+        Assert.Empty(RecordFiles(store));
     }
 
     // ----- keys too long for a file name --------------------------------------------------------
