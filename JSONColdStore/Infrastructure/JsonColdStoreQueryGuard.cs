@@ -295,16 +295,9 @@ internal static class JsonColdStoreQueryGuard
             if (owner.Type.FindProperty(name) is { } property && !property.IsShadowProperty())
                 return node;
 
-            if ((OwnedTarget(owner.Type, name) is { } embedded && !IsLoadedKind(embedded))
-                || (Resolve(node) is { ViaNavigation: true }))
-            {
-                // A record part or a related record is not a value: only its members are asked.
-                throw Refuse(
-                    what,
-                    $"uses '{owner.Type.DisplayName()}.{name}' itself, which is not supported. "
-                    + "Use its mapped properties.",
-                    whole);
-            }
+            // A complex collection is read with its record.
+            if (ComplexTypesAreLoaded && owner.Type.FindComplexProperty(name) is { IsCollection: true })
+                return node;
 
             if (mode != WalkMode.Strict && ReferenceEquals(node.Expression, root)
                 && node.Member is PropertyInfo or FieldInfo
@@ -314,6 +307,16 @@ internal static class JsonColdStoreQueryGuard
                 && (mode == WalkMode.Projection || !IsStoredUnmapped(node.Member)))
             {
                 return node;
+            }
+
+            if (OwnedTarget(owner.Type, name) is not null || Resolve(node) is { ViaNavigation: true })
+            {
+                // A record part or a related record is not a value: only its members are asked.
+                throw Refuse(
+                    what,
+                    $"uses '{owner.Type.DisplayName()}.{name}' itself, which is not supported. "
+                    + "Use its mapped properties.",
+                    whole);
             }
 
             if (owner.Type is IEntityType entity)
@@ -376,6 +379,17 @@ internal static class JsonColdStoreQueryGuard
                     what,
                     "asks whether the related records contain a record (records are compared by "
                     + "reference, not by key), which is not supported.",
+                    whole);
+            }
+
+            if (method.Name is nameof(Enumerable.Contains)
+                && (node.Object is { } list && IsComplexCollection(list)
+                    || node.Object is null && node.Arguments.Count > 0 && IsComplexCollection(node.Arguments[0])))
+            {
+                throw Refuse(
+                    what,
+                    "asks whether a complex collection contains an object (it would be compared by the "
+                    + "class's own equality, not value by value). Use Any over its members.",
                     whole);
             }
 
@@ -493,6 +507,11 @@ internal static class JsonColdStoreQueryGuard
 
             return null;
         }
+
+        private bool IsComplexCollection(Expression expression) =>
+            expression is MemberExpression { Expression: { } inner } member
+            && Resolve(inner) is { } owner
+            && owner.Type.FindComplexProperty(member.Member.Name) is { IsCollection: true };
 
         // The loaded collection navigation (and its element type) that an expression denotes.
         private (IEntityType Type, string Path)? CollectionOf(Expression expression)
