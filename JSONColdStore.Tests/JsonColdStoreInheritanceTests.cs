@@ -276,6 +276,34 @@ public sealed class JsonColdStoreInheritanceTests
         await repaired.Database.VerifyJsonColdStoreAsync();
     }
 
+    // A tracking query keeps one record per key: it would show one of the two twice and leave the other out.
+    [Theory, MemberData(nameof(Modes))]
+    public async Task ATrackingQueryOverAKeyStoredUnderTwoTypesStopsAndNamesBoth(bool encrypted)
+    {
+        using var context = Seeded(encrypted);
+        var directory = context.Directory;
+        await WriteDirectAsync(context, directory, encrypted, new Cat { Id = "d", Name = "other", Lives = 1 });
+
+        using var list = Open(directory, encrypted);
+        AssertStopsWithBothNamed(() => list.Animals.ToList());
+
+        // The same, when one of the two is already tracked.
+        using var second = Open(directory, encrypted);
+        Assert.Equal(["c:Cat", "d:Cat"], second.Set<Cat>().ToList().Select(Describe).OrderBy(x => x).ToArray());
+        AssertStopsWithBothNamed(() => second.Animals.Where(a => a.Name == "rex").ToList());
+    }
+
+    private static void AssertStopsWithBothNamed(Func<List<Animal>> query)
+    {
+        List<Animal> shown = [];
+        var exception = Record.Exception(() => shown = query());
+        Assert.True(exception is InvalidOperationException, "shown: " + string.Join(", ", shown.Select(a => Describe(a) + "=" + a.Name)) + " " + exception);
+        Assert.Contains("+Dog'", exception!.Message);
+        Assert.Contains("+Cat'", exception.Message);
+        Assert.Contains("/records/d", exception.Message);
+        Assert.Contains("AsNoTracking", exception.Message);
+    }
+
     [Theory, MemberData(nameof(Modes))]
     public async Task AUniqueValueThatAStoreOf020HoldsInTwoTypesIsNamedByVerify(bool encrypted)
     {

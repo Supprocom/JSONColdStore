@@ -372,7 +372,63 @@ internal static class JsonColdStoreQueryExecutor
                 .ConfigureAwait(false);
         }
 
+        if (trackEntityResults)
+        {
+            ThrowIfTrackingWouldMergeTwoTypes(
+                queryContext,
+                modelDescriptor,
+                entityStore,
+                filtered.Cast<object>().Concat(includedEntities
+                    .Where(included => !included.Descriptor.IsSharedType)
+                    .Select(included => included.Entity)));
+        }
+
         return new SequenceRead<TEntity>(filtered, includedEntities, entityDescriptor, trackEntityResults);
+    }
+
+    // Tracking keeps one instance per key of a hierarchy. A key stored under two types would be answered with
+    // one of the two records twice and the other one not at all. The store is only asked when two types meet.
+    private static void ThrowIfTrackingWouldMergeTwoTypes(
+        QueryContext queryContext,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        JsonColdStoreEntityRecordStore entityStore,
+        IEnumerable<object> entities)
+    {
+        var seen = new Dictionary<(string Hierarchy, string RecordId), Type>();
+        var trackedAdded = false;
+        foreach (var entity in entities)
+        {
+            var descriptor = modelDescriptor.FindEntity(entity.GetType());
+            var types = entityStore.TypesOfHierarchy(descriptor);
+            if (types.Count < 2)
+                continue;
+
+            if (!trackedAdded)
+            {
+                trackedAdded = true;
+                foreach (var entry in queryContext.Context.ChangeTracker.Entries())
+                {
+                    if (entry.Metadata.HasSharedClrType || entry.Metadata.IsOwned())
+                        continue;
+
+                    var other = modelDescriptor.FindEntity(entry.Metadata);
+                    var otherTypes = entityStore.TypesOfHierarchy(other);
+                    if (otherTypes.Count > 1)
+                        seen[(otherTypes[0].EntityName, other.CreateRecordIdFromEntity(entry.Entity))] = entry.Entity.GetType();
+                }
+            }
+
+            var recordId = descriptor.CreateRecordIdFromEntity(entity);
+            var key = (types[0].EntityName, recordId);
+            if (seen.TryGetValue(key, out var first) && first != entity.GetType())
+            {
+                var holding = entityStore.TypesHoldingRecord(descriptor, recordId).Take(2).ToArray();
+                if (holding.Length == 2)
+                    throw JsonColdStoreEntityRecordStore.KeyInTwoTypes(recordId, holding[0].EntityName, holding[1].EntityName);
+            }
+
+            seen[key] = entity.GetType();
+        }
     }
 
     // Owned objects are part of their owner: loaded before the filters, which may use them. A count
