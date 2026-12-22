@@ -1271,16 +1271,31 @@ internal static class JsonColdStoreQueryExecutor
 
         foreach (var source in sourceEntities)
         {
-            if (KeepsNavigations(queryContext, source, resolveTrackedEntities)
-                || collectionProperty.GetValue(source) is not IList list)
-            {
+            if (KeepsNavigations(queryContext, source, resolveTrackedEntities))
                 continue;
-            }
 
-            for (var index = list.Count - 1; index >= 0; index--)
+            var collection = collectionProperty.GetValue(source);
+            if (collection is IList list)
             {
-                if (list[index] is { } item && deeperDropped.Contains(item))
-                    list.RemoveAt(index);
+                for (var index = list.Count - 1; index >= 0; index--)
+                {
+                    if (list[index] is { } item && deeperDropped.Contains(item))
+                        list.RemoveAt(index);
+                }
+            }
+            else if (collection is IEnumerable items)
+            {
+                var gone = items.Cast<object>().Where(deeperDropped.Contains).ToList();
+                if (gone.Count == 0)
+                    continue;
+
+                // EF Core only maps a collection navigation that is an ICollection<T>.
+                var remove = collection.GetType()
+                    .GetInterfaces()
+                    .First(face => face.IsGenericType && face.GetGenericTypeDefinition() == typeof(ICollection<>))
+                    .GetMethod(nameof(ICollection<object>.Remove));
+                foreach (var item in gone)
+                    remove?.Invoke(collection, [item]);
             }
         }
     }
