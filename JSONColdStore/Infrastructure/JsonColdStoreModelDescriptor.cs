@@ -29,7 +29,7 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
 
         var materializer = context.GetService<IStructuralTypeMaterializerSource>();
         var showsValues = JsonColdStoreSensitiveData.IsShown(context);
-        var nameOf = JsonColdStoreEntityNames.For(context, model);
+        var nameOf = JsonColdStoreEntityNames.For(context);
         var entities = model.GetEntityTypes()
             .OrderBy(entityType => entityType.Name, StringComparer.Ordinal)
             .Select(entityType => CreateEntityDescriptor(entityType, showsValues, nameOf) with

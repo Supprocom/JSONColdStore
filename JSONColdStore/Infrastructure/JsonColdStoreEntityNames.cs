@@ -27,22 +27,15 @@ internal static partial class JsonColdStoreEntityNames
     internal static string WithoutAssemblyParts(string typeName) => AssemblyParts().Replace(typeName, "");
 
     /// <summary>The stored name of each entity type of the model, for one look at the store.</summary>
-    internal static Func<IEntityType, string> For(DbContext context, IModel model)
+    internal static Func<IEntityType, string> For(DbContext context)
     {
-        // Two types of the model that differ in the assembly parts only keep their full names.
-        var shared = model.GetEntityTypes()
-            .Select(FullName)
-            .Distinct(StringComparer.Ordinal)
-            .GroupBy(WithoutAssemblyParts, StringComparer.Ordinal)
-            .Where(group => group.Count() > 1)
-            .Select(group => group.Key)
-            .ToHashSet(StringComparer.Ordinal);
+        // EF names a type without its assembly parts, so a model doesn't hold two types that differ in those only.
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         return entityType =>
         {
             var full = FullName(entityType);
             var plain = WithoutAssemblyParts(full);
-            if (plain == full || shared.Contains(plain))
+            if (plain == full)
                 return full;
 
             if (!names.TryGetValue(full, out var name))
