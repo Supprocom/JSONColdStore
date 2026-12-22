@@ -406,6 +406,21 @@ public sealed class JsonColdStoreAddedKeyTests
         return (source, added);
     }
 
+    [Fact]
+    public async Task AFileWithTheLongestNameIsEncryptedToo()
+    {
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
+        await AddAsync(store, withKey: false, 1);
+        var name = new string('a', JsonColdStoreNameEncoder.MaxFileNameLength - ".jcs".Length) + ".jcs";
+        var path = Path.Combine(store.Directory, "_quarantine", "records", name);
+        Write(store, Path.Combine("_quarantine", "records", name), "{\"Name\":\"MARKER-long\"}");
+
+        await AddAsync(store, withKey: true, 4);
+
+        Assert.True(File.Exists(path));
+        Assert.Empty(FilesHoldingTheMarker(store));
+    }
+
     private static Task WritePendingAsync(Store store, JsonColdStoreWriteManifest manifest) =>
         JsonColdStoreAtomicFileWriter.WriteAsync(
             store.Directory,
