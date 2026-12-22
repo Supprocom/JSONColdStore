@@ -93,7 +93,7 @@ internal static class JsonColdStoreComplexValues
                 continue;
 
             var value = FromJson(complexProperty, json, entityName, complexProperty.Name);
-            if (value is null && complexProperty.ClrType.IsValueType)
+            if (value is null && !HoldsNull(complexProperty.ClrType))
                 continue;
 
             SetMember(complexProperty, entity, value);
@@ -210,7 +210,7 @@ internal static class JsonColdStoreComplexValues
                 continue;
 
             var nestedValue = FromJson(nested, inner, entityName, path + "." + nested.Name);
-            if (nestedValue is null && nested.ClrType.IsValueType)
+            if (nestedValue is null && !HoldsNull(nested.ClrType))
                 continue;
 
             SetMember(nested, instance, nestedValue);
@@ -218,6 +218,8 @@ internal static class JsonColdStoreComplexValues
 
         return instance;
     }
+
+    private static bool HoldsNull(Type type) => !type.IsValueType || Nullable.GetUnderlyingType(type) is not null;
 
     private static MemberInfo GetMember(IPropertyBase property) =>
         property.GetMemberInfo(forMaterialization: false, forSet: false);

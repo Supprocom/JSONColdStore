@@ -332,3 +332,43 @@ public sealed class JsonColdStoreTwoMemberFilterTests
         public List<int> Values { get; set; } = [];
     }
 }
+
+// A stored null of a complex property stays null, also for a nullable struct that the class gives a value.
+public sealed class JsonColdStoreNullStructTests
+{
+    [Fact]
+    public void AStoredNullStaysNull()
+    {
+        var directory = QueryFaultContext.NewDirectory();
+        using (var seed = new PricedContext(directory))
+        {
+            seed.Add(new Priced { Id = 1, Price = null });
+            seed.SaveChanges();
+        }
+
+        using var db = new PricedContext(directory);
+
+        Assert.Null(db.Set<Priced>().Single().Price);
+    }
+
+    private sealed class PricedContext(string path) : QueryFaultContext(path)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Priced>().Property(priced => priced.Id).ValueGeneratedNever();
+            modelBuilder.Entity<Priced>().ComplexProperty(priced => priced.Price);
+        }
+    }
+
+    private sealed class Priced
+    {
+        public int Id { get; set; }
+
+        public Price? Price { get; set; } = new Price { Amount = 5 };
+    }
+
+    private struct Price
+    {
+        public int Amount { get; set; }
+    }
+}
