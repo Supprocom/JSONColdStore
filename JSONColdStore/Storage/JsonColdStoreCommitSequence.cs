@@ -31,15 +31,18 @@ internal static class JsonColdStoreCommitSequence
         var stopwatch = Stopwatch.StartNew();
         while (true)
         {
-            // A counter that can't be looked at throws here, naming the file; it is never read as "no commits yet".
-            if (!JsonColdStoreFileSystem.FileExists(path))
-                return 0;
-
-            JsonColdStoreFileGuard.ThrowIfReparsePoint(
-                path,
-                "The JSONColdStore commit counter cannot be a reparse point.");
+            // The counter is replaced by rename at every commit, and on Windows a look during the swap can fail with
+            // "access denied" or a sharing violation. The look, the link check and the read are repeated together, for as
+            // long as a writer may be waited for; then the error is thrown with its path. It is never read as "no commits yet".
+            // A real link is thrown at once.
             try
             {
+                if (!JsonColdStoreFileSystem.FileExists(path))
+                    return 0;
+
+                JsonColdStoreFileGuard.ThrowIfReparsePoint(
+                    path,
+                    "The JSONColdStore commit counter cannot be a reparse point.");
                 var counter = JsonSerializer.Deserialize<JsonColdStoreCommitCounter>(
                     JsonColdStoreFileReader.ReadAllBytesShared(path),
                     CounterJsonOptions);
@@ -49,11 +52,14 @@ internal static class JsonColdStoreCommitSequence
             {
                 return 0;
             }
-            catch (IOException) when (stopwatch.Elapsed < options.WriterLockTimeout)
+            catch (JsonColdStoreUnsafePathException exception) when (exception.InnerException is null)
             {
-                // The counter is replaced by rename; a read that lands in the swap is repeated, for as long as
-                // a writer may be waited for. A read that keeps failing is an error naming the file, not a wait forever.
-                Thread.Sleep(1);
+                throw;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                && stopwatch.Elapsed < options.WriterLockTimeout)
+            {
+                Thread.Sleep(5);
             }
         }
     }

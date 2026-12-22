@@ -322,6 +322,64 @@ public sealed class JsonColdStoreCantLookTests
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(20), $"took {stopwatch.Elapsed}");
     }
 
+    [Fact]
+    public async Task ACounterThatCantBeLookedAtFor200MsAndThenCanGivesTheRightAnswer()
+    {
+        if (!CanChmod())
+            return;
+
+        var root = NewParent();
+        var options = new JsonColdStoreOptionsBuilder(root).UseFsyncOnWrite(false).Build() with
+        {
+            WriterLockTimeout = TimeSpan.FromSeconds(10),
+        };
+        var directory = Path.Combine(root, "_transactions");
+        Directory.CreateDirectory(directory);
+        await File.WriteAllTextAsync(Path.Combine(directory, "commits.json"), "{\"commits\":7}");
+        File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        var restore = Task.Run(async () =>
+        {
+            await Task.Delay(200);
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        });
+        var stopwatch = Stopwatch.StartNew();
+
+        var count = JsonColdStoreCommitSequence.ReadCount(options);
+        await restore;
+
+        Assert.Equal(7, count);
+        Assert.True(stopwatch.Elapsed >= TimeSpan.FromMilliseconds(150), $"answered after {stopwatch.Elapsed}");
+    }
+
+    [Fact]
+    public void ACounterThatNeverCanBeLookedAtIsAnErrorWithItsPathAfterTheTimeout()
+    {
+        if (!CanChmod())
+            return;
+
+        var root = NewParent();
+        var options = new JsonColdStoreOptionsBuilder(root).UseFsyncOnWrite(false).Build() with
+        {
+            WriterLockTimeout = TimeSpan.FromSeconds(1),
+        };
+        var directory = Path.Combine(root, "_transactions");
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(Path.Combine(directory, "commits.json"), "{\"commits\":7}");
+        File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        try
+        {
+            var stopwatch = Stopwatch.StartNew();
+            var error = Assert.ThrowsAny<Exception>(() => JsonColdStoreCommitSequence.ReadCount(options));
+
+            Assert.True(stopwatch.Elapsed >= TimeSpan.FromMilliseconds(900), $"threw after {stopwatch.Elapsed}");
+            Assert.Contains("commits.json", error.ToString(), StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
     private static string Expected(string operation) => operation switch
     {
         "query" => "4 rows",
