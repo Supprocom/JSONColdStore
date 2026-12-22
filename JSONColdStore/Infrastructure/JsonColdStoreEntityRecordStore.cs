@@ -574,6 +574,63 @@ internal sealed class JsonColdStoreEntityRecordStore
         return records;
     }
 
+    /// <summary>
+    /// Two records of the old layout with one key become one record when they are brought over. Where they hold
+    /// the same content nothing is lost; otherwise this stops before anything is written.
+    /// </summary>
+    internal static async Task ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(
+        JsonColdStoreLegacyRecordStore legacyRecords,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        string databaseDirectory,
+        CancellationToken cancellationToken)
+    {
+        foreach (var descriptor in modelDescriptor.Entities)
+        {
+            var records = new Dictionary<string, (string Where, byte[] Json)>(StringComparer.Ordinal);
+
+            void Take(string recordId, byte[] json, string where)
+            {
+                if (records.TryAdd(recordId, (where, json)) || SameContent(records[recordId].Json, json))
+                    return;
+
+                throw new InvalidDataException(
+                    $"Two records of '{descriptor.EntityName}' in the old folder layout hold one key and differ: "
+                    + $"{records[recordId].Where} and {where}. Decide which one is right, take the other one out, "
+                    + "then call Database.EnsureCreated() again. Nothing was changed.");
+            }
+
+            if (descriptor.IsSharedType)
+            {
+                var row = 0;
+                await foreach (var legacyRow in legacyRecords.ReadAllSharedRowsAsync(descriptor, cancellationToken))
+                {
+                    row++;
+                    Take(legacyRow.RecordId, legacyRow.Source, $"row {row} of '{descriptor.EntityName}/_rows.json'");
+                }
+
+                continue;
+            }
+
+            await foreach (var legacyRecord in legacyRecords.ReadAllRecordsAsync(descriptor, cancellationToken))
+            {
+                var entity = DeserializeEntity(legacyRecord.Payload, descriptor)
+                    ?? throw new InvalidDataException(
+                        $"The legacy JSONColdStore record for '{descriptor.EntityName}' deserialized to null.");
+                Take(
+                    descriptor.CreateRecordIdFromEntity(entity),
+                    legacyRecord.Payload,
+                    $"'{Path.GetRelativePath(databaseDirectory, legacyRecord.FilePath ?? legacyRecord.RecordId)}'");
+            }
+        }
+    }
+
+    private static bool SameContent(byte[] first, byte[] second)
+    {
+        using var one = JsonDocument.Parse(first);
+        using var other = JsonDocument.Parse(second);
+        return JsonElement.DeepEquals(one.RootElement, other.RootElement);
+    }
+
     internal async Task<int> ImportLegacyRecordsAsync(
         CancellationToken cancellationToken = default)
     {
