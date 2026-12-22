@@ -195,6 +195,26 @@ public sealed class JsonColdStoreInheritanceTests
         Assert.Contains("'rex'", invalid.Message + "'rex'");
     }
 
+    [Theory, MemberData(nameof(Modes))]
+    public void ADerivedTypeWithAPrivateSetterAndOneWithAConstructorAreReadThroughTheBaseType(bool encrypted)
+    {
+        var directory = NewDirectory();
+        using (var seed = Open(directory, encrypted))
+        {
+            seed.Database.EnsureCreated();
+            seed.AddRange(new Fox("f", "foxy", "hill"), new Wolf { Id = "w", Name = "grey" }.InPack("north"), new Dog { Id = "d", Name = "rex" });
+            seed.SaveChanges();
+        }
+
+        using var context = Open(directory, encrypted);
+        var all = context.Animals.OrderBy(a => a.Id).ToList();
+        Assert.Equal(["d:Dog", "f:Fox", "w:Wolf"], all.Select(Describe).ToArray());
+        Assert.Equal("hill", ((Fox)all[1]).Den);
+        Assert.Equal("north", ((Wolf)all[2]).Pack);
+        Assert.Equal("north", ((Wolf)context.Set<Dog>().Single(d => d.Id == "w")).Pack);
+        Assert.Equal("hill", ((Fox)context.Animals.Find("f")!).Den);
+    }
+
     // Writes under the type's own folder without the checks a save makes: what a store of 0.2.0 may hold.
     private static async Task WriteDirectAsync(ZooContext context, string directory, bool encrypted, object entity)
     {
@@ -204,7 +224,7 @@ public sealed class JsonColdStoreInheritanceTests
 
         var options = builder.Build();
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
-        var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context.Model));
+        var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context));
         await store.WriteEntityAsync(entity, entity.GetType());
     }
 
@@ -264,6 +284,29 @@ public sealed class JsonColdStoreInheritanceTests
         public string Toy { get; set; } = "";
     }
 
+    public class Fox : Animal
+    {
+        public Fox(string id, string name, string den)
+        {
+            Id = id;
+            Name = name;
+            Den = den;
+        }
+
+        public string Den { get; private set; }
+    }
+
+    public class Wolf : Dog
+    {
+        public string Pack { get; private set; } = "";
+
+        public Wolf InPack(string pack)
+        {
+            Pack = pack;
+            return this;
+        }
+    }
+
     public class Owner
     {
         public string Id { get; set; } = "";
@@ -312,7 +355,7 @@ public sealed class JsonColdStoreInheritanceTests
             {
                 x.HasKey(y => y.Id);
                 x.HasIndex(y => y.Name).IsUnique();
-                x.HasDiscriminator<string>("Kind").HasValue<Animal>("ANY").HasValue<Dog>("DOG").HasValue<Cat>("CAT").HasValue<Puppy>("PUP");
+                x.HasDiscriminator<string>("Kind").HasValue<Animal>("ANY").HasValue<Dog>("DOG").HasValue<Cat>("CAT").HasValue<Puppy>("PUP").HasValue<Fox>("FOX").HasValue<Wolf>("WOLF");
             });
             modelBuilder.Entity<Owner>().HasOne(o => o.Pet).WithMany().HasForeignKey(o => o.PetId);
         }

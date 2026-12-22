@@ -60,7 +60,8 @@ internal static class JsonColdStoreRecoveryLog
             SaveNotFinished,
             "The save counted, but its files can't be put in place yet: {Detail} The next access to the store finishes it.",
             session.Options.DatabaseDirectory,
-            unfinished.Message);
+            unfinished.Message,
+            afterCommit: true);
     }
 
     internal static void ReportUnfinished(JsonColdStoreDatabaseSession session, IInfrastructure<IServiceProvider> services) =>
