@@ -238,6 +238,13 @@ public sealed class JsonColdStoreMissingStagedFileTests
         Assert.Contains("can't be restored", error.Message, StringComparison.Ordinal);
         AssertSetAside(root, entry);
 
+        // The note beside the manifest is not a second save: the diagnostics count one.
+        await using (var context = NewContext(root, encrypted))
+        {
+            var diagnostics = await context.Database.GetJsonColdStoreDiagnosticsAsync();
+            Assert.Equal(1, diagnostics.FailedManifestCount);
+        }
+
         // The next process opens, and Verify says that a save is only partly in the store.
         await using (var context = NewContext(root, encrypted))
         {
@@ -267,7 +274,7 @@ public sealed class JsonColdStoreMissingStagedFileTests
 
         Assert.False(Directory.Exists(Path.Combine(root, "_transactions", "failed", entry.JournalId.ToString("N"))));
         Assert.True(Directory.Exists(Path.Combine(root, "_transactions", "handled", entry.JournalId.ToString("N"))));
-        Assert.True(File.Exists(Path.Combine(root, "_transactions", "handled", entry.JournalId.ToString("N") + ".note.json")));
+        Assert.True(File.Exists(Path.Combine(root, "_transactions", "handled", entry.JournalId.ToString("N") + ".note")));
         Assert.Empty(Directory.GetFiles(Path.Combine(root, "_transactions", "failed")));
     }
 
@@ -330,7 +337,7 @@ public sealed class JsonColdStoreMissingStagedFileTests
         ApplyStep(root, entry, 1);
         File.Delete(StagedFile(root, entry, step: 3));
         await Assert.ThrowsAsync<InvalidDataException>(() => OpenAsync(options));
-        var note = Path.Combine(root, "_transactions", "failed", entry.JournalId.ToString("N") + ".note.json");
+        var note = Path.Combine(root, "_transactions", "failed", entry.JournalId.ToString("N") + ".note");
         var bytes = await File.ReadAllBytesAsync(note);
         await File.WriteAllBytesAsync(note, bytes[..(bytes.Length / 2)]);
 
@@ -359,7 +366,7 @@ public sealed class JsonColdStoreMissingStagedFileTests
         var failed = Path.Combine(root, "_transactions", "failed");
         File.Move(Path.Combine(failed, id + ".json"), Path.Combine(root, "_transactions", "pending", id + ".json"));
         Directory.Move(Path.Combine(failed, id), Path.Combine(root, "_transactions", "staged", id));
-        Assert.True(File.Exists(Path.Combine(failed, id + ".note.json")));
+        Assert.True(File.Exists(Path.Combine(failed, id + ".note")));
 
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => OpenAsync(options));
 

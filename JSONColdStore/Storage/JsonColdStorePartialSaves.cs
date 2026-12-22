@@ -5,7 +5,7 @@ namespace JSONColdStore.Storage;
 /// <summary>
 /// A save that counted, was applied in part, and then lost the content of a later step is set aside in
 /// <c>_transactions/failed/</c> (its manifest <c>&lt;id&gt;.json</c> and its staged files in <c>&lt;id&gt;/</c>). The store holds some of its
-/// records new and some old. The note <c>&lt;id&gt;.note.json</c> is written BEFORE the save is set aside, with the atomic writer: a kill in
+/// records new and some old. The note <c>&lt;id&gt;.note</c> is written BEFORE the save is set aside, with the atomic writer: a kill in
 /// between leaves the manifest pending, so the next start sets it aside again and writes the note again. A note that can't be read
 /// counts as "partly in place" too (its name is the id), never as an error of its own. As long as a note lies in failed/, Verify
 /// fails and names the save, and every start of a writer warns. A Repair rebuilds the indexes over what is there and moves the save
@@ -13,7 +13,7 @@ namespace JSONColdStore.Storage;
 /// </summary>
 internal static class JsonColdStorePartialSaves
 {
-    internal const string NoteSuffix = ".note.json";
+    internal const string NoteSuffix = ".note";
 
     private static readonly JsonSerializerOptions NoteJsonOptions = new()
     {
