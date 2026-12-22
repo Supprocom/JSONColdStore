@@ -109,7 +109,9 @@ public sealed class JsonColdStoreTemporaryNameTests
         public DbSet<Attachment> Attachments => Set<Attachment>();
 
         protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
-            optionsBuilder.UseJsonColdStoreDatabase(directory, builder => builder.UseFsyncOnWrite(false));
+            optionsBuilder.UseJsonColdStoreDatabase(directory, builder => builder
+                .UseFsyncOnWrite(false)
+                .UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
     }
 
     private sealed class Attachment

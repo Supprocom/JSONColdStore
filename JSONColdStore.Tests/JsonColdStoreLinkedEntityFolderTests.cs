@@ -130,7 +130,9 @@ public sealed class JsonColdStoreLinkedEntityFolderTests
         public DbSet<Other> Others => Set<Other>();
 
         protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
-            optionsBuilder.UseJsonColdStoreDatabase(directory, builder => builder.UseFsyncOnWrite(false));
+            optionsBuilder.UseJsonColdStoreDatabase(directory, builder => builder
+                .UseFsyncOnWrite(false)
+                .UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
