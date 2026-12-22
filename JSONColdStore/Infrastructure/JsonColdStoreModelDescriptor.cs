@@ -13,18 +13,18 @@ namespace JSONColdStore.Infrastructure;
 
 internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreEntityDescriptor> Entities)
 {
-    internal static JsonColdStoreModelDescriptor Create(IModel model) => Create(model, context: null);
-
-    // With a context the entities are read the way EF reads them (constructor binding, private and init
-    // setters, backing fields): the instance comes from EF, the JSON only carries the property values.
+    // The entities are read the way EF reads them (constructor binding, private and init setters, backing
+    // fields): the instance comes from EF, the JSON only carries the property values. That is the one route.
     internal static JsonColdStoreModelDescriptor Create(DbContext context) =>
-        Create(context.Model, context);
+        Create(context, context.Model);
 
-    private static JsonColdStoreModelDescriptor Create(IModel model, DbContext? context)
+    // The model is the context's own; a test may give a model made by hand, which has no provider conventions.
+    internal static JsonColdStoreModelDescriptor Create(DbContext context, IModel model)
     {
+        ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(model);
 
-        var materializer = context?.GetService<IStructuralTypeMaterializerSource>();
+        var materializer = context.GetService<IStructuralTypeMaterializerSource>();
         var entities = model.GetEntityTypes()
             .OrderBy(entityType => entityType.Name, StringComparer.Ordinal)
             .Select(entityType => CreateEntityDescriptor(entityType) with
@@ -263,10 +263,12 @@ internal sealed record JsonColdStoreEntityDescriptor(
                 $"The entity instance is not assignable to '{ClrType.FullName ?? ClrType.Name}'.");
         }
 
-        return Properties.ToDictionary(
+        var payload = Properties.ToDictionary(
             property => property.Name,
             property => property.GetValue(entity, updateEntry),
             StringComparer.Ordinal);
+        JsonColdStoreValueRoundTrip.ThrowIfLost(this, payload, updateEntry);
+        return payload;
     }
 
     internal JsonColdStoreIndexDescriptor FindSinglePropertyIndex(string propertyName)

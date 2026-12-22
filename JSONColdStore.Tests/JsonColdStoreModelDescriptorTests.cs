@@ -20,7 +20,7 @@ public sealed class JsonColdStoreModelDescriptorTests
             });
         });
 
-        var descriptor = JsonColdStoreModelDescriptor.Create(model);
+        var descriptor = JsonColdStoreTestModels.Descriptor(model);
         var entity = descriptor.FindEntity(typeof(ConsumerEvent));
 
         Assert.Equal(typeof(ConsumerEvent).FullName, entity.EntityName);
@@ -43,7 +43,7 @@ public sealed class JsonColdStoreModelDescriptorTests
         });
 
         var exception = Assert.Throws<NotSupportedException>(
-            () => JsonColdStoreModelDescriptor.Create(model));
+            () => JsonColdStoreTestModels.Descriptor(model));
 
         Assert.Contains("must define a primary key", exception.Message);
     }
@@ -57,7 +57,7 @@ public sealed class JsonColdStoreModelDescriptorTests
                 .HasKey(value => new { value.PartitionId, value.Id });
         });
 
-        var descriptor = JsonColdStoreModelDescriptor.Create(model);
+        var descriptor = JsonColdStoreTestModels.Descriptor(model);
         var entity = descriptor.FindEntity(typeof(CompositeKeyEvent));
 
         Assert.Equal(["PartitionId", "Id"], entity.Key.PropertyNames);
@@ -88,7 +88,7 @@ public sealed class JsonColdStoreModelDescriptorTests
                 });
         });
 
-        var descriptor = JsonColdStoreModelDescriptor.Create(model);
+        var descriptor = JsonColdStoreTestModels.Descriptor(model);
 
         Assert.Contains(descriptor.Entities, entity => entity.ClrType == typeof(SharedPost));
         Assert.Contains(descriptor.Entities, entity => entity.ClrType == typeof(SharedTag));
@@ -111,7 +111,7 @@ public sealed class JsonColdStoreModelDescriptorTests
     [Fact]
     public void FindSinglePropertyIndexRejectsUndeclaredIndex()
     {
-        var descriptor = JsonColdStoreModelDescriptor.Create(CreateModel(modelBuilder =>
+        var descriptor = JsonColdStoreTestModels.Descriptor(CreateModel(modelBuilder =>
         {
             modelBuilder.Entity<ConsumerEvent>(entity =>
             {

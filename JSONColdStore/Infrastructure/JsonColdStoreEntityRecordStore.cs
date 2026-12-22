@@ -1777,7 +1777,10 @@ internal sealed class JsonColdStoreEntityRecordStore
     {
         using var document = JsonDocument.Parse(payload);
         if (document.RootElement.ValueKind != JsonValueKind.Object)
-            return JsonSerializer.Deserialize(payload, descriptor.ClrType, EntityReadJsonOptions);
+        {
+            throw new InvalidDataException(
+                $"The JSONColdStore record for '{descriptor.EntityName}' must be a JSON object.");
+        }
 
         return BuildMappedEntity(document.RootElement, descriptor);
     }
@@ -1800,6 +1803,14 @@ internal sealed class JsonColdStoreEntityRecordStore
             {
                 values[index] = ConvertJsonValue(json, property.ClrType, descriptor.EntityName, property.Name);
                 present[index] = true;
+                if (!property.IsShadowProperty())
+                {
+                    JsonColdStoreValueRoundTrip.ThrowIfNotTheFile(
+                        descriptor,
+                        descriptor.FindProperty(property.Name),
+                        json,
+                        values[index]);
+                }
             }
             else if (property.ClrType.IsValueType && Nullable.GetUnderlyingType(property.ClrType) is null)
             {
@@ -1836,36 +1847,18 @@ internal sealed class JsonColdStoreEntityRecordStore
         JsonElement root,
         JsonColdStoreEntityDescriptor descriptor)
     {
-        if (descriptor.Materializer is not null && descriptor.EntityType is not null && descriptor.Context is not null)
+        if (descriptor.Materializer is null || descriptor.EntityType is null || descriptor.Context is null)
         {
-            var built = BuildEntityThroughEf(root, descriptor);
-            if (built is not null)
-                CaptureShadowPropertyValues(root, descriptor, built);
-
-            return built;
+            throw new InvalidOperationException(
+                $"The JSONColdStore entity '{descriptor.EntityName}' cannot be read: its descriptor was made without a context, "
+                + "and EF makes the instance.");
         }
 
-        var filtered = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(filtered))
-        {
-            writer.WriteStartObject();
-            foreach (var property in descriptor.Properties)
-            {
-                if (!TryGetJsonProperty(root, property.Name, out var value))
-                    continue;
+        var built = BuildEntityThroughEf(root, descriptor);
+        if (built is not null)
+            CaptureShadowPropertyValues(root, descriptor, built);
 
-                writer.WritePropertyName(property.Name);
-                value.WriteTo(writer);
-            }
-
-            writer.WriteEndObject();
-        }
-
-        var entity = JsonSerializer.Deserialize(filtered.WrittenSpan, descriptor.ClrType, EntityReadJsonOptions);
-        if (entity is not null)
-            CaptureShadowPropertyValues(root, descriptor, entity);
-
-        return entity;
+        return built;
     }
 
     private static void CaptureShadowPropertyValues(
@@ -1906,7 +1899,7 @@ internal sealed class JsonColdStoreEntityRecordStore
         return false;
     }
 
-    private static object? ConvertJsonValue(
+    internal static object? ConvertJsonValue(
         JsonElement value,
         Type propertyType,
         string entityName,
