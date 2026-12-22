@@ -81,7 +81,7 @@ internal static class JsonColdStoreOldIndexes
 
         if (report.Unreadable.Count > 0)
         {
-            detail += " Records that could not be read and are not in any index: "
+            detail += " Records that could not be read (an index holds such a record only under the values its old index file had it under): "
                 + string.Join("; ", report.Unreadable.Items) + ".";
         }
 

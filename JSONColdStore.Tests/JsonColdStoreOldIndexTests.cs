@@ -292,9 +292,10 @@ public sealed class JsonColdStoreOldIndexTests
     }
 
     [Fact]
-    public async Task ADamagedRecordIsLeftOutOfTheIndexAndNamedAndTheStoreStillOpens()
+    public async Task ADamagedRecordThatTheOldIndexDoesNotNameIsLeftOutAndNamedAndTheStoreStillOpens()
     {
         var directory = await OldStoreAsync(dropIndexEntry: false);
+        await new JsonColdStoreIndexStore(Options(directory), false).RemoveAsync(EntityName(typeof(Item)), "Tag", "i4");
         var record = Path.Combine(
             directory,
             "entities",
@@ -316,7 +317,7 @@ public sealed class JsonColdStoreOldIndexTests
     [InlineData("{\"Id\":\"i4\",\"Tag\":{\"a\":1}}")]
     [InlineData("{\"Id\":\"other\",\"Tag\":\"t\"}")]
     [InlineData("[1,2,3]")]
-    public async Task ARecordThatCannotBecomeAnEntityIsLeftOutAndNamedWhateverIsWrongWithIt(string content)
+    public async Task ARecordThatCannotBecomeAnEntityKeepsItsOldEntryAndIsNamedWhateverIsWrongWithIt(string content)
     {
         var directory = await OldStoreAsync(dropIndexEntry: false);
         var record = Path.Combine(
@@ -330,7 +331,7 @@ public sealed class JsonColdStoreOldIndexTests
 
         await SaveOneAsync(directory, log: log);
 
-        Assert.Equal("i0,i1,i2,i3,i5,i9", string.Join(",", await TagIndexAsync(directory)));
+        Assert.Equal(Six + ",i9", string.Join(",", await TagIndexAsync(directory)));
         Assert.Contains(log, line => line.Contains("i4.json", StringComparison.Ordinal));
         Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
     }
@@ -393,6 +394,52 @@ public sealed class JsonColdStoreOldIndexTests
         await using var read = new Db(directory);
         var found = await read.Database.ReadJsonColdStoreIndexAsync<Fragile>("Name", "n");
         Assert.Equal("f0,f1,f2,f9", string.Join(",", found.Select(item => item.Id).Order(StringComparer.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFilterOnADamagedRecordsValueStillSaysSoAndOtherValuesGiveTheirRows(bool encrypted)
+    {
+        using var key = encrypted ? NewKey() : null;
+        var directory = await OldStoreAsync("0.1.3", key, dropIndexEntry: false);
+        // The old index has i4 under another value than the other items.
+        await new JsonColdStoreIndexStore(Options(directory, key), encrypted)
+            .UpsertAsync(EntityName(typeof(Item)), "Tag", "x", "i4");
+        var record = Path.Combine(
+            directory,
+            "entities",
+            JsonColdStoreNameEncoder.EncodePathSegment(EntityName(typeof(Item))),
+            "records",
+            "i4.json");
+        var bytes = await File.ReadAllBytesAsync(record);
+        bytes[^1] ^= 0xFF;
+        await File.WriteAllBytesAsync(record, bytes);
+
+        await SaveOneAsync(directory, key);
+
+        Assert.NotNull((await MetadataAsync(directory, key)).IndexesRebuiltAt);
+        await using var db = new Db(directory, key);
+        await Assert.ThrowsAnyAsync<Exception>(() => db.Items.Where(item => item.Tag == "x").AsNoTracking().ToListAsync());
+        var found = await db.Items.Where(item => item.Tag == "t").AsNoTracking().ToListAsync();
+        Assert.Equal("i0,i1,i2,i3,i5", string.Join(",", found.Select(item => item.Id).Order(StringComparer.Ordinal)));
+        Assert.Equal("i9", Assert.Single(await db.Items.Where(item => item.Tag == "other").AsNoTracking().ToListAsync()).Id);
+    }
+
+    [Fact]
+    public async Task ADamagedFileOfTheOldLayoutDoesNotKeepTheStoreFromOpening()
+    {
+        var directory = await OldStoreAsync();
+        var legacy = Path.Combine(directory, nameof(Item));
+        Directory.CreateDirectory(legacy);
+        await File.WriteAllTextAsync(Path.Combine(legacy, "i8.json"), "{ broken");
+        var log = new List<string>();
+
+        await SaveOneAsync(directory, log: log);
+
+        Assert.NotNull((await MetadataAsync(directory)).IndexesRebuiltAt);
+        Assert.Equal(Six + ",i9", string.Join(",", await TagIndexAsync(directory)));
+        Assert.Contains(log, line => line.Contains("i8.json", StringComparison.Ordinal));
     }
 
     private sealed class ItemOnlyDb(string directory) : DbContext

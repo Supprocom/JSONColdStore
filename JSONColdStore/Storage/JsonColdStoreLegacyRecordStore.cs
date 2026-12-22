@@ -98,8 +98,18 @@ internal sealed class JsonColdStoreLegacyRecordStore
         return Decode(bytes);
     }
 
-    internal async IAsyncEnumerable<JsonColdStoreLegacyRecord> ReadAllRecordsAsync(
+    internal IAsyncEnumerable<JsonColdStoreLegacyRecord> ReadAllRecordsAsync(
         JsonColdStoreEntityDescriptor descriptor,
+        CancellationToken cancellationToken = default) =>
+        ReadAllRecordsSkippingUnreadableAsync(descriptor, onUnreadable: null, cancellationToken);
+
+    /// <summary>
+    /// With <paramref name="onUnreadable"/> a record file that can't be read or decoded is passed to it and
+    /// skipped. The one document of a shared type has no single records to skip and stays an error.
+    /// </summary>
+    internal async IAsyncEnumerable<JsonColdStoreLegacyRecord> ReadAllRecordsSkippingUnreadableAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        Action<string, Exception>? onUnreadable,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
@@ -132,10 +142,19 @@ internal sealed class JsonColdStoreLegacyRecordStore
                 continue;
             }
 
-            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken);
-            yield return new JsonColdStoreLegacyRecord(
-                recordId,
-                Decode(bytes));
+            JsonColdStoreLegacyRecord record;
+            try
+            {
+                var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken);
+                record = new JsonColdStoreLegacyRecord(recordId, Decode(bytes));
+            }
+            catch (Exception exception) when (onUnreadable is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
+            {
+                onUnreadable(file, exception);
+                continue;
+            }
+
+            yield return record;
         }
     }
 

@@ -633,13 +633,26 @@ internal sealed class JsonColdStoreEntityRecordStore
         var records = 0;
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
 
-        // With a report a record that can't be read or decoded is listed and left out, so a damaged
-        // file never keeps the store from opening; without one the first such file is an error.
+        // With a report a record that can't be read or decoded is listed and doesn't keep the store from
+        // opening; without one the first such file is an error. Its values are unknown, so its ids are kept
+        // to take over what the old index files say about it.
+        var unreadableIds = new HashSet<string>(StringComparer.Ordinal);
         var currentRecords = report is null
             ? _session.Records.ReadAllNamedRecordsAsync(descriptor.EntityName, cancellationToken)
             : _session.Records.ReadAllNamedRecordsSkippingUnreadableAsync(
                 descriptor.EntityName,
-                report.Unreadable.Add,
+                (path, exception) =>
+                {
+                    report.Unreadable.Add(path, exception);
+                    try
+                    {
+                        unreadableIds.Add(JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(path)));
+                    }
+                    catch (InvalidDataException)
+                    {
+                        // A file name that is no record name: no index can name it.
+                    }
+                },
                 cancellationToken);
         await foreach (var record in currentRecords)
         {
@@ -653,6 +666,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             catch (Exception exception) when (report is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
             {
                 report.Unreadable.Add(record.RecordId, exception);
+                unreadableIds.Add(record.RecordId);
                 continue;
             }
 
@@ -664,8 +678,10 @@ internal sealed class JsonColdStoreEntityRecordStore
             AddEntityToIndexBuckets(bucketsByIndex, entity, recordId);
         }
 
-        await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsAsync(
+        // Every query reads all legacy files, so a damaged one stays an error there without any index entry.
+        await foreach (var legacyRecord in _session.LegacyRecords.ReadAllRecordsSkippingUnreadableAsync(
             descriptor,
+            report is null ? null : report.Unreadable.Add,
             cancellationToken))
         {
             if (!seenRecordIds.Add(legacyRecord.RecordId))
@@ -705,6 +721,9 @@ internal sealed class JsonColdStoreEntityRecordStore
                     report.Duplicates.Add($"{descriptor.EntityName}.{index.StorageName}: records {string.Join(", ", ids.Order(StringComparer.Ordinal))} hold the same value");
             }
 
+            if (unreadableIds.Count > 0)
+                await TakeOverOldEntriesAsync(target ?? _indexStore, descriptor.EntityName, index, unreadableIds, buckets, cancellationToken);
+
             await (target ?? _indexStore).ReplaceAsync(
                 descriptor.EntityName,
                 index.StorageName,
@@ -716,6 +735,39 @@ internal sealed class JsonColdStoreEntityRecordStore
         }
 
         return records;
+    }
+
+    // A record that can't be read stays in the new index under every value the old index file has it under. A
+    // filter on such a value then still reads the record and says that it is damaged, instead of finding nothing.
+    private static async Task TakeOverOldEntriesAsync(
+        JsonColdStoreIndexStore indexStore,
+        string entityName,
+        JsonColdStoreIndexDescriptor index,
+        HashSet<string> unreadableIds,
+        Dictionary<string, List<string>> buckets,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyDictionary<string, IReadOnlyList<string>> old;
+        try
+        {
+            old = await indexStore.ReadBucketsAsync(entityName, index.StorageName, cancellationToken);
+        }
+        catch (Exception exception) when (JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
+        {
+            // The old index file is damaged too: there is nothing to take over.
+            return;
+        }
+
+        foreach (var (indexKey, oldIds) in old)
+        {
+            foreach (var recordId in oldIds.Where(unreadableIds.Contains))
+            {
+                if (!buckets.TryGetValue(indexKey, out var recordIds))
+                    buckets[indexKey] = recordIds = [];
+                if (!recordIds.Contains(recordId, StringComparer.Ordinal))
+                    recordIds.Add(recordId);
+            }
+        }
     }
 
     internal async Task<int> ImportLegacyRecordsAsync(
