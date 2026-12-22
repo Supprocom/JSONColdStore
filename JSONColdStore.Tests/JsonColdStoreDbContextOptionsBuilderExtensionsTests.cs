@@ -2213,7 +2213,8 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
 
         using (var context = new UniqueWritableDbContext(builder.Options))
         {
-            context.Entities.Add(new WritableEntity
+            // Update, not Add: the record is stored, and an Add of a stored key is refused.
+            context.Entities.Update(new WritableEntity
             {
                 Id = id,
                 Value = "legacy-same-record",
