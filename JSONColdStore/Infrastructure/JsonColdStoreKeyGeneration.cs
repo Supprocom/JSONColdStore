@@ -1,4 +1,5 @@
 using System.Globalization;
+using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.ChangeTracking.Internal;
@@ -11,9 +12,9 @@ namespace JSONColdStore.Infrastructure;
 
 // Generated int, long and short keys (Guid keys use EF's own generator). Among them the Id of an OwnsMany item
 // without a key of its own. As with a database that numbers rows itself: an added entry has a temporary value,
-// and SaveChanges gives it its number under the writer lock, one more than the highest number stored or tracked
-// (for an owned item: of its owner). The number of a record that was removed is given again when no higher one
-// is left; not giving it again would need the highest number to be stored somewhere.
+// and SaveChanges gives it its number under the writer lock: one more than the highest number ever given to the
+// type (the root of its hierarchy), which the store keeps in its counter file. A number is not given again, also
+// not after its record was removed or after a transaction was rolled back.
 internal sealed class JsonColdStoreValueGeneratorSelector(ValueGeneratorSelectorDependencies dependencies)
     : ValueGeneratorSelector(dependencies)
 {
@@ -54,86 +55,132 @@ internal static class JsonColdStoreKeyGeneration
     }
 
     // Replaces the temporary key values of the added entries. Runs under the writer lock before anything is
-    // staged; inside a transaction the store is read as the transaction has left it.
+    // staged; inside a transaction the store is read as the transaction has left it. The counters are written at
+    // once, outside the save's journal: a save that fails or is rolled back leaves a gap.
     internal static async Task AssignAsync(
+        JsonColdStoreOptions options,
         IList<IUpdateEntry> entries,
         JsonColdStoreModelDescriptor model,
         JsonColdStoreEntityRecordStore store,
         CancellationToken cancellationToken)
     {
-        var pending = entries
-            .Where(entry => entry.EntityState == EntityState.Added && entry.EntityType.FindPrimaryKey() is not null)
+        // Removed records count too: a store without a counter yet must not lose their numbers.
+        var keyed = entries
+            .Where(entry => entry.EntityState is EntityState.Added or EntityState.Deleted
+                && entry.EntityType.FindPrimaryKey() is not null)
             .SelectMany(entry => entry.EntityType.FindPrimaryKey()!.Properties
-                .Where(property => IsGenerated(property) && entry.HasTemporaryValue(property))
-                .Select(property => (
-                    Entry: entry,
-                    Property: property,
-                    Temporary: Number(entry.GetCurrentValue(property)))))
-            // Owners before their items, whose numbers are counted per owner; then the order of adding.
+                .Where(IsGenerated)
+                .Select(property => (Entry: entry, Property: property)))
+            .ToList();
+        if (keyed.Count == 0)
+            return;
+
+        var pending = keyed
+            .Where(item => item.Entry.EntityState == EntityState.Added && item.Entry.HasTemporaryValue(item.Property))
+            .Select(item => (item.Entry, item.Property, Temporary: Number(item.Entry.GetCurrentValue(item.Property))))
+            // Owners before their items, whose keys hold the owner's; then the order of adding.
             .OrderBy(item => Depth(item.Entry.EntityType))
             .ThenBy(item => item.Temporary)
             .ToList();
-        if (pending.Count == 0)
-            return;
-
 #pragma warning disable EF1001
         var tracked = entries[0].Context.GetService<IStateManager>().Entries.ToList<IUpdateEntry>();
 #pragma warning restore EF1001
-        var comparer = new JsonColdStoreOwnedLoader.KeyValuesComparer();
-        var highest = new Dictionary<(string Type, string Property), Dictionary<object?[], long>>();
-        foreach (var (entry, property, _) in pending)
+        var counters = await JsonColdStoreCounters.ReadAsync(options, cancellationToken).ConfigureAwait(false);
+        var changed = false;
+        var listed = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (entry, property) in keyed.DistinctBy(item => CounterName(item.Entry, item.Property)))
         {
-            // Unique among the items of one owner; any other key among all types of its hierarchy.
-            var key = entry.EntityType.FindPrimaryKey()!;
-            var ownership = entry.EntityType.FindOwnership();
-            var scope = key.Properties
-                .Where(part => ownership is not null && ownership.Properties.Contains(part))
-                .ToArray();
-            var group = (
-                Type: ownership is null ? entry.EntityType.GetRootType().Name : entry.EntityType.Name,
-                property.Name);
-            if (!highest.TryGetValue(group, out var numbers))
+            var name = CounterName(entry, property);
+            // Numbers the application set itself, and those of records the context holds.
+            var held = tracked
+                .Where(other => other.EntityType.GetRootType() == entry.EntityType.GetRootType()
+                    && !other.HasTemporaryValue(property))
+                .Select(other => Number(other.GetCurrentValue(property)))
+                .Append(0L)
+                .Max();
+            if (!counters.TryGetValue(name, out var counter))
             {
-                highest[group] = numbers = new Dictionary<object?[], long>(comparer);
-                var descriptor = model.FindEntity(entry.EntityType);
-                var types = ownership is null ? model.TypesOfHierarchy(descriptor) : [descriptor];
-                var scopeNames = scope.Select(part => part.Name).ToArray();
-                foreach (var type in types)
-                {
-                    var names = type.Key.PropertyNames.ToList();
-                    var part = names.IndexOf(property.Name);
-                    var scopeParts = scopeNames.Select(name => names.IndexOf(name)).ToArray();
-                    await foreach (var texts in store.ReadKeyTextsAsync(type, cancellationToken).ConfigureAwait(false))
-                    {
-                        if (long.TryParse(texts[part], NumberStyles.Integer, CultureInfo.InvariantCulture, out var number))
-                            Raise(numbers, scopeParts.Select(index => (object?)texts[index]).ToArray(), number);
-                    }
-                }
-
-                // Numbers the application set itself, and those of records the context still holds.
-                foreach (var other in tracked)
-                {
-                    if (ownership is null
-                        ? other.EntityType.GetRootType() != entry.EntityType.GetRootType()
-                        : other.EntityType != entry.EntityType)
-                    {
-                        continue;
-                    }
-
-                    if (!other.HasTemporaryValue(property))
-                        Raise(numbers, Scope(other, scope), Number(other.GetCurrentValue(property)));
-                }
+                // No counter yet (a new type, or a store of an older version): the names of all records say.
+                var stored = await HighestStoredAsync(model, store, entry, property, cancellationToken)
+                    .ConfigureAwait(false);
+                counters[name] = (ulong)Math.Max(stored, held);
+                listed.Add(name);
+                changed = true;
             }
-
-            var scopeValues = Scope(entry, scope);
-            var next = checked((numbers.TryGetValue(scopeValues, out var last) ? last : 0) + 1);
-            numbers[scopeValues] = next;
-            entry.SetStoreGeneratedValue(
-                property,
-                Convert.ChangeType(next, Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType, CultureInfo.InvariantCulture));
+            else if ((ulong)Math.Max(held, 0) > counter)
+            {
+                counters[name] = (ulong)held;
+                changed = true;
+            }
         }
 
+        foreach (var (entry, property, _) in pending)
+        {
+            var name = CounterName(entry, property);
+            var next = checked((long)counters[name] + 1);
+            // The number is taken after all (a store that an older version wrote to since): read the names.
+            if (!listed.Contains(name)
+                && await IsTakenAsync(model, store, entry, property, next, cancellationToken).ConfigureAwait(false))
+            {
+                var stored = await HighestStoredAsync(model, store, entry, property, cancellationToken)
+                    .ConfigureAwait(false);
+                next = checked(Math.Max(next, stored) + 1);
+                listed.Add(name);
+            }
+
+            entry.SetStoreGeneratedValue(property, Value(property, next));
+            counters[name] = (ulong)next;
+            changed = true;
+        }
+
+        if (changed)
+            await JsonColdStoreCounters.WriteAsync(options, counters, cancellationToken).ConfigureAwait(false);
+
         ThrowIfATemporaryValueIsLeft(entries, pending.Select(item => item.Temporary).ToHashSet());
+    }
+
+    private static string CounterName(IUpdateEntry entry, IProperty property) =>
+        $"key:{entry.EntityType.GetRootType().Name}.{property.Name}";
+
+    private static object Value(IProperty property, long number) =>
+        Convert.ChangeType(number, Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType, CultureInfo.InvariantCulture);
+
+    private static async Task<long> HighestStoredAsync(
+        JsonColdStoreModelDescriptor model,
+        JsonColdStoreEntityRecordStore store,
+        IUpdateEntry entry,
+        IProperty property,
+        CancellationToken cancellationToken)
+    {
+        var descriptor = model.FindEntity(entry.EntityType);
+        var highest = 0L;
+        foreach (var type in model.TypesOfHierarchy(descriptor))
+        {
+            var part = type.Key.PropertyNames.ToList().IndexOf(property.Name);
+            await foreach (var texts in store.ReadKeyTextsAsync(type, cancellationToken).ConfigureAwait(false))
+            {
+                if (long.TryParse(texts[part], NumberStyles.Integer, CultureInfo.InvariantCulture, out var number))
+                    highest = Math.Max(highest, number);
+            }
+        }
+
+        return highest;
+    }
+
+    private static async Task<bool> IsTakenAsync(
+        JsonColdStoreModelDescriptor model,
+        JsonColdStoreEntityRecordStore store,
+        IUpdateEntry entry,
+        IProperty property,
+        long number,
+        CancellationToken cancellationToken)
+    {
+        var keyValues = entry.EntityType.FindPrimaryKey()!.Properties
+            .Select(part => part == property ? Value(property, number) : entry.GetCurrentValue(part))
+            .ToArray();
+        var holding = await store.TypesHoldingKeyAsync(model.FindEntity(entry.EntityType), keyValues, cancellationToken)
+            .ConfigureAwait(false);
+        return holding.Count > 0;
     }
 
     // EF writes the number on to the foreign keys that refer to it. Nothing is saved if one still has the
@@ -156,17 +203,6 @@ internal static class JsonColdStoreKeyGeneration
                 }
             }
         }
-    }
-
-    // The owner key as the text a record name has for it.
-    private static object?[] Scope(IUpdateEntry entry, IReadOnlyList<IProperty> scope) =>
-        scope.Select(part => (object?)JsonColdStoreKeyDescriptor.CreateRecordIdPart(part.Name, entry.GetCurrentValue(part)))
-            .ToArray();
-
-    private static void Raise(Dictionary<object?[], long> numbers, object?[] scope, long number)
-    {
-        if (!numbers.TryGetValue(scope, out var highest) || number > highest)
-            numbers[scope] = number;
     }
 
     private static long Number(object? value) => Convert.ToInt64(value, CultureInfo.InvariantCulture);

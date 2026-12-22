@@ -115,9 +115,9 @@ public sealed class JsonColdStoreGeneratedKeyTests
         Assert.Equal(Read(memory), Read(after));
     }
 
-    // The numbers of the store: per owner, one more than the highest.
+    // The numbers of the store: per type, one more than the highest ever given.
     [Fact]
-    public void ItemsOfEveryOwnerAreNumberedFromOne()
+    public void ItemsOfAllOwnersAreNumberedInOneSequence()
     {
         using var stores = new Stores();
         using (var c = stores.Jcs())
@@ -133,14 +133,121 @@ public sealed class JsonColdStoreGeneratedKeyTests
             var added = NewLine("d");
             first.Lines.Add(added);
             c.SaveChanges();
-            Assert.Equal(3, c.Entry(added).Property<int>("Id").CurrentValue);
+            Assert.Equal(4, c.Entry(added).Property<int>("Id").CurrentValue);
         }
 
         using var read = stores.Jcs();
         Assert.Equal(
-            new[] { 1, 2, 3, 1 },
+            new[] { 1, 2, 4, 3 },
             read.Set<Doc>().OrderBy(x => x.Id).ToList().SelectMany(d => d.Lines)
                 .Select(l => read.Entry(l).Property<int>("Id").CurrentValue));
+    }
+
+    private static int AddBlog(Ctx c)
+    {
+        var blog = new Blog { Name = "n" };
+        c.Add(blog);
+        c.SaveChanges();
+        return blog.Id;
+    }
+
+    private static void RemoveBlog(Ctx c, int id)
+    {
+        c.Remove(c.Set<Blog>().Single(b => b.Id == id));
+        c.SaveChanges();
+    }
+
+    // A record that still refers to a removed one must not come to point at a new one.
+    [Fact]
+    public void TheNumberOfARemovedRecordIsNotGivenAgain()
+    {
+        using var stores = new Stores();
+        using var memory = stores.Memory();
+        using (var jcs = stores.Jcs())
+        {
+            foreach (var c in new[] { memory, jcs })
+            {
+                Assert.Equal(1, AddBlog(c));
+                Assert.Equal(2, AddBlog(c));
+                RemoveBlog(c, 2);
+                Assert.Equal(3, AddBlog(c));
+                RemoveBlog(c, 3);
+            }
+        }
+
+        using var restarted = stores.Jcs();
+        Assert.Equal(AddBlog(memory), AddBlog(restarted));
+    }
+
+    [Fact]
+    public void TheNumberGivenInATransactionThatWasRolledBackIsNotGivenAgain()
+    {
+        using var stores = new Stores();
+        using (var c = stores.Jcs())
+        {
+            Assert.Equal(1, AddBlog(c));
+            using var transaction = c.Database.BeginTransaction();
+            Assert.Equal(2, AddBlog(c));
+            Assert.Equal(3, AddBlog(c));
+            transaction.Rollback();
+        }
+
+        using var after = stores.Jcs();
+        Assert.Equal(4, AddBlog(after));
+    }
+
+    // Two contexts that are open at the same time: the counter is read from the store at every save.
+    [Fact]
+    public void TwoWritersShareOneSequence()
+    {
+        using var stores = new Stores();
+        using var one = stores.Jcs();
+        using var two = stores.Jcs();
+        Assert.Equal(1, AddBlog(one));
+        Assert.Equal(2, AddBlog(two));
+        RemoveBlog(two, 2);
+        Assert.Equal(3, AddBlog(one));
+        Assert.Equal(4, AddBlog(two));
+    }
+
+    [Fact]
+    public void ANumberTheApplicationSetsRaisesTheCounter()
+    {
+        using var stores = new Stores();
+        using (var c = stores.Jcs())
+        {
+            Assert.Equal(1, AddBlog(c));
+            c.Add(new Blog { Id = 10, Name = "set" });
+            c.SaveChanges();
+            RemoveBlog(c, 10);
+        }
+
+        using var after = stores.Jcs();
+        Assert.Equal(11, AddBlog(after));
+    }
+
+    // A store of an older version has no counter file: the records say what was given, also the one being removed.
+    [Fact]
+    public void AStoreWithoutACounterDoesNotGiveTheNumberOfARemovedRecordAgain()
+    {
+        using var stores = new Stores();
+        using (var c = stores.Jcs())
+        {
+            Assert.Equal(1, AddBlog(c));
+            Assert.Equal(2, AddBlog(c));
+        }
+
+        var counters = System.IO.Path.Combine(stores.Path, "_transactions", "counters.json");
+        File.Delete(counters);
+        using (var c = stores.Jcs())
+            Assert.Equal(3, AddBlog(c));
+
+        File.Delete(counters);
+        using (var c = stores.Jcs())
+            RemoveBlog(c, 3);
+
+        using var after = stores.Jcs();
+        Assert.Equal(4, AddBlog(after));
     }
 
     public class Item { public string Name { get; set; } = ""; }
