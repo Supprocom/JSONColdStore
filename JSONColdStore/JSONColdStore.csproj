@@ -4,24 +4,41 @@
     <AssemblyName>JSONColdStore</AssemblyName>
     <RootNamespace>JSONColdStore</RootNamespace>
     <PackageId>Supprocom.JSONColdStore</PackageId>
-    <Version>0.2.1</Version>
+    <Version>0.2.2</Version>
     <Title>JSONColdStore</Title>
     <Authors>mkn8rn</Authors>
     <PackageLicenseFile>PACKAGE-LICENSE.txt</PackageLicenseFile>
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
-    <PackageReleaseNotes>0.2.1 is a security update. Please update. Make a copy of your store first: there's no way back to 0.1.x.
-If you use complex properties, don't go back to 0.2.0: it deletes their values the next time it saves such a record.
-Security: == on a byte[] property, or on a value type of your own without ToString, matched every record. Now the values are compared.
-Security: EF Core value converters (HasConversion) are not applied and were silently ignored. A model that has one now stops at first use; allow a property with the annotation JSONColdStore:StoreWithoutConverter.
-Security: adding an encryption key to an existing store now encrypts the whole store at the first write, and RequireEncryptedStore refuses store files that are not encrypted.
-Fixed: properties without a public setter came back empty, and the next save kept the empty value.
-Fixed: complex properties were not stored, owned types were not loaded, and queries on a base class left out derived records.
-Fixed: changes inside lists, arrays, sets and dictionaries of built-in types were not saved.
-Fixed: a transaction now sees its own saves.
-Fixed: filters on enums found nothing, and filters on dates and times ignored fractions of a second.
-Fixed: HasData rows and seeding callbacks were not run by EnsureCreated.
-Fixed: several ways in which a crash, a missing index file or a file that could not be read lost data or gave too few rows without an error.
-Changed: queries that need related records that are not loaded, and FromSql, now stop with a message. Quarantined files are kept until you delete them.
+    <PackageReleaseNotes>Make a copy of your store first: the first save with 0.2.2 converts it, and there's no way back.
+Update all programs that use a store together: 0.2.1 and earlier can't open it afterwards.
+Security: a store with an encryption key or an integrity key is converted to file format 3 by its first save, which binds each file to the store and its place and writes down what was saved.
+Security: once a store is converted, set UseMinimumFileFormat(3): a store that is not fully in that format is then refused.
+Security: with RequireEncryptedStore, a model catalog or hash file that is not encrypted is refused.
+Security: EF Core value converters are now applied to stored values; values stored before are converted at the first save (which needs memory for all affected records), and the conversion stays even if that save's transaction is rolled back. Snapshots, quarantine and backups keep the old values readable.
+New: int, long and short keys are generated on add, a number is not given again, and items of OwnsMany no longer need a key of their own.
+New: concurrency tokens refuse a save over a record that changed since it was read, and row versions are generated.
+New: filters, orderings, projections and query filters that read related records are answered.
+Changed: Update and Remove of a record that is not stored throw DbUpdateConcurrencyException.
+Changed: a save stops for a null in a required property, and for a value that would not come back from its record.
+Changed: a value that loses only private members is saved with a warning.
+Fixed: OfType, is, casts and ExecuteUpdate over derived types.
+Fixed: changes inside own classes and lists of them were not saved.
+Fixed: members of own classes without a public setter came back empty.
+Fixed: in queries, what is missing reads as null, as in EF Core.
+Fixed: Where, OrderBy, Distinct and paging after Skip or Take work on that page.
+Fixed: First and Take with an Include of a required reference could return too few rows.
+Fixed: a unique value freed by a change can be taken by another record in the same save.
+Fixed: records changed by hand are found by queries and not overwritten by saves.
+Changed: keys that have the same text (a DateTime or TimeOnly that differs only in the part the text leaves out, byte[] keys, composite keys whose parts join alike, value types without a text of their own) are each stored and found. Before, the second one was refused, and in 0.2.0 it replaced the first.
+Changed: a key of any length is stored. Before, a key whose file name would be too long was refused.
+Stored records keep their file names, and a key whose text is exact keeps the name it had.
+A store that holds a new key name has format version 2, which 0.2.0 and 0.2.1 refuse.
+Verify lists record files whose names differ only in case (FileNamesDifferingOnlyInCase); Windows and macOS keep only one of each pair.
+A store that already holds one decimal, double, float or own-comparer key under two spellings stops with an error that names both files; move one of them out and rebuild the indexes.
+A decimal, double, float or own-comparer key that is not found under its own name is searched among the entity's record names; the list is read once per commit.
+RepairJsonColdStoreAsync(takeFilesAsTheyAre: true), off by default, keeps the files as they are when hashes.json or _heads.json is damaged or lost, or a single file was restored, and names what differed.
+Known limit: a record file added by hand under a name the library would not give it is found by queries and scans, but not by looking up its key.
+Known limit: when a program changes part of a list or object whose stored values its type can't read back, or changes one item of a complex collection in the same save that adds or removes another, the whole value is written anew, and what only the file held for the unchanged parts is lost. A type whose public properties can all be set doesn't have this.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/Supprocom/JSONColdStore</RepositoryUrl>
