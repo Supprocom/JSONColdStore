@@ -95,6 +95,6 @@ internal static class JsonColdStoreQuarantineNotice
             CultureInfo.InvariantCulture,
             $"The store holds {summary.Count} quarantined {(summary.Count == 1 ? "file" : "files")} "
             + $"({summary.Bytes} bytes), the oldest from {summary.Oldest!.Value.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z, "
-            + $"in '{quarantine}'. The library never deletes them; look at them and delete what is not needed.");
+            + $"in '{quarantine}'. Look at them, and delete what is not needed.");
     }
 }

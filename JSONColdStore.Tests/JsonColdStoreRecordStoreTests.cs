@@ -439,7 +439,7 @@ public sealed class JsonColdStoreRecordStoreTests
     }
 
     [Fact]
-    public async Task RepairAllRecordsAsyncPrunesExpiredQuarantineFilesAndKeepsWhatItMoved()
+    public async Task RepairAllRecordsAsyncPrunesExpiredQuarantineFilesAndKeepsTheFreshOneItMoved()
     {
         var root = NewTempDirectory();
         var quarantineDirectory = Path.Combine(root, "_quarantine", "records");
@@ -465,8 +465,8 @@ public sealed class JsonColdStoreRecordStoreTests
         await store.RepairAllRecordsAsync();
 
         Assert.False(File.Exists(expiredFile));
-        Assert.Empty(Directory.GetFiles(quarantineDirectory, "*.jcs"));
-        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "kept"), "*.jcs", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(quarantineDirectory, "*.jcs", SearchOption.AllDirectories));
+        Assert.False(Directory.Exists(Path.Combine(root, "_quarantine", "kept")));
     }
 
     [Fact]
@@ -503,7 +503,7 @@ public sealed class JsonColdStoreRecordStoreTests
     public async Task RepairAllRecordsAsyncKeepsFreshQuarantineWhenCorruptSourceTimestampIsExpired()
     {
         var root = NewTempDirectory();
-        var quarantineDirectory = Path.Combine(root, "_quarantine", "kept");
+        var quarantineDirectory = Path.Combine(root, "_quarantine", "records");
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseCompression(JsonColdStoreCompression.None)
             .UseChecksums(verifyOnStartup: true, verifyOnRead: true)

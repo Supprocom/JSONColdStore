@@ -2867,7 +2867,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         Assert.Equal("keep me", valid.Value);
         Assert.Contains(validId.ToString(), indexText, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(corruptId.ToString(), indexText, StringComparison.OrdinalIgnoreCase);
-        Assert.Single(Directory.GetFiles(Path.Combine(directory, "_quarantine", "kept"), "*.jcs", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(Path.Combine(directory, "_quarantine", "records"), "*.jcs", SearchOption.AllDirectories));
     }
 
     [Fact]

@@ -102,7 +102,14 @@ public sealed class JsonColdStoreKeepDataTests
     }
 
     private static string[] Kept(string directory) =>
-        Directory.GetFiles(Path.Combine(directory, "_quarantine", "kept"), "*", SearchOption.AllDirectories);
+        Directory.Exists(Path.Combine(directory, "_quarantine", "kept"))
+            ? Directory.GetFiles(Path.Combine(directory, "_quarantine", "kept"), "*", SearchOption.AllDirectories)
+            : [];
+
+    private static string[] InRecords(string directory) =>
+        Directory.Exists(Path.Combine(directory, "_quarantine", "records"))
+            ? Directory.GetFiles(Path.Combine(directory, "_quarantine", "records"), "*", SearchOption.AllDirectories)
+            : [];
 
     private static string[] Quarantined(string directory) =>
         Directory.Exists(Path.Combine(directory, "_quarantine"))
@@ -253,7 +260,9 @@ public sealed class JsonColdStoreKeepDataTests
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
             () => db.Database.RepairJsonColdStoreAsync());
 
-        Assert.Contains("No record matches the integrity key", exception.Message);
+        Assert.Contains("12 of 12 records don't match the integrity key", exception.Message);
+        Assert.Contains("restore them from a backup", exception.Message);
+        Assert.Contains(RecordsDirectory(directory), exception.Message);
         Assert.Contains("Nothing was changed", exception.Message);
         Assert.Equal(before, HashRecords(directory));
         Assert.Empty(Quarantined(directory));
@@ -283,7 +292,8 @@ public sealed class JsonColdStoreKeepDataTests
         var result = await db.Database.RepairJsonColdStoreAsync();
 
         Assert.Equal(4, result.QuarantinedRecords);
-        Assert.Equal(4, Kept(directory).Length);
+        Assert.Equal(4, InRecords(directory).Length);
+        Assert.Empty(Kept(directory));
     }
 
     // ------------------------------------------------------------------ G4
@@ -327,7 +337,7 @@ public sealed class JsonColdStoreKeepDataTests
 
         Assert.Equal(11, result.VerifiedRecords);
         Assert.Equal(1, result.QuarantinedRecords);
-        Assert.Single(Kept(directory));
+        Assert.Single(InRecords(directory));
         await db.Database.VerifyJsonColdStoreAsync();
     }
 
@@ -485,6 +495,73 @@ public sealed class JsonColdStoreKeepDataTests
             + (await db.Database.ReadJsonColdStoreIndexAsync<Item>(nameof(Item.Tag), "t2")).Count);
     }
 
+    [Fact]
+    public async Task DamagedEnvelopesFollowTheRetentionTimeAndWhatMayBeSomebodysWorkNeverDoes()
+    {
+        var directory = await SeedAsync("ck+key1");
+        FlipLastByte(RecordFile(directory, "i1"));                                  // keyed checksum: kept
+        File.WriteAllText(Path.Combine(RecordsDirectory(directory), "i99.json"), "{ not json");  // plain JSON: kept
+        File.WriteAllText(Path.Combine(RecordsDirectory(directory), "i98.jcs"), "garbage");      // broken envelope: records
+        var flat = Path.Combine(directory, "_quarantine", "records", "from-0-2-0.jcs");
+        Directory.CreateDirectory(Path.GetDirectoryName(flat)!);
+        File.WriteAllBytes(flat, new byte[3]);
+
+        await using var db = new Db(directory, "ck+key1+ret1");
+        var first = await db.Database.RepairJsonColdStoreAsync();
+        Assert.Equal(3, first.QuarantinedFiles.Count);
+        Assert.Equal(2, Kept(directory).Length);
+        Assert.Contains(first.QuarantinedFiles, f => f.OriginalPath.EndsWith("i98.jcs") && f.QuarantinePath.Contains("_quarantine/records/"));
+
+        foreach (var file in Directory.GetFiles(Path.Combine(directory, "_quarantine"), "*", SearchOption.AllDirectories))
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-5));
+        await db.Database.RepairJsonColdStoreAsync();
+
+        Assert.Empty(InRecords(directory));
+        Assert.Equal(2, Kept(directory).Length);
+    }
+
+    [Theory]
+    [InlineData("plain")]
+    [InlineData("ck")]
+    public async Task ARepairDuringAHalfFinishedEncryptionOfAPlainStoreLosesNoRecordAndTheConversionFinishes(string seedConfig)
+    {
+        var directory = await SeedAsync(seedConfig);
+        var records = RecordsDirectory(directory);
+        var keyOptions = new JsonColdStoreOptionsBuilder(directory)
+            .UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(Key(7)))
+            .UseFsyncOnWrite(false);
+        var encode = (seedConfig == "ck" ? keyOptions.UseChecksums() : keyOptions).Build();
+        var plainOptions = new JsonColdStoreOptionsBuilder(directory).Build();
+        foreach (var file in Directory.GetFiles(records).Order(StringComparer.Ordinal).Take(6))
+        {
+            var bytes = File.ReadAllBytes(file);
+            var payload = JsonColdStorePayloadCodec.IsEnvelope(bytes) ? JsonColdStorePayloadCodec.Decode(bytes, plainOptions) : bytes;
+            File.WriteAllBytes(Path.ChangeExtension(file, ".jcs"), JsonColdStorePayloadCodec.Encode(payload, encode));
+            if (!file.EndsWith(".jcs"))
+                File.Delete(file);
+        }
+
+        var storeFile = Path.Combine(directory, "_store.json");
+        var json = File.ReadAllText(storeFile)
+            .Replace("\"encryptionEnabled\": false", "\"encryptionEnabled\": true")
+            .Replace("\"policy\"", "\"encryptionPending\": true,\n  \"policy\"");
+        var metadataOptions = encode with { Encryption = encode.Encryption! with { KeyId = null } };
+        File.WriteAllBytes(storeFile, JsonColdStorePayloadCodec.Encode(System.Text.Encoding.UTF8.GetBytes(json), metadataOptions));
+
+        await using var db = new Db(directory, seedConfig + "+enc");
+        var result = await db.Database.RepairJsonColdStoreAsync();
+
+        Assert.Equal(0, result.QuarantinedRecords);
+        Assert.Equal(12, Directory.GetFiles(RecordsDirectory(directory)).Length);
+        for (var i = 0; i < 12; i++)
+            Assert.Equal("x" + i, (await db.Database.ReadJsonColdStoreAsync<Item>("i" + i))!.Text);
+        var diagnostics = await db.Database.GetJsonColdStoreDiagnosticsAsync();
+        Assert.False(diagnostics.EncryptionPending);
+        Assert.Equal(0, diagnostics.PlaintextProtectedDocumentCount);
+        Assert.All(Directory.GetFiles(RecordsDirectory(directory)), f => Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(File.ReadAllBytes(f))));
+        await db.Database.VerifyJsonColdStoreAsync();
+    }
+
     // ------------------------------------------------------------------ G22
 
     private static readonly JsonColdStoreOptions EncOptions =
@@ -583,6 +660,7 @@ public sealed class JsonColdStoreKeepDataTests
 
         Assert.NotNull(message);
         Assert.Contains("2 quarantined files", message);
+        Assert.DoesNotContain("never deletes", message);
         Assert.Contains("123 bytes", message);
         Assert.Contains("2020-01-02", message);
         Assert.Contains(Path.Combine(directory, "_quarantine"), message);

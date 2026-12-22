@@ -358,7 +358,10 @@ internal sealed class JsonColdStoreRecordStore
 
         // First decide, then move: nothing is moved until every record has been looked at.
         var verifiedRecords = 0;
-        var damaged = new List<string>();
+        // Damaged envelopes go to _quarantine/records, which UseQuarantine may delete after a time; what may be a
+        // person's work or a setting's doing (plain JSON, names, keyed checksums) goes to _quarantine/kept, which nothing deletes.
+        var toRecords = new List<string>();
+        var toKept = new List<string>();
         var keyedChecksumFailures = new List<string>();
         var keyedChecksumPasses = 0;
         var tagFailures = new List<string>();
@@ -373,7 +376,7 @@ internal sealed class JsonColdStoreRecordStore
 
             if (!TryDecodeCurrentRecordIdForRepair(recordPath))
             {
-                damaged.Add(recordPath);
+                toKept.Add(recordPath);
                 continue;
             }
 
@@ -409,7 +412,7 @@ internal sealed class JsonColdStoreRecordStore
             }
             catch (InvalidDataException)
             {
-                damaged.Add(recordPath);
+                (isEnvelope || !JsonColdStoreRecordFiles.IsPlainPath(recordPath) ? toRecords : toKept).Add(recordPath);
             }
         }
 
@@ -418,10 +421,13 @@ internal sealed class JsonColdStoreRecordStore
         if (keyedChecksumFailures.Count >= 2 && keyedChecksumPasses <= keyedChecksumFailures.Count)
         {
             throw new InvalidOperationException(
-                "No record matches the integrity key. The store was probably written with another key. Nothing was changed.");
+                $"{keyedChecksumFailures.Count} of {keyedChecksumFailures.Count + keyedChecksumPasses} records don't match the integrity key. "
+                + "The store was probably written with another key. Nothing was changed. "
+                + "If the key is right, these records are damaged: restore them from a backup, or delete their files, then repair again. "
+                + "First files: " + string.Join(", ", keyedChecksumFailures.Take(5).Select(path => $"'{path}'")) + ".");
         }
 
-        damaged.AddRange(keyedChecksumFailures);
+        toKept.AddRange(keyedChecksumFailures);
         if (tagFailures.Count > 0)
         {
             if (!anyRecordDecrypted && !await StoreFileProvesEncryptionKeyAsync(cancellationToken))
@@ -430,14 +436,16 @@ internal sealed class JsonColdStoreRecordStore
                     "No record and not the store's own file can be decrypted with this encryption key. Nothing was changed.");
             }
 
-            damaged.AddRange(tagFailures);
+            toRecords.AddRange(tagFailures);
         }
 
         var movedFiles = new List<JsonColdStoreQuarantinedFile>();
-        foreach (var recordPath in damaged.Order(StringComparer.Ordinal))
+        foreach (var (recordPath, folder) in toRecords.Select(path => (path, "records"))
+            .Concat(toKept.Select(path => (path, "kept")))
+            .OrderBy(item => item.path, StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var movedTo = MoveRecordToKept(entitiesDirectory, recordPath);
+            var movedTo = MoveRecordToQuarantine(entitiesDirectory, recordPath, folder);
             if (movedTo is not null)
                 movedFiles.Add(new JsonColdStoreQuarantinedFile(recordPath, movedTo));
         }
@@ -1110,8 +1118,10 @@ internal sealed class JsonColdStoreRecordStore
         File.Move(manifestPath, failedPath, overwrite: true);
     }
 
-    /// <summary>Moves a file that a repair found damaged into <c>_quarantine/kept</c>, which nothing deletes. Returns its new path.</summary>
-    private string? MoveRecordToKept(string entitiesDirectory, string recordPath)
+    /// <summary>
+    /// Moves a file that a repair found damaged into <c>_quarantine/&lt;folder&gt;/&lt;entity folder&gt;</c>. Returns its new path.
+    /// </summary>
+    private string? MoveRecordToQuarantine(string entitiesDirectory, string recordPath, string folder)
     {
         if (!_allowStorageMutations)
             return null;
@@ -1128,7 +1138,7 @@ internal sealed class JsonColdStoreRecordStore
         var keptDirectory = JsonColdStoreDirectoryGuard.CreateDirectory(
             _options.DatabaseDirectory,
             "_quarantine",
-            "kept",
+            folder,
             entityFolder);
 
         var quarantinedAt = DateTimeOffset.UtcNow;
