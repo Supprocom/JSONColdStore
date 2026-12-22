@@ -761,7 +761,11 @@ internal sealed class JsonColdStoreEncryptionConversion
         foreach (var directory in Directory.EnumerateDirectories(_root).Order(StringComparer.Ordinal).ToArray())
         {
             var name = Path.GetFileName(directory);
-            if (name.StartsWith('_') || name.StartsWith('.') || string.Equals(name, "entities", StringComparison.Ordinal))
+            if (JsonColdStoreOldLayout.IsStoreFolder(name))
+                continue;
+
+            // A folder of such a name is a tool's (.git, .vs), unless it is the folder of a type of the model.
+            if (!_legacyFolders.Contains(name) && (name.StartsWith('_') || name.StartsWith('.')))
                 continue;
 
             if (IsLink(directory))
