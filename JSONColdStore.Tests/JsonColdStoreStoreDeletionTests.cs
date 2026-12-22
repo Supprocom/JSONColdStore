@@ -15,8 +15,10 @@ public sealed class JsonColdStoreStoreDeletionTests
         await using var context = await SeededAsync(root);
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)
-            .UseWriterLockTimeout(TimeSpan.Zero)
-            .Build();
+            .Build() with
+        {
+            WriterLockTimeout = TimeSpan.Zero,
+        };
         var looked = false;
         JsonColdStoreDatabaseCreator.BeforeTheLockIsReleasedForTests.Value = () =>
         {
@@ -80,8 +82,10 @@ public sealed class JsonColdStoreStoreDeletionTests
         var root = NewDirectory();
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)
-            .UseWriterLockTimeout(TimeSpan.FromSeconds(5))
-            .Build();
+            .Build() with
+        {
+            WriterLockTimeout = TimeSpan.FromSeconds(5),
+        };
         var first = await JsonColdStoreDatabaseLock.AcquireAsync(options);
         var waiting = JsonColdStoreDatabaseLock.AcquireAsync(options);
         await Task.Delay(100);
@@ -187,13 +191,18 @@ public sealed class JsonColdStoreStoreDeletionTests
     private static string NewDirectory() =>
         Path.Combine(Path.GetTempPath(), "jsoncoldstore-tests", Guid.NewGuid().ToString("N"));
 
+    // With a key: a plain store that the key converted.
     private static async Task<NoteContext> SeededAsync(string root, bool withKey = false)
     {
+        await using (var plain = new NoteContext(root))
+        {
+            await plain.Database.EnsureCreatedAsync();
+            plain.Notes.Add(new Note { Id = "one", Text = "old" });
+            await plain.SaveChangesAsync();
+        }
+
         var context = new NoteContext(root, withKey);
-        await context.Database.EnsureCreatedAsync();
-        context.Notes.AddRange(
-            new Note { Id = "one", Text = "old" },
-            new Note { Id = "two", Text = "old" });
+        context.Notes.Add(new Note { Id = "two", Text = "old" });
         await context.SaveChangesAsync();
         context.ChangeTracker.Clear();
         return context;
@@ -207,7 +216,6 @@ public sealed class JsonColdStoreStoreDeletionTests
             optionsBuilder.UseJsonColdStoreDatabase(directory, builder =>
             {
                 builder.UseFsyncOnWrite(false)
-                    .UseWriterLockTimeout(TimeSpan.FromSeconds(10))
                     .UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
                 if (withKey)
                     builder.UseEncryptionKey(JsonColdStoreEncryptionKey.FromBase64(Convert.ToBase64String(new byte[32])));
