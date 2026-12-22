@@ -49,7 +49,6 @@ internal sealed class JsonColdStoreCatalog
             return;
         }
 
-        ThrowIfFormat3LostItsStoreFile();
         if (Directory.Exists(_options.DatabaseDirectory))
             _ = NewStoreMetadata();
     }
@@ -73,13 +72,16 @@ internal sealed class JsonColdStoreCatalog
         // _store.json doesn't make them unreadable.
         var protects = _options.Encryption is not null || _options.Integrity.Key is not null;
         var found = protects ? FindBoundFile() : null;
-        ThrowIfFoundFilesAreBelowMinimum(found);
+        var hasHeads = HasHeadsFile();
+        ThrowIfFoundFilesAreBelowMinimum(found, hasHeads);
         if (protects)
         {
             var empty = found is null && !FolderHoldsFilesBesidesLocks();
             metadata = metadata with
             {
-                FileFormat = JsonColdStoreFileBinding.BoundFormat,
+                FileFormat = found is not null && !hasHeads
+                    ? JsonColdStoreFileBinding.BoundFormat
+                    : JsonColdStoreFileBinding.CheckedFormat,
                 FileFormatPending = found is null && !empty && MayConvertFoundFiles(),
                 KeyedChecksums = _options.Integrity.Key is not null && (empty || found is { Keyed: true }),
                 StoreId = found?.StoreId ?? metadata.StoreId,
@@ -119,11 +121,12 @@ internal sealed class JsonColdStoreCatalog
             .Any(file => !Path.GetFileName(file).Contains(".tmp-", StringComparison.Ordinal));
 
     // Without a store file there is only what the files show, and the minimum format holds for them too.
-    private void ThrowIfFoundFilesAreBelowMinimum((Guid StoreId, bool Keyed)? found)
+    private void ThrowIfFoundFilesAreBelowMinimum((Guid StoreId, bool Keyed)? found, bool hasHeads)
     {
+        var format = found is null ? 1 : hasHeads ? JsonColdStoreFileBinding.CheckedFormat : JsonColdStoreFileBinding.BoundFormat;
         if (_options.MinimumFileFormat > 1
             && HoldsStoreContent()
-            && (found is null || (_options.Integrity.Key is not null && found is not { Keyed: true })))
+            && (format < _options.MinimumFileFormat || (_options.Integrity.Key is not null && found is not { Keyed: true })))
         {
             throw new InvalidOperationException(
                 $"The configured minimum file format is {_options.MinimumFileFormat}, the folder has no _store.json, "
@@ -179,17 +182,8 @@ internal sealed class JsonColdStoreCatalog
         _options.Encryption?.RequireEncryptedStore != true
         && _options.MinimumFileFormat < JsonColdStoreFileBinding.BoundFormat;
 
-    // A store of format 3 has _heads.json. Without its _store.json it is still that, and nothing is written to it.
-    private void ThrowIfFormat3LostItsStoreFile()
-    {
-        var heads = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "_heads.json");
-        if (File.Exists(heads))
-            throw Format3();
-    }
-
-    private static NotSupportedException Format3() =>
-        new("This JSONColdStore database is in file format 3, which version 0.2.2 writes. Open it with version 0.2.2 "
-            + "or later. Nothing was changed.");
+    private bool HasHeadsFile() =>
+        File.Exists(JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, JsonColdStoreHeads.FileName));
 
     /// <summary>The store id and checksum of <c>_model.json</c> or a record file, when one of them is bound.</summary>
     private (Guid StoreId, bool Keyed)? FindBoundFile()
@@ -296,8 +290,8 @@ internal sealed class JsonColdStoreCatalog
             throw new InvalidDataException("The JSONColdStore metadata file is empty.");
 
         // A later format is named first: what else it holds is not this version's to judge.
-        if (metadata.FileFormat > JsonColdStoreFileBinding.BoundFormat)
-            throw Format3();
+        if (metadata.FileFormat > JsonColdStoreFileBinding.CheckedFormat)
+            throw new NotSupportedException($"JSONColdStore file format {metadata.FileFormat} is not supported.");
 
         Validate(metadata, JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes));
         ValidateFileFormat(metadata, bytes);
@@ -350,7 +344,7 @@ internal sealed class JsonColdStoreCatalog
     // What the store file says about the files has to fit what it is itself.
     private void ValidateFileFormat(JsonColdStoreStoreMetadata metadata, ReadOnlySpan<byte> bytes)
     {
-        var bound = metadata.FileFormat == JsonColdStoreFileBinding.BoundFormat;
+        var bound = metadata.FileFormat >= JsonColdStoreFileBinding.BoundFormat;
         var keyConfigured = _options.Integrity.Key is not null;
         ThrowIfBelowMinimum(metadata);
 

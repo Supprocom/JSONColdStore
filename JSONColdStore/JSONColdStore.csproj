@@ -19,7 +19,7 @@ Fixed: adding a record with a key that is already stored replaced the stored rec
 Fixed: a text key that was too long, or a local date at the edge of its range, could block saving or reading.
 Changed: only one process writes at a time, on Linux and macOS as well.
 Security: concurrency tokens (IsConcurrencyToken, IsRowVersion) had no effect. Now a save over a record that changed since it was read is refused.
-Security: a store with an encryption or integrity key now binds each file to the store and to its place. Its first save converts it, and earlier versions can't read it afterwards. Once converted, set UseMinimumFileFormat(2). A store written by 0.2.2 in file format 3 is refused.
+Security: a store with an encryption or integrity key now binds each file to the store and to its place, and refuses a file that is not what was last saved. Its first save converts it to file format 3, which earlier versions can't read; 0.2.2 opens it without another conversion. Once converted, set UseMinimumFileFormat(3). After restoring a single file from a backup, call RepairJsonColdStoreAsync(takeFilesAsTheyAre: true).
 Known: a transaction takes one SaveChanges; a second one stops with an error.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 3.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>

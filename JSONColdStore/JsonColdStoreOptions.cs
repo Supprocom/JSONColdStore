@@ -10,7 +10,8 @@ public sealed record JsonColdStoreOptions
 
     /// <summary>
     /// The lowest file format a store may have. A store with a key, for encryption or integrity, is converted to
-    /// format 2 by its next save: every file is bound to the store and its place. Set 2 once a store is converted:
+    /// format 3 by its next save: every file is bound to the store and its place, and what was saved is written down
+    /// and compared on every read. Set 3 once a store is converted:
     /// a store file of format 1, of a conversion that isn't finished, or without the mark of a configured integrity
     /// key is then refused, so an old store file can't bring the old rules back.
     /// </summary>

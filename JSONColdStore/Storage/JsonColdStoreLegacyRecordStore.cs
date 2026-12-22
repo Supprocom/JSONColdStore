@@ -46,6 +46,15 @@ internal sealed class JsonColdStoreLegacyRecordStore
         return LegacyRecordFileExists(descriptor, recordId);
     }
 
+    /// <summary>The path of the old layout's file of a record, or null when there is none.</summary>
+    internal string? GetExistingRecordPath(JsonColdStoreEntityDescriptor descriptor, string recordId)
+    {
+        if (!RecordExists(descriptor, recordId))
+            return null;
+
+        return GetRecordPath(descriptor, recordId);
+    }
+
     internal async Task<byte[]> ReadRecordAsync(
         JsonColdStoreEntityDescriptor descriptor,
         string recordId,

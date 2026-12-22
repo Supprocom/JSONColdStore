@@ -153,6 +153,18 @@ internal static class JsonColdStorePayloadCodec
     /// The envelope of a file. In a store whose files are bound it is bound to the store and to
     /// <paramref name="file"/>, its place.
     /// </summary>
+    /// <summary>A document that may still be plain, while the store's files aren't all bound.</summary>
+    internal static byte[] DecodeDocument(ReadOnlySpan<byte> bytes, JsonColdStoreOptions options, JsonColdStoreFilePath file)
+    {
+        if (IsEnvelope(bytes))
+            return Decode(bytes, options, file);
+
+        if (options.Files is { Strict: true })
+            throw new InvalidDataException($"The JSONColdStore file '{file.Value}' is plain, and the store's files are not.");
+
+        return bytes.ToArray();
+    }
+
     internal static byte[] Encode(
         ReadOnlySpan<byte> plaintext,
         JsonColdStoreOptions options,

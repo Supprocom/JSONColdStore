@@ -165,6 +165,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             }
         }
 
+        await entityStore.CommitAsync(cancellationToken);
         return saved;
     }
 

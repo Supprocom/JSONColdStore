@@ -6,13 +6,15 @@ namespace JSONColdStore.Storage;
 /// The numbers of the store that may not be given twice, by name, in <c>_transactions/counters.json</c>: the row
 /// versions under <c>rowversion</c> (one rising sequence for the whole store), and whatever else needs the highest
 /// number ever given, whose entries are kept as they are. A number is written before the save that uses it and is
-/// never rolled back. The file is not part of the journal, so recovery leaves it alone; a snapshot holds a copy of
+/// never rolled back. In a store with <c>_heads.json</c> it is written through the journal together with the heads;
+/// elsewhere recovery leaves it alone. A snapshot holds a copy of
 /// it; it is not encrypted, as it holds numbers and type names that the folder names show anyway. The writer lock
 /// must be held from the read to the write.
 /// </summary>
 internal static class JsonColdStoreCounters
 {
     private const string FileName = "counters.json";
+    internal static readonly string[] Segments = ["_transactions", FileName];
     internal const string RowVersion = "rowversion";
 
     /// <summary>
@@ -25,17 +27,41 @@ internal static class JsonColdStoreCounters
     {
         var path = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, "_transactions", FileName);
         if (!File.Exists(path))
+        {
+            ThrowIfNotAsSaved(options);
             return new Dictionary<string, ulong>(StringComparer.Ordinal);
+        }
 
         var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(options, path, cancellationToken)
             .ConfigureAwait(false);
+        Dictionary<string, ulong> counters;
         try
         {
-            return JsonSerializer.Deserialize<Dictionary<string, ulong>>(bytes) ?? throw Unreadable(path, null);
+            counters = JsonSerializer.Deserialize<Dictionary<string, ulong>>(bytes) ?? throw Unreadable(path, null);
         }
         catch (JsonException exception)
         {
             throw Unreadable(path, exception);
+        }
+
+        ThrowIfNotAsSaved(options);
+        return counters;
+    }
+
+    // Not an InvalidDataException: that is a file that can't be read, which a repair writes anew. A file that reads
+    // well and is not the one last saved is taken only by a repair that is asked to take the files.
+    private static void ThrowIfNotAsSaved(JsonColdStoreOptions options)
+    {
+        if (!JsonColdStoreHeads.Applies(options))
+            return;
+
+        try
+        {
+            _ = JsonColdStoreHeads.ReadChecked(options, Segments);
+        }
+        catch (InvalidDataException exception)
+        {
+            throw new InvalidOperationException(exception.Message, exception);
         }
     }
 
@@ -49,12 +75,13 @@ internal static class JsonColdStoreCounters
     internal static Task WriteAsync(
         JsonColdStoreOptions options,
         IReadOnlyDictionary<string, ulong> counters,
-        CancellationToken cancellationToken) =>
-        JsonColdStoreAtomicFileWriter.WriteAsync(
-            options,
-            ["_transactions", FileName],
-            JsonSerializer.SerializeToUtf8Bytes(counters),
-            cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(counters);
+        return JsonColdStoreHeads.Applies(options)
+            ? JsonColdStoreHeads.CommitAsync(options, options.Encryption is not null, Segments, bytes, cancellationToken)
+            : JsonColdStoreAtomicFileWriter.WriteAsync(options, Segments, bytes, cancellationToken);
+    }
 
     /// <summary>
     /// A row version number above every number issued before and above <paramref name="seen"/>. It is also at least

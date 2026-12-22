@@ -237,6 +237,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                 var entityStore = new JsonColdStoreEntityRecordStore(session, _modelDescriptor);
                 await CommitOperationsAsync(entityStore, operations, cancellationToken)
                     .ConfigureAwait(false);
+                await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
             }
 
             Complete();

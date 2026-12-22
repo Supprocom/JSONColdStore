@@ -26,6 +26,10 @@ internal sealed class JsonColdStoreEntityRecordStore
     private readonly JsonColdStoreModelDescriptor _modelDescriptor;
     private readonly JsonColdStoreModelCatalog _modelCatalog;
     private readonly JsonColdStoreIndexStore _indexStore;
+    // In a store with hashes and heads the files of a save are staged here and applied by CommitAsync; null elsewhere,
+    // where each file is written at once.
+    private readonly JsonColdStoreJournalBatch? _batch;
+    private readonly JsonColdStoreHashStore _hashStore;
     private bool _modelCatalogValidatedForReads;
     private bool _modelCatalogValidatedForWrites;
 
@@ -38,9 +42,70 @@ internal sealed class JsonColdStoreEntityRecordStore
         _modelCatalog = new JsonColdStoreModelCatalog(
             session.Options,
             session.Metadata.Policy.EncryptionEnabled);
+        _batch = JsonColdStoreHeads.Applies(session.Options)
+            ? new JsonColdStoreJournalBatch(keepsDocuments: true)
+            : null;
+        session.Records.Overlay = _batch;
         _indexStore = new JsonColdStoreIndexStore(
             session.Options,
-            session.Metadata.Policy.EncryptionEnabled);
+            session.Metadata.Policy.EncryptionEnabled,
+            _batch);
+        _hashStore = new JsonColdStoreHashStore(
+            session.Options,
+            session.Metadata.Policy.EncryptionEnabled,
+            _batch);
+    }
+
+    /// <summary>Applies everything staged since the last commit as one unit. Nothing to do where nothing is staged.</summary>
+    internal Task CommitAsync(CancellationToken cancellationToken = default) =>
+        _batch is null
+            ? Task.CompletedTask
+            : _session.Records.Journal.CommitAsync(_batch, cancellationToken);
+
+    private async Task WriteRecordAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        byte[] payload,
+        CancellationToken cancellationToken)
+    {
+        if (_batch is null)
+        {
+            await _session.Records.WriteRecordAsync(descriptor.EntityName, recordId, payload, cancellationToken);
+            return;
+        }
+
+        var hash = _session.Records.StageRecordWrite(_batch, descriptor.EntityName, recordId, payload);
+        await _hashStore.SetAsync(descriptor.EntityName, recordId, hash, cancellationToken);
+    }
+
+    private async Task DeleteRecordAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        CancellationToken cancellationToken)
+    {
+        if (_batch is null)
+        {
+            await _session.Records.DeleteRecordAsync(descriptor.EntityName, recordId, cancellationToken);
+            return;
+        }
+
+        _session.Records.StageRecordDelete(_batch, descriptor.EntityName, recordId);
+        await _hashStore.RemoveAsync(descriptor.EntityName, recordId, cancellationToken);
+    }
+
+    // The old layout's file of a record goes in the same save that replaces or deletes the record.
+    private void DeleteLegacyRecord(JsonColdStoreEntityDescriptor descriptor, string recordId)
+    {
+        if (_batch is null)
+        {
+            _session.LegacyRecords.DeleteRecordIfExists(descriptor, recordId);
+            return;
+        }
+
+        if (_session.LegacyRecords.GetExistingRecordPath(descriptor, recordId) is { } path)
+        {
+            _batch.Delete(JsonColdStoreFilePath.In(_session.Options.DatabaseDirectory, path).Value.Split('/'));
+        }
     }
 
     internal async Task WriteEntityAsync<TEntity>(
@@ -116,14 +181,10 @@ internal sealed class JsonColdStoreEntityRecordStore
             descriptor.CreateRecordPayload(entity, updateEntry),
             EntityWriteJsonOptions);
 
-        await _session.Records.WriteRecordAsync(
-            descriptor.EntityName,
-            recordId,
-            payload,
-            cancellationToken);
+        await WriteRecordAsync(descriptor, recordId, payload, cancellationToken);
 
         await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry, cancellationToken);
-        _session.LegacyRecords.DeleteRecordIfExists(descriptor, recordId);
+        DeleteLegacyRecord(descriptor, recordId);
     }
 
     internal async Task WriteEntityAsync(
@@ -141,18 +202,14 @@ internal sealed class JsonColdStoreEntityRecordStore
             ignoredRecordIds,
             cancellationToken);
 
-        await _session.Records.WriteRecordAsync(
-            write.Descriptor.EntityName,
-            write.RecordId,
-            write.Payload,
-            cancellationToken);
+        await WriteRecordAsync(write.Descriptor, write.RecordId, write.Payload, cancellationToken);
 
         await UpsertIndexesAsync(
             write.Descriptor,
             write.RecordId,
             write.IndexValues,
             cancellationToken);
-        _session.LegacyRecords.DeleteRecordIfExists(write.Descriptor, write.RecordId);
+        DeleteLegacyRecord(write.Descriptor, write.RecordId);
     }
 
     internal async Task ValidateUniqueIndexesAsync(
@@ -446,7 +503,10 @@ internal sealed class JsonColdStoreEntityRecordStore
     {
         var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
-        return await RebuildIndexesAsync(descriptor, cancellationToken);
+        var records = await RebuildIndexesAsync(descriptor, cancellationToken);
+        await CommitAsync(cancellationToken);
+        _session.Records.Journal.ThrowIfUnfinished();
+        return records;
     }
 
     internal async Task<int> RebuildIndexesAsync(
@@ -458,6 +518,8 @@ internal sealed class JsonColdStoreEntityRecordStore
         foreach (var descriptor in _modelDescriptor.Entities)
             records += await RebuildIndexesAsync(descriptor, cancellationToken);
 
+        await CommitAsync(cancellationToken);
+        _session.Records.Journal.ThrowIfUnfinished();
         return records;
     }
 
@@ -559,7 +621,8 @@ internal sealed class JsonColdStoreEntityRecordStore
             cancellationToken.ThrowIfCancellationRequested();
             if (currentRecordIds.Contains(legacyRecord.RecordId))
             {
-                _session.LegacyRecords.DeleteRecordIfExists(descriptor, legacyRecord.RecordId);
+                DeleteLegacyRecord(descriptor, legacyRecord.RecordId);
+                await CommitAsync(cancellationToken);
                 continue;
             }
 
@@ -571,7 +634,8 @@ internal sealed class JsonColdStoreEntityRecordStore
             var currentRecordId = descriptor.CreateRecordIdFromEntity(entity);
             if (currentRecordIds.Contains(currentRecordId))
             {
-                _session.LegacyRecords.DeleteRecordIfExists(descriptor, legacyRecord.RecordId);
+                DeleteLegacyRecord(descriptor, legacyRecord.RecordId);
+                await CommitAsync(cancellationToken);
                 continue;
             }
 
@@ -581,7 +645,8 @@ internal sealed class JsonColdStoreEntityRecordStore
                 ignoredRecordIds: null,
                 cancellationToken);
             currentRecordIds.Add(currentRecordId);
-            _session.LegacyRecords.DeleteRecordIfExists(descriptor, legacyRecord.RecordId);
+            DeleteLegacyRecord(descriptor, legacyRecord.RecordId);
+            await CommitAsync(cancellationToken);
             imported++;
         }
 
@@ -623,6 +688,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 descriptor,
                 ignoredRecordIds: null,
                 cancellationToken);
+            await CommitAsync(cancellationToken);
             currentRecordIds.Add(legacyRow.RecordId);
             imported++;
         }
@@ -1028,13 +1094,10 @@ internal sealed class JsonColdStoreEntityRecordStore
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
         var recordId = descriptor.CreateRecordIdFromEntity(entity);
 
-        await _session.Records.DeleteRecordAsync(
-            descriptor.EntityName,
-            recordId,
-            cancellationToken);
+        await DeleteRecordAsync(descriptor, recordId, cancellationToken);
 
         await RemoveIndexesAsync(descriptor, recordId, cancellationToken);
-        _session.LegacyRecords.DeleteRecordIfExists(descriptor, recordId);
+        DeleteLegacyRecord(descriptor, recordId);
     }
 
     internal async Task DeleteEntityAsync(
@@ -1044,13 +1107,10 @@ internal sealed class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(delete);
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
-        await _session.Records.DeleteRecordAsync(
-            delete.Descriptor.EntityName,
-            delete.RecordId,
-            cancellationToken);
+        await DeleteRecordAsync(delete.Descriptor, delete.RecordId, cancellationToken);
 
         await RemoveIndexesAsync(delete.Descriptor, delete.RecordId, cancellationToken);
-        _session.LegacyRecords.DeleteRecordIfExists(delete.Descriptor, delete.RecordId);
+        DeleteLegacyRecord(delete.Descriptor, delete.RecordId);
     }
 
     private async Task EnsureModelCatalogAsync(

@@ -158,6 +158,61 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         }
     }
 
+    /// <summary>
+    /// Runs a read without the writer lock. In a store with a key it is repeated when a save was applied while it
+    /// ran; a store without one has no saves of the journal and is read as before.
+    /// </summary>
+    internal static Task<TResult> ReadBesideWritersAsync<TResult>(
+        JsonColdStoreOptions options,
+        Func<CancellationToken, Task<TResult>> read,
+        CancellationToken cancellationToken) =>
+        options.Encryption is null && options.Integrity.Key is null
+            ? read(cancellationToken)
+            : JsonColdStoreCommitSequence.ReadConsistentAsync(options, read, cancellationToken);
+
+    /// <summary>
+    /// For a reader that meets a pending save: takes the writer lock once, without waiting. Got it, the writer
+    /// is gone, so the save is finished here and Finished is true. Taken, a writer is at work. When this
+    /// process may not write to the folder it can't take the lock either; that is returned as NoPermission,
+    /// and the caller waits like for a writer at work. When the save can't be finished, it throws at once.
+    /// </summary>
+    internal static async Task<(bool Finished, Exception? NoPermission)> TryFinishPendingSaveAsync(
+        JsonColdStoreOptions options,
+        CancellationToken cancellationToken)
+    {
+        JsonColdStoreDatabaseLock writerLock;
+        try
+        {
+            writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(
+                options with { WriterLockTimeout = TimeSpan.Zero },
+                cancellationToken);
+        }
+        catch (InvalidOperationException exception) when (exception.InnerException is not UnauthorizedAccessException)
+        {
+            return (false, null);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            return (false, exception);
+        }
+
+        // Opening for writing finishes it.
+        using (writerLock)
+        {
+            await using var session = await OpenWithExistingWriterLockAsync(options, writerLock, cancellationToken);
+        }
+
+        return (true, null);
+    }
+
+    internal static IOException CannotFinish(Exception reason, string detail = "") =>
+        new(
+            "A save that already counted can't be finished, so reading would show old values. "
+            + (reason.InnerException ?? reason).Message
+            + detail
+            + " Once that's gone, read again.",
+            reason);
+
     public void Dispose()
     {
         if (_disposed)

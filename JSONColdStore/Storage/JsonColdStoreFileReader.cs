@@ -21,6 +21,15 @@ internal static class JsonColdStoreFileReader
             cancellationToken);
     }
 
+    /// <summary>Reads a store file without stopping a writer that replaces or deletes it.</summary>
+    internal static byte[] ReadAllBytesShared(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var bytes = new byte[stream.Length];
+        stream.ReadExactly(bytes);
+        return bytes;
+    }
+
     private static bool IsTransientReadException(Exception exception) =>
         exception is IOException or UnauthorizedAccessException;
 }

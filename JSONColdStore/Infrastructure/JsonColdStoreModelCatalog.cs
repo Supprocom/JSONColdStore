@@ -43,6 +43,10 @@ internal sealed class JsonColdStoreModelCatalog
 
         if (!ModelFileExists(modelPath))
         {
+            // Without the file there is no model, unless the last save wrote one.
+            if (JsonColdStoreHeads.Applies(_options))
+                _ = JsonColdStoreHeads.ReadChecked(_options, [ModelFileName]);
+
             if (!createIfMissing)
                 return false;
 
@@ -72,10 +76,13 @@ internal sealed class JsonColdStoreModelCatalog
 
     private async Task<JsonColdStoreModelDocument> ReadAsync(CancellationToken cancellationToken)
     {
-        var bytes = await JsonColdStoreAtomicFileWriter.ReadAsync(
-            _options,
-            [ModelFileName],
-            cancellationToken);
+        var bytes = (JsonColdStoreHeads.Applies(_options)
+                ? JsonColdStoreHeads.ReadChecked(_options, [ModelFileName])
+                : null)
+            ?? await JsonColdStoreAtomicFileWriter.ReadAsync(
+                _options,
+                [ModelFileName],
+                cancellationToken);
         JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "model catalog", GetModelFilePath());
         var json = DecodeDocument(bytes, JsonColdStoreFilePath.Of(ModelFileName));
         var document = JsonSerializer.Deserialize<JsonColdStoreModelDocument>(
@@ -100,6 +107,12 @@ internal sealed class JsonColdStoreModelCatalog
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(document, CatalogJsonOptions);
         var bytes = EncodeDocument(json, JsonColdStoreFilePath.Of(ModelFileName));
+        if (JsonColdStoreHeads.Applies(_options))
+        {
+            await JsonColdStoreHeads.CommitAsync(_options, _protectDocument, [ModelFileName], bytes, cancellationToken);
+            return;
+        }
+
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             _options,
             [ModelFileName],

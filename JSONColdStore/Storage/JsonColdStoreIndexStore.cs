@@ -13,10 +13,17 @@ internal sealed class JsonColdStoreIndexStore
     private readonly JsonColdStoreOptions _options;
     private readonly bool _protectDocuments;
 
-    internal JsonColdStoreIndexStore(JsonColdStoreOptions options, bool protectDocuments)
+    private readonly JsonColdStoreJournalBatch? _batch;
+
+    // With a batch, documents are staged into it and reads see what it holds.
+    internal JsonColdStoreIndexStore(
+        JsonColdStoreOptions options,
+        bool protectDocuments,
+        JsonColdStoreJournalBatch? batch = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _protectDocuments = protectDocuments;
+        _batch = batch;
     }
 
     internal async Task UpsertAsync(
@@ -98,6 +105,9 @@ internal sealed class JsonColdStoreIndexStore
         if (string.IsNullOrWhiteSpace(indexName))
             throw new ArgumentException("An index name is required.", nameof(indexName));
 
+        if (_batch is not null && _batch.TryGet(GetIndexPathSegments(entityName, indexName), out var staged))
+            return staged is not null;
+
         var path = GetIndexPath(entityName, indexName);
         return IndexDocumentFileExists(path);
     }
@@ -140,10 +150,23 @@ internal sealed class JsonColdStoreIndexStore
         CancellationToken cancellationToken)
     {
         var path = GetIndexPath(entityName, indexName);
-        if (!IndexDocumentFileExists(path))
+        var segments = GetIndexPathSegments(entityName, indexName);
+        byte[]? bytes = null;
+        if (_batch is not null && _batch.TryGet(segments, out var staged))
+        {
+            bytes = staged;
+        }
+        else if (IndexDocumentFileExists(path) || JsonColdStoreHeads.Applies(_options))
+        {
+            // With heads, a document that was saved has to be there, as it was saved.
+            bytes = JsonColdStoreHeads.Applies(_options)
+                ? JsonColdStoreHeads.ReadChecked(_options, segments)
+                : await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
+        }
+
+        if (bytes is null)
             return new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
 
-        var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
         // With RequireEncryptedStore a plain index file is not one the store wrote. Rebuild replaces it unread.
         if (_options.Encryption?.RequireEncryptedStore == true
             && !JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
@@ -167,14 +190,31 @@ internal sealed class JsonColdStoreIndexStore
         JsonColdStoreIndexDocument document,
         CancellationToken cancellationToken)
     {
-        var json = JsonSerializer.SerializeToUtf8Bytes(document, IndexJsonOptions);
-        var bytes = EncodeDocument(json, JsonColdStoreFilePath.Of([.. GetIndexPathSegments(entityName, indexName)]));
+        var segments = GetIndexPathSegments(entityName, indexName);
+        var bytes = Serialize(segments, document);
+        if (_batch is not null)
+        {
+            _batch.Stage(segments, bytes);
+            return;
+        }
+
+        if (JsonColdStoreHeads.Applies(_options))
+        {
+            await JsonColdStoreHeads.CommitAsync(_options, _protectDocuments, segments, bytes, cancellationToken);
+            return;
+        }
+
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             _options,
-            GetIndexPathSegments(entityName, indexName),
+            segments,
             bytes,
             cancellationToken);
     }
+
+    internal byte[] Serialize(string[] target, JsonColdStoreIndexDocument document) =>
+        EncodeDocument(
+            JsonSerializer.SerializeToUtf8Bytes(document, IndexJsonOptions),
+            JsonColdStoreFilePath.Of(target));
 
     // In a store whose files are bound, a document is an envelope with either key.
     private byte[] EncodeDocument(ReadOnlySpan<byte> json, JsonColdStoreFilePath place) =>

@@ -13,6 +13,15 @@ internal static class JsonColdStoreNameEncoder
 
     internal static int GetRecordFileNameLength(string recordId) => EncodePathSegment(recordId).Length + ".jcs".Length;
 
+    // A record file's name without extension, and the id it holds. Record names are made and read only here and in
+    // the record store.
+    internal static string EncodeRecordName(string recordId) => EncodePathSegment(recordId);
+
+    internal static string DecodeRecordName(string name) => DecodePathSegment(name);
+
+    internal static bool FitsFileNames(IEnumerable<string> pathSegments) =>
+        pathSegments.All(segment => segment.Length <= MaxFileNameLength);
+
     internal static string EncodePathSegment(string value)
     {
         if (string.IsNullOrWhiteSpace(value))

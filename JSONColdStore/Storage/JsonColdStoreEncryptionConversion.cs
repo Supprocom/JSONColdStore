@@ -168,7 +168,7 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         var encrypt = options.Encryption is not null && !metadata.Policy.EncryptionEnabled;
         var addKey = options.Integrity.Key is not null && !metadata.KeyedChecksums;
-        var rewrite = encrypt || addKey || metadata.FileFormat < JsonColdStoreFileBinding.BoundFormat;
+        var rewrite = encrypt || addKey || metadata.FileFormat < JsonColdStoreFileBinding.CheckedFormat;
 
         // In a store that was already encrypted, a plain file is one reads refuse when encryption is required.
         var plain = !encrypt && !metadata.EncryptionPending && options.Encryption is not null
@@ -189,7 +189,7 @@ internal sealed class JsonColdStoreEncryptionConversion
             {
                 Policy = metadata.Policy with { EncryptionEnabled = metadata.Policy.EncryptionEnabled || encrypt },
                 EncryptionPending = metadata.EncryptionPending || encrypt,
-                FileFormat = JsonColdStoreFileBinding.BoundFormat,
+                FileFormat = JsonColdStoreFileBinding.CheckedFormat,
                 FileFormatPending = true,
                 KeyedChecksums = metadata.KeyedChecksums || addKey,
             };
@@ -217,6 +217,10 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         var conversion = new JsonColdStoreEncryptionConversion(options, settings, legacyFolders);
         var files = await conversion.ConvertAsync(cancellationToken).ConfigureAwait(false);
+        // What the files hold is written down before others are refused.
+        await JsonColdStoreHeads.RebuildAsync(options, metadata.Policy.EncryptionEnabled, cancellationToken)
+            .ConfigureAwait(false);
+        settings.AfterStep?.Invoke("heads");
         if (conversion._undecryptable.Count > 0)
         {
             // Written also with the event log off: nothing else tells that files were left as they were.
