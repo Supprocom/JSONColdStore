@@ -35,7 +35,7 @@ public sealed class JsonColdStoreKeyEqualityTests
             var wanted = new[] { 1.000m, 7m };
             Assert.Equal(["one"], context.Decimals.Where(row => wanted.Contains(row.Id)).Select(row => row.Name).ToArray());
             Assert.Equal(1, context.Decimals.Where(row => row.Id == 1.00m).ExecuteUpdate(update => update.SetProperty(row => row.Name, "changed")));
-            Assert.Equal("changed", context.Decimals.Single(row => row.Id == 1m).Name);
+            Assert.Equal("changed", context.Decimals.AsNoTracking().Single(row => row.Id == 1m).Name);
         }
     }
 
