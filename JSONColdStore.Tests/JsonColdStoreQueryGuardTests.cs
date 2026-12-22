@@ -205,7 +205,7 @@ public sealed class JsonColdStoreQueryGuardTests
         Assert.Equal([1], hosts.Where(h => h.Items.Any(i => i.Qty > 1)).Select(h => h.Id).ToList());
         Assert.Equal(1, hosts.Count(h => h.Items.Count > 0));
         Assert.Equal([2, 1], hosts.OrderBy(h => h.Home!.Street).Select(h => h.Id).ToList());
-        Assert.Equal(["a", null], hosts.OrderBy(h => h.Id).Select(h => h.Home!.Street).ToList());
+        Assert.Equal(["a", null], hosts.OrderBy(h => h.Id).Select(h => h.Home!.Street).ToList().Select(street => (string?)street));
         Assert.Equal(["a", null], hosts.OrderBy(h => h.Id).Select(h => h.Home).ToList().Select(home => home?.Street));
 
         var refused = Assert.Throws<NotSupportedException>(
