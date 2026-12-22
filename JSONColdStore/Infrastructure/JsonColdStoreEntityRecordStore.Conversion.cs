@@ -395,13 +395,18 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             }
         }
 
+        // The index values are those of the entity as it reads: a property that the file doesn't hold has what the
+        // class gives it, as a later save writes it.
+        var entity = DeserializeEntity(record, descriptor, checkFileName: false)
+            ?? throw new InvalidDataException(
+                $"The JSONColdStore record for '{descriptor.EntityName}' deserialized to null.");
         return new ConvertedRecord(
             descriptor,
             record.RecordId,
             document,
             descriptor.Key.Properties.Select(property => values.GetValueOrDefault(property.Name)).ToArray(),
             descriptor.Indexes
-                .Select(index => index.Properties.Select(property => values.GetValueOrDefault(property.Name)).ToArray())
+                .Select(index => index.Properties.Select(property => property.GetValue(entity)).ToArray())
                 .ToArray());
     }
 

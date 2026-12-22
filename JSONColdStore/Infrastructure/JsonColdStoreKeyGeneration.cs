@@ -143,8 +143,9 @@ internal static class JsonColdStoreKeyGeneration
 
     // A removal of records that doesn't come through a save (Repair sets damaged ones aside) would take their
     // numbers with it in a store that has no counter yet. From the record names alone: a damaged record can't be
-    // opened.
-    internal static async Task CreateMissingCountersAsync(
+    // opened. Where the counter file can't be read, nothing is written and the numbers are returned, so that the
+    // caller writes them together with the row version once the records are read.
+    internal static async Task<IReadOnlyDictionary<string, ulong>?> CreateMissingCountersAsync(
         JsonColdStoreOptions options,
         IModel model,
         JsonColdStoreModelDescriptor descriptors,
@@ -152,14 +153,15 @@ internal static class JsonColdStoreKeyGeneration
         CancellationToken cancellationToken)
     {
         Dictionary<string, ulong> counters;
+        var unreadable = false;
         try
         {
             counters = await JsonColdStoreCounters.ReadAsync(options, cancellationToken).ConfigureAwait(false);
         }
         catch (InvalidDataException)
         {
-            // Repair writes an unreadable counter file anew.
-            return;
+            counters = new Dictionary<string, ulong>(StringComparer.Ordinal);
+            unreadable = true;
         }
 
         var changed = false;
@@ -200,8 +202,13 @@ internal static class JsonColdStoreKeyGeneration
             }
         }
 
+        if (unreadable)
+            return counters;
+
         if (changed)
             await JsonColdStoreCounters.WriteAsync(options, counters, cancellationToken).ConfigureAwait(false);
+
+        return null;
     }
 
     // The key's number from its part of a record name. The name of a converted key holds the stored value.

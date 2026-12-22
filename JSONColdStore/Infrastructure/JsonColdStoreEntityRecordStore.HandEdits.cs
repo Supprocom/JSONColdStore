@@ -423,9 +423,11 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             {
                 await AbsorbHandEditsAsync(descriptor, logger, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            catch (Exception exception) when ((exception is IOException or UnauthorizedAccessException)
+                && !_modelDescriptor.TypesOfHierarchy(descriptor).Any(type => type.Indexes.Any(index => index.IsUnique)))
             {
-                // A folder of one type that can't be looked at doesn't stop the save of another: its own save fails.
+                // A unique value can't be judged without these records, so such a type stops the save. Elsewhere a
+                // folder of one type that can't be looked at doesn't stop the save of another.
                 WarnNotTaken(logger, $"The records of '{descriptor.EntityName}' can't be looked at for changes made by hand: {exception.Message}");
             }
         }
