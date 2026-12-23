@@ -135,19 +135,29 @@ internal static class JsonColdStoreUnknownNames
                 if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
                     continue;
 
+                string name;
                 try
                 {
-                    var name = JsonColdStoreNameEncoder.DecodePathSegment(directory.Name);
-                    if (known.Contains(JsonColdStoreEntityNames.WithoutAssemblyParts(name)))
-                        continue;
+                    name = JsonColdStoreNameEncoder.DecodePathSegment(directory.Name);
+                }
+                catch (InvalidDataException)
+                {
+                    // Not a folder of a type.
+                    continue;
+                }
 
+                if (known.Contains(JsonColdStoreEntityNames.WithoutAssemblyParts(name)))
+                    continue;
+
+                try
+                {
                     var count = records.ListRecordIds(name).Count();
                     if (count > 0)
                         found.Add($"'{name}' ({count} records)");
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException)
                 {
-                    // Not a folder of records, or one that can't be listed: it is not what is looked for here.
+                    found.Add($"'{name}' (its records can't be listed)");
                 }
             }
         }
@@ -339,9 +349,10 @@ internal static class JsonColdStoreUnknownNames
         if (text is null)
             return info;
 
-        var derived = options.DerivedTypes.FirstOrDefault(candidate =>
-            JsonSerializer.Serialize(candidate.TypeDiscriminator) == text);
-        return derived.DerivedType is null ? null : TypeOf(derived.DerivedType);
+        return options.DerivedTypes
+            .Where(candidate => JsonSerializer.Serialize(candidate.TypeDiscriminator) == text)
+            .Select(candidate => TypeOf(candidate.DerivedType))
+            .FirstOrDefault();
     }
 
     private static JsonTypeInfo? TypeOf(Type type)
