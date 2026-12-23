@@ -31,6 +31,7 @@ Fixed: changes inside own classes were not saved, and their members without a pu
 Fixed: queries with missing related values, and paging followed by further steps, now answer as EF Core does.
 Fixed: a unique value freed by a change can be taken by another record in the same save.
 Fixed: records changed by hand are found by queries and not overwritten by saves.
+Fixed: of two ThenIncludes under the same navigation, only the last one's records were loaded.
 Fixed: AutoInclude was ignored. It is applied now, and IgnoreAutoIncludes leaves it out.
 Fixed: Include from the principal side of a one-to-one relationship stopped with an error.
 Fixed: a composite index was not used, and a lookup by a composite key needed a full scan.

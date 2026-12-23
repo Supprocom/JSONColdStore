@@ -316,6 +316,21 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
     }
 
     [Fact]
+    public async Task TwoThenIncludesUnderOneNavigationBothStayLoaded()
+    {
+        await SeedBlog<BlogModel>();
+        await using var context = Open<BlogModel>();
+        var blog = await context.Set<Blog>()
+            .Include(b => b.Posts).ThenInclude(p => p.Comments)
+            .Include(b => b.Posts).ThenInclude(p => p.Likes)
+            .AsNoTracking()
+            .SingleAsync(b => b.Id == 1);
+        var post = Assert.Single(blog.Posts);
+        Assert.Single(post.Comments);
+        Assert.Single(post.Likes);
+    }
+
+    [Fact]
     public async Task RelationshipsFoundByNamingConventionsWork()
     {
         await Save<ConventionModel>(new Shelf { Id = 1, Books = [new Book { Id = 1 }], Tags = [new Mark { Id = 1 }] });
@@ -415,7 +430,7 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
         {
             Id = 1,
             Title = "t",
-            Posts = [new Post { Id = 1, Comments = [new Comment { Id = 1, Text = "c" }] }],
+            Posts = [new Post { Id = 1, Comments = [new Comment { Id = 1, Text = "c" }], Likes = [new Like { Id = 1 }] }],
             Setting = new Setting { Id = 1, Text = "s" },
         });
 
@@ -584,6 +599,15 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
         public Blog? Blog { get; set; }
 
         public List<Comment> Comments { get; set; } = [];
+
+        public List<Like> Likes { get; set; } = [];
+    }
+
+    public class Like
+    {
+        public int Id { get; set; }
+
+        public int PostId { get; set; }
     }
 
     public class Comment
@@ -706,6 +730,7 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
             model.Entity<Blog>().HasMany(e => e.Posts).WithOne(e => e.Blog).HasForeignKey(e => e.BlogId);
             model.Entity<Blog>().HasOne(e => e.Setting).WithOne().HasForeignKey<Setting>(e => e.BlogId);
             model.Entity<Post>().HasMany(e => e.Comments).WithOne().HasForeignKey(e => e.PostId);
+            model.Entity<Post>().HasMany(e => e.Likes).WithOne().HasForeignKey(e => e.PostId);
         }
     }
 
