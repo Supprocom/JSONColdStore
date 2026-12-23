@@ -50,6 +50,12 @@ internal static class JsonColdStoreLegacyRecordNames
             var dot = recordId.IndexOf('.');
             if (JsonColdStoreNameEncoder.IsReservedDeviceName(dot < 0 ? recordId : recordId[..dot]))
                 return false;
+
+            // The system may take more names for a device, "con " with a space at the end or "CONIN$" for example. Its path
+            // is then not the one in the folder, and no such file can be there either.
+            var path = @"C:\store\" + recordId + ".json";
+            if (!string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal))
+                return false;
         }
 
         return string.Equals(Path.GetFileName(recordId), recordId, StringComparison.Ordinal);
