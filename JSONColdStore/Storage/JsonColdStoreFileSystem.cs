@@ -49,6 +49,13 @@ internal static class JsonColdStoreFileSystem
         }
     }
 
+    /// <summary>
+    /// Whether the error says that no file can have the name: too long, which Windows reports for one of its parts as an
+    /// invalid name (ERROR_INVALID_NAME).
+    /// </summary>
+    internal static bool NoFileCanHaveTheName(IOException exception) =>
+        exception is PathTooLongException || exception.HResult == unchecked((int)0x8007007B);
+
     /// <summary>The attributes, or null when the path isn't there. Any other failure is an <see cref="IOException"/> naming the path.</summary>
     internal static FileAttributes? TryGetAttributes(string path)
     {
@@ -67,6 +74,10 @@ internal static class JsonColdStoreFileSystem
         catch (Exception exception) when (exception is PathTooLongException or ArgumentException or NotSupportedException)
         {
             // What File.Exists answers false for: a name that is too long or has characters a path can't have is not there.
+            return null;
+        }
+        catch (IOException exception) when (NoFileCanHaveTheName(exception))
+        {
             return null;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)

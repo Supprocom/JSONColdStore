@@ -17,6 +17,11 @@ internal static class JsonColdStoreFileGuard
         {
             return;
         }
+        // A text key can give a name no file can have; nothing is there.
+        catch (IOException exception) when (JsonColdStoreFileSystem.NoFileCanHaveTheName(exception))
+        {
+            return;
+        }
         catch (IOException)
         {
             throw new JsonColdStoreUnsafePathException(message);
