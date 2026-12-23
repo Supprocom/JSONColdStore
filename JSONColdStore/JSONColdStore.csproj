@@ -32,6 +32,9 @@ Fixed: queries with missing related values, and paging followed by further steps
 Fixed: a unique value freed by a change can be taken by another record in the same save.
 Fixed: records changed by hand are found by queries and not overwritten by saves.
 Fixed: records of the old layout could be left out or lost.
+Fixed: owned objects held inside a record of the old layout were not imported.
+Fixed: shared-type entities (SharedTypeEntity) can be queried and read back.
+Changed: navigations on a shared-type entity with a class of its own are refused at first use.
 Fixed: records of a generic entity type were no longer found after the assembly version of a type argument changed.
 Fixed: repair, EnsureDeleted and the conversion to a key are safer against lost records and saves from other processes.
 Known limit: a record file added by hand under another name than the library's is not found by its key.
