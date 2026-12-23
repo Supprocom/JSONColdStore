@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <Compile Remove="PublishedApp/**" />
+    <None Include="Stores/**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

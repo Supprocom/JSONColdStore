@@ -305,6 +305,10 @@ internal sealed record JsonColdStoreEntityDescriptor(
 
     internal IEntityType? EntityType { get; init; }
 
+    // Join rows and dictionary types have no class of their own to fill. An owned class that is owned more than once
+    // is a shared type to EF too, but its records are objects of that class.
+    internal bool IsReadAsDictionary => IsSharedType && EntityType?.IsOwned() != true;
+
     internal IStructuralTypeMaterializerSource? Materializer { get; init; }
 
     internal DbContext? Context { get; init; }
