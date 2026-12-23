@@ -1,10 +1,12 @@
 using System.Buffers;
 using System.Globalization;
 using System.Linq.Expressions;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
@@ -122,6 +124,120 @@ internal sealed class JsonColdStoreEntityRecordStore
             DeleteLegacyRecord(descriptor, recordId);
     }
 
+    // A save replaces the record that an old-layout file holds: what the file holds beyond it is kept first.
+    private async Task ReplaceOldFileOfKeyAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId,
+        CancellationToken cancellationToken)
+    {
+        if (await OldFileHoldsAnotherKeyAsync(descriptor, recordId, cancellationToken))
+            return;
+
+        await ImportEmbeddedOwnedAsync(descriptor, recordId, cancellationToken);
+        DeleteLegacyRecord(descriptor, recordId);
+    }
+
+    // A record of the old layout holds its owned objects inside itself. They get records of their own before its file
+    // goes, so a process that stops in between finds the file again. A record that is already there is the newer one.
+    private async Task ImportEmbeddedOwnedAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        string legacyRecordId,
+        CancellationToken cancellationToken)
+    {
+        if (descriptor.IsSharedType
+            || descriptor.EntityType?.GetNavigations().Any(IsOwnedByThis) != true
+            || !_session.LegacyRecords.RecordExists(descriptor, legacyRecordId))
+        {
+            return;
+        }
+
+        var payload = await _session.LegacyRecords.ReadRecordAsync(descriptor, legacyRecordId, cancellationToken);
+        JsonDocument document;
+        object? owner;
+        try
+        {
+            document = JsonDocument.Parse(payload);
+            owner = DeserializeEntity(payload, descriptor);
+        }
+        catch (JsonException)
+        {
+            // A file that can't be read as a record goes, as before.
+            return;
+        }
+
+        using (document)
+        {
+            if (owner is not null && document.RootElement.ValueKind == JsonValueKind.Object)
+                await ImportEmbeddedOwnedAsync(owner, descriptor, document.RootElement, cancellationToken);
+        }
+    }
+
+    private static bool IsOwnedByThis(INavigation navigation) =>
+        navigation.ForeignKey.IsOwnership && !navigation.IsOnDependent;
+
+    private async Task ImportEmbeddedOwnedAsync(
+        object owner,
+        JsonColdStoreEntityDescriptor descriptor,
+        JsonElement json,
+        CancellationToken cancellationToken)
+    {
+        foreach (var navigation in descriptor.EntityType!.GetNavigations().Where(IsOwnedByThis))
+        {
+            if (!TryGetJsonProperty(json, navigation.Name, out var value) || value.ValueKind == JsonValueKind.Null)
+                continue;
+
+            var target = _modelDescriptor.FindEntity(navigation.TargetEntityType);
+            var foreignKey = navigation.ForeignKey.Properties.Select(property => property.Name).ToArray();
+            var principalKey = navigation.ForeignKey.PrincipalKey.Properties.Select(property => property.Name).ToArray();
+            JsonElement[] items = navigation.IsCollection ? [.. value.EnumerateArray()] : [value];
+            var recordIds = new HashSet<string>(StringComparer.Ordinal);
+            for (var position = 0; position < items.Length; position++)
+            {
+                var item = items[position];
+                if (item.ValueKind == JsonValueKind.Null)
+                    continue;
+
+                // Read as its class, also where the class is owned more than once.
+                var owned = DeserializeEntity(
+                        Encoding.UTF8.GetBytes(item.GetRawText()),
+                        target with { IsSharedType = false })
+                    ?? throw new InvalidDataException(
+                        $"An owned object of '{descriptor.EntityName}.{navigation.Name}' in the old layout can't be read.");
+                for (var part = 0; part < foreignKey.Length; part++)
+                {
+                    target.FindProperty(foreignKey[part]).SetValue(
+                        owned,
+                        descriptor.FindProperty(principalKey[part]).GetValue(owner));
+                }
+
+                // An item that the old record gives no number is numbered by its place in the list.
+                foreach (var name in target.Key.PropertyNames.Except(foreignKey))
+                {
+                    var property = target.FindProperty(name);
+                    var type = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
+                    if (!TryGetJsonProperty(item, name, out _)
+                        && (type == typeof(int) || type == typeof(long) || type == typeof(short)))
+                    {
+                        property.SetValue(owned, Convert.ChangeType(position + 1, type, CultureInfo.InvariantCulture));
+                    }
+                }
+
+                var recordId = target.CreateRecordIdFromEntity(owned);
+                if (!recordIds.Add(recordId))
+                {
+                    throw new InvalidDataException(
+                        $"Two items of '{descriptor.EntityName}.{navigation.Name}' in one record of the old layout "
+                        + "have the same key.");
+                }
+
+                if (!_session.Records.RecordExists(target.EntityName, recordId))
+                    await WriteEntityAsync(owned, target, ignoredRecordIds: null, cancellationToken);
+
+                await ImportEmbeddedOwnedAsync(owned, target, item, cancellationToken);
+            }
+        }
+    }
+
     // A file of the old layout goes with the record of its key: one under the same name that holds another key
     // is a record of its own. A file that can't be read as a record goes, as before.
     private async Task<bool> OldFileHoldsAnotherKeyAsync(
@@ -225,7 +341,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             async token =>
             {
                 await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry, token);
-                await DeleteOldFileOfKeyAsync(descriptor, recordId, token);
+                await ReplaceOldFileOfKeyAsync(descriptor, recordId, token);
             },
             cancellationToken);
     }
@@ -252,7 +368,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             async token =>
             {
                 await UpsertIndexesAsync(write.Descriptor, write.RecordId, write.IndexValues, token);
-                await DeleteOldFileOfKeyAsync(write.Descriptor, write.RecordId, token);
+                await ReplaceOldFileOfKeyAsync(write.Descriptor, write.RecordId, token);
             },
             cancellationToken);
     }
@@ -735,6 +851,7 @@ internal sealed class JsonColdStoreEntityRecordStore
             var currentRecordId = descriptor.CreateRecordIdFromEntity(entity);
             if (currentRecordIds.Contains(currentRecordId))
             {
+                await ImportEmbeddedOwnedAsync(descriptor, legacyRecord.RecordId, cancellationToken);
                 DeleteLegacyRecord(descriptor, legacyRecord.RecordId);
                 await CommitAsync(cancellationToken);
                 continue;
@@ -746,6 +863,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 ignoredRecordIds: null,
                 cancellationToken);
             currentRecordIds.Add(currentRecordId);
+            await ImportEmbeddedOwnedAsync(descriptor, legacyRecord.RecordId, cancellationToken);
             DeleteLegacyRecord(descriptor, legacyRecord.RecordId);
             await CommitAsync(cancellationToken);
             imported++;
@@ -1275,6 +1393,7 @@ internal sealed class JsonColdStoreEntityRecordStore
                 else
                 {
                     await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry: null, cancellationToken);
+                    await ImportEmbeddedOwnedAsync(descriptor, recordId, cancellationToken);
                 }
 
                 await DeleteOldFileOfKeyAsync(descriptor, recordId, cancellationToken);
