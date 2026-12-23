@@ -65,6 +65,10 @@ internal static class JsonColdStoreIndexLookup
                 : null;
         }
 
+        // No record is stored under an empty text, so none can be equal to it.
+        if (converted is string or char && string.IsNullOrWhiteSpace(converted.ToString()))
+            return new JsonColdStoreLookup(JsonColdStoreLookupKind.None, converted, ExactText: false);
+
         return Classify(converted) switch
         {
             TextKind.Exact => new JsonColdStoreLookup(JsonColdStoreLookupKind.Key, converted, ExactText: !IsNullText(converted)),
