@@ -1066,9 +1066,9 @@ internal sealed class JsonColdStoreEntityRecordStore
 
             await DeleteOldFileOfKeyAsync(descriptor, recordId, cancellationToken);
         }
-        catch (Exception exception) when (exception is JsonException or InvalidDataException
-            or InvalidOperationException or NotSupportedException or FormatException or ArgumentException
-            or System.Security.Cryptography.CryptographicException)
+        // Working out the index values runs the class's own code, which can throw anything.
+        catch (Exception exception) when (exception is not (IOException or UnauthorizedAccessException
+            or OperationCanceledException or JsonColdStoreUnsafePathException or OutOfMemoryException))
         {
             // A file system error is not caught: the pending file stays for the next writer.
             return false;

@@ -580,19 +580,23 @@ internal sealed class JsonColdStoreRecordStore
         Func<string, string, CancellationToken, Task<bool>>? finishSave,
         CancellationToken cancellationToken)
     {
+        string? entityName = null;
+        string? recordId = null;
         if (finishSave is not null
             && manifest.TargetPathSegments is ["entities", var entity, "records", var file]
             && file.EndsWith(".jcs", StringComparison.Ordinal)
-            && !(TryDecodeName(entity, out var entityName)
-                && TryDecodeName(file[..^".jcs".Length], out var recordId)
+            && !(TryDecodeName(entity, out entityName)
+                && TryDecodeName(file[..^".jcs".Length], out recordId)
                 && await finishSave(entityName, recordId, cancellationToken)))
         {
             await MoveManifestToFailedAsync(manifestPath, cancellationToken);
             // Written also with the event log off: nothing else tells that the save was not finished.
             await _eventLog.AppendAsync(
                 "manifest.failed",
+                entityName: entityName,
+                recordId: recordId,
                 manifestId: manifest.ManifestId,
-                detail: "save-not-finished",
+                detail: "save-not-finished: the indexes of this record may be behind; run the index rebuild",
                 cancellationToken: cancellationToken,
                 evenIfDisabled: true);
             return false;
