@@ -18,7 +18,10 @@ public sealed class JsonColdStoreEmptyKeyFilterTests
         Assert.Empty(await context.Notes.AsNoTracking().Where(note => note.Id == empty).ToListAsync());
         Assert.Empty(await context.Notes.AsNoTracking().Where(note => new[] { empty }.Contains(note.Id)).ToListAsync());
         Assert.Equal(0, await context.Notes.CountAsync(note => note.Id == empty));
-        Assert.Equal("a", Assert.Single(await context.Notes.AsNoTracking().Where(note => note.Id != empty).ToListAsync()).Id);
+
+        // Every other row is found by reading them all, which the store has to allow.
+        await using var scanning = new EmptyKeyContext(directory, scans: true);
+        Assert.Equal("a", Assert.Single(await scanning.Notes.AsNoTracking().Where(note => note.Id != empty).ToListAsync()).Id);
     }
 
     public sealed class Note
@@ -26,11 +29,16 @@ public sealed class JsonColdStoreEmptyKeyFilterTests
         public string Id { get; set; } = "";
     }
 
-    private sealed class EmptyKeyContext(string directory) : DbContext
+    private sealed class EmptyKeyContext(string directory, bool scans = false) : DbContext
     {
         public DbSet<Note> Notes => Set<Note>();
 
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
-            options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+            options.UseJsonColdStoreDatabase(directory, store =>
+            {
+                store.UseFsyncOnWrite(false);
+                if (scans)
+                    store.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
+            });
     }
 }

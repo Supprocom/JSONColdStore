@@ -107,7 +107,8 @@ public sealed class JsonColdStoreKeyedJournalTests
         Assert.Equal(["four", "renamed", "three"], await NamesAsync(root, keys));
 
         await using (var context = new KeyedContext(root, keys))
-            Assert.Equal(3, await context.Items.ExecuteUpdateAsync(set => set.SetProperty(item => item.Name, "all")));
+            Assert.Equal(3, await context.Items.Where(item => item.Id > 0)
+                .ExecuteUpdateAsync(set => set.SetProperty(item => item.Name, "all")));
 
         Assert.Equal(before + 3, Commits(root));
         Assert.Equal(["all", "all", "all"], await NamesAsync(root, keys));

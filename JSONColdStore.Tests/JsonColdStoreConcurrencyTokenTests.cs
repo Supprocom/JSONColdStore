@@ -202,8 +202,11 @@ public sealed class JsonColdStoreConcurrencyTokenTests
 
         theirs.Text = "stale";
         var error = Assert.Throws<DbUpdateConcurrencyException>(() => second.SaveChanges());
-        Assert.Contains("10", error.Message, StringComparison.Ordinal);
+        // Sensitive data logging is off: the type is named, the key is not.
+        Assert.Contains("Versioned", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("10", error.Message, StringComparison.Ordinal);
         var entry = Assert.Single(error.Entries);
+        Assert.Same(theirs, entry.Entity);
         entry.Reload();
         Assert.Equal("again", theirs.Text);
         var reloaded = theirs.Unsigned;
