@@ -141,7 +141,9 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             .OrderBy(navigation => navigation.Name, StringComparer.Ordinal)
             .ToArray();
         var collectionNavigations = entityType.GetNavigations()
-            .Where(navigation => navigation.IsCollection && !navigation.IsOnDependent)
+            // Also the principal's side of a one-to-one: its record is found as those of a collection are.
+            .Where(navigation => !navigation.IsOnDependent
+                && (navigation.IsCollection || !navigation.ForeignKey.IsOwnership))
             .Select(CreateCollectionNavigationDescriptor)
             .Where(navigation => navigation is not null)
             .Cast<JsonColdStoreCollectionNavigationDescriptor>()
@@ -275,7 +277,10 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             navigation.TargetEntityType.ClrType,
             propertyInfo,
             navigation.ForeignKey.Properties.Select(property => property.Name).ToArray(),
-            navigation.ForeignKey.PrincipalKey.Properties.Select(property => property.Name).ToArray());
+            navigation.ForeignKey.PrincipalKey.Properties.Select(property => property.Name).ToArray())
+        {
+            IsReference = !navigation.IsCollection,
+        };
     }
 }
 
@@ -945,8 +950,17 @@ internal sealed record JsonColdStoreCollectionNavigationDescriptor(
                 : keyValues;
     }
 
+    // The principal's side of a one-to-one: one record, not a collection.
+    internal bool IsReference { get; init; }
+
     internal void SetCollection(object entity, IReadOnlyList<object> values)
     {
+        if (IsReference)
+        {
+            PropertyInfo.SetValue(entity, values.Count > 0 ? values[0] : null);
+            return;
+        }
+
         JsonColdStoreCollectionAccessor.Set(PropertyInfo, Name, TargetClrType, entity, values);
     }
 }

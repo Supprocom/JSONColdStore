@@ -31,6 +31,9 @@ Fixed: changes inside own classes were not saved, and their members without a pu
 Fixed: queries with missing related values, and paging followed by further steps, now answer as EF Core does.
 Fixed: a unique value freed by a change can be taken by another record in the same save.
 Fixed: records changed by hand are found by queries and not overwritten by saves.
+Fixed: AutoInclude was ignored. It is applied now, and IgnoreAutoIncludes leaves it out.
+Fixed: Include from the principal side of a one-to-one relationship stopped with an error.
+Fixed: a composite index was not used, and a lookup by a composite key needed a full scan.
 Fixed: no other process saves into a store that EnsureDeleted is deleting, and a stopped deletion can be done again.
 Fixed: a store isn't converted while another key id than the one of its files is configured.
 Fixed: loading a record again with Include overwrote relationships that were changed and not saved yet, and could empty a reference.

@@ -924,6 +924,28 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         return results;
     }
 
+    internal async Task<IReadOnlyList<TEntity>> ReadEntitiesByCompositeIndexAsync<TEntity>(
+        IReadOnlyList<string> propertyNames,
+        object?[] indexValues,
+        CancellationToken cancellationToken = default)
+        where TEntity : class
+    {
+        var results = new List<TEntity>();
+        foreach (var type in _modelDescriptor.TypesToRead(_modelDescriptor.FindEntity(typeof(TEntity))))
+        {
+            var index = type.Indexes.First(candidate =>
+                candidate.PropertyNames.SequenceEqual(propertyNames, StringComparer.Ordinal));
+            results.AddRange(await ReadByIndexKeyAsync<TEntity>(
+                type,
+                index,
+                index.CreateIndexKeyFromValues(indexValues),
+                cancellationToken,
+                maxResults: null).ConfigureAwait(false));
+        }
+
+        return results;
+    }
+
     private async Task<IReadOnlyList<TEntity>> ReadOwnEntitiesByIndexAsync<TEntity>(
         JsonColdStoreEntityDescriptor descriptor,
         string propertyName,
@@ -933,13 +955,28 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         where TEntity : class
     {
         var index = descriptor.FindSinglePropertyIndex(propertyName);
+        return await ReadByIndexKeyAsync<TEntity>(
+            descriptor,
+            index,
+            index.CreateIndexKeyFromValues(indexValue),
+            cancellationToken,
+            maxResults).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<TEntity>> ReadByIndexKeyAsync<TEntity>(
+        JsonColdStoreEntityDescriptor descriptor,
+        JsonColdStoreIndexDescriptor index,
+        string indexKey,
+        CancellationToken cancellationToken,
+        int? maxResults)
+        where TEntity : class
+    {
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
         if (maxResults <= 0)
             return [];
 
-        var indexKey = index.CreateIndexKeyFromValues(indexValue);
         // The model changed and nothing has been saved since: the records answer, as in a LINQ query.
-        if (IsIndexStale(descriptor, propertyName))
+        if (IsIndexStale(descriptor, index))
         {
             var matching = new List<TEntity>();
             await foreach (var entity in ScanOwnEntitiesAsync(descriptor, cancellationToken))
@@ -2221,6 +2258,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     /// Whether the index on the property cannot be trusted because the model changed since the
     /// store's files were last arranged for it.
     /// </summary>
+    internal bool IsIndexStale(JsonColdStoreEntityDescriptor descriptor, JsonColdStoreIndexDescriptor index) =>
+        _staleIndexes.Contains(StaleKey(descriptor, index));
+
     internal bool IsIndexStale(JsonColdStoreEntityDescriptor descriptor, string propertyName) =>
         descriptor.Indexes.Any(index =>
             index.PropertyNames.Length == 1
