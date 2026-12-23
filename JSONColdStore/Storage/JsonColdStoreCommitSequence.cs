@@ -91,8 +91,9 @@ internal static class JsonColdStoreCommitSequence
     internal static Task<TResult> ReadConsistentAsync<TResult>(
         JsonColdStoreOptions options,
         Func<CancellationToken, Task<TResult>> read,
-        CancellationToken cancellationToken) =>
-        ReadConsistentAsync(options, read, atStep: null, cancellationToken);
+        CancellationToken cancellationToken,
+        Infrastructure.JsonColdStoreModelDescriptor? model = null) =>
+        ReadConsistentAsync(options, read, atStep: null, cancellationToken, model);
 
     /// <summary>
     /// The same read, with <paramref name="atStep"/> called between its steps so a test can let a save
@@ -102,7 +103,8 @@ internal static class JsonColdStoreCommitSequence
         JsonColdStoreOptions options,
         Func<CancellationToken, Task<TResult>> read,
         Action<JsonColdStoreReadStep>? atStep,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Infrastructure.JsonColdStoreModelDescriptor? model = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(read);
@@ -122,7 +124,7 @@ internal static class JsonColdStoreCommitSequence
             {
                 // A save whose writer is gone is finished here, and the read starts again with a fresh count.
                 var (finished, noPermission) = await JsonColdStoreDatabaseSession
-                    .TryFinishPendingSaveAsync(options, cancellationToken).ConfigureAwait(false);
+                    .TryFinishPendingSaveAsync(options, cancellationToken, model).ConfigureAwait(false);
                 if (finished)
                     continue;
 

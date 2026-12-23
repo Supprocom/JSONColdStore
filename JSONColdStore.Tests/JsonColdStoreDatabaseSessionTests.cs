@@ -293,7 +293,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
     }
 
     [Fact]
-    public async Task OpenAsyncUsesPlaintextRecordWritesWhenExistingStorePolicyIsPlaintext()
+    public async Task OpenAsyncWithAKeyEncryptsAnExistingPlaintextStoreAndWritesEncryptedRecords()
     {
         var root = NewTempDirectory();
         var plainOptions = new JsonColdStoreOptionsBuilder(root)
@@ -310,24 +310,27 @@ public sealed class JsonColdStoreDatabaseSessionTests
 
         await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(encryptedOptions))
         {
-            Assert.False(session.Metadata.Policy.EncryptionEnabled);
+            Assert.True(session.Metadata.Policy.EncryptionEnabled);
+            Assert.False(session.Metadata.EncryptionPending);
             await session.Records.WriteRecordAsync(
                 "Entity",
                 "1",
-                """{"value":"policy-plain"}"""u8.ToArray());
+                """{"value":"policy-encrypted"}"""u8.ToArray());
         }
 
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
             [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1")]);
-        var recordText = Encoding.UTF8.GetString(await File.ReadAllBytesAsync(recordPath));
+        var recordBytes = await File.ReadAllBytesAsync(recordPath);
         await using var readSession = await JsonColdStoreDatabaseSession.OpenAsync(
-            plainOptions,
+            encryptedOptions,
             acquireWriterLock: false);
         var read = await readSession.Records.ReadRecordAsync("Entity", "1");
 
-        Assert.Contains("policy-plain", recordText);
-        Assert.Equal("""{"value":"policy-plain"}"""u8.ToArray(), read);
+        Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(recordBytes));
+        Assert.DoesNotContain("policy-encrypted", Encoding.UTF8.GetString(recordBytes));
+        using var document = System.Text.Json.JsonDocument.Parse(read);
+        Assert.Equal("policy-encrypted", document.RootElement.GetProperty("value").GetString());
     }
 
     [Fact]

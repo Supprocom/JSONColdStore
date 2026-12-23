@@ -215,7 +215,8 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
             _options,
             _writerLock,
             cancellationToken,
-            JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor));
+            JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor),
+            modelDescriptor);
     }
 
     // What the saves of the transaction so far leave of a record, or null when none of them touched it.
@@ -243,7 +244,8 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                         _options,
                         _writerLock,
                         cancellationToken,
-                        JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(_modelDescriptor))
+                        JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(_modelDescriptor),
+                        _modelDescriptor)
                     .ConfigureAwait(false);
                 var entityStore = new JsonColdStoreEntityRecordStore(session, _modelDescriptor);
                 await CommitOperationsAsync(entityStore, operations, cancellationToken)

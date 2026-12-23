@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using JSONColdStore.Infrastructure;
 
 namespace JSONColdStore.Storage;
 
@@ -36,13 +37,17 @@ internal sealed class JsonColdStoreEncryptionConversion
     private readonly string _root;
     private readonly HashSet<string> _legacyFolders;
     private readonly List<string> _undecryptable = [];
+    // For the pending saves of the snapshots, which their openings finish.
+    private readonly JsonColdStoreModelDescriptor? _model;
 
     private JsonColdStoreEncryptionConversion(
         JsonColdStoreOptions options,
         JsonColdStoreEncryptionConversionSettings settings,
-        IReadOnlyCollection<string>? legacyFolders)
+        IReadOnlyCollection<string>? legacyFolders,
+        JsonColdStoreModelDescriptor? model)
     {
         _legacyFolders = new HashSet<string>(legacyFolders ?? [], StringComparer.Ordinal);
+        _model = model;
         _options = options;
         _settings = settings;
         _eventLog = new JsonColdStoreEventLog(options, protectEvents: true);
@@ -180,6 +185,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         JsonColdStoreRecordStore records,
         JsonColdStoreEncryptionConversionSettings? settings,
         IReadOnlyCollection<string>? legacyFolders,
+        JsonColdStoreModelDescriptor? model,
         CancellationToken cancellationToken)
     {
         settings ??= new JsonColdStoreEncryptionConversionSettings();
@@ -249,7 +255,7 @@ internal sealed class JsonColdStoreEncryptionConversion
         if (!encrypting && !metadata.FileFormatPending)
             return new JsonColdStoreEncryptionOutcome(metadata, records);
 
-        var conversion = new JsonColdStoreEncryptionConversion(options, settings, legacyFolders);
+        var conversion = new JsonColdStoreEncryptionConversion(options, settings, legacyFolders, model);
         var files = await conversion.ConvertAsync(cancellationToken).ConfigureAwait(false);
         // What the files hold is written down before others are refused.
         await JsonColdStoreHeads.RebuildAsync(
@@ -813,7 +819,8 @@ internal sealed class JsonColdStoreEncryptionConversion
                     acquireWriterLock: true,
                     cancellationToken,
                     _legacyFolders,
-                    _settings).ConfigureAwait(false);
+                    _settings,
+                    _model).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
                 or InvalidDataException or NotSupportedException or InvalidOperationException or CryptographicException)

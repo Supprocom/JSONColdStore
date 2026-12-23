@@ -120,7 +120,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context)));
+                JsonColdStoreModelDescriptor.Create(context)),
+            model: JsonColdStoreModelDescriptor.Create(context));
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context));
@@ -147,7 +148,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context)));
+                JsonColdStoreModelDescriptor.Create(context)),
+            model: JsonColdStoreModelDescriptor.Create(context));
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context));
@@ -194,7 +196,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                 _ = await JsonColdStoreCounters.ReadAsync(session.Options, token);
                 return await entityStore.VerifyEntitiesAsync(token);
             },
-            cancellationToken);
+            cancellationToken,
+            JsonColdStoreModelDescriptor.Create(context));
         return new JsonColdStoreVerificationResult(
             result.VerifiedRecords,
             result.VerifiedLegacyRecords)
@@ -249,7 +252,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context)));
+                JsonColdStoreModelDescriptor.Create(context)),
+            model: JsonColdStoreModelDescriptor.Create(context));
         var heads = JsonColdStoreHeads.Applies(session.Options);
         // Again under the writer lock: a save may have been set aside since, also by this open.
         if (!takeFilesAsTheyAre && heads)
@@ -315,7 +319,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             storeOptions,
             acquireWriterLock: true,
             cancellationToken,
-            legacyFolders: legacyFolders);
+            legacyFolders: legacyFolders,
+            model: JsonColdStoreModelDescriptor.Create(context));
         var snapshots = new JsonColdStoreSnapshotStore(session.Options, legacyFolders);
         return await snapshots.CreateSnapshotAsync(cancellationToken);
     }

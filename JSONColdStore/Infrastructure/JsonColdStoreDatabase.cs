@@ -111,7 +111,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                modelDescriptor));
+                modelDescriptor),
+            model: modelDescriptor);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         await JsonColdStoreConcurrencyTokens.ApplyAsync(
             session.Options,

@@ -66,31 +66,37 @@ internal sealed class JsonColdStoreEntityRecordStore
         JsonColdStoreEntityDescriptor descriptor,
         string recordId,
         byte[] payload,
+        Func<CancellationToken, Task> restOfSave,
         CancellationToken cancellationToken)
     {
         if (_batch is null)
         {
-            await _session.Records.WriteRecordAsync(descriptor.EntityName, recordId, payload, cancellationToken);
+            await _session.Records.WriteRecordAsync(
+                descriptor.EntityName, recordId, payload, cancellationToken, restOfSave);
             return;
         }
 
         var hash = _session.Records.StageRecordWrite(_batch, descriptor.EntityName, recordId, payload);
         await _hashStore.SetAsync(descriptor.EntityName, recordId, hash, cancellationToken);
+        await restOfSave(cancellationToken);
     }
 
     private async Task DeleteRecordAsync(
         JsonColdStoreEntityDescriptor descriptor,
         string recordId,
+        Func<CancellationToken, Task> restOfSave,
         CancellationToken cancellationToken)
     {
         if (_batch is null)
         {
-            await _session.Records.DeleteRecordAsync(descriptor.EntityName, recordId, cancellationToken);
+            await _session.Records.DeleteRecordAsync(
+                descriptor.EntityName, recordId, cancellationToken, restOfSave);
             return;
         }
 
         _session.Records.StageRecordDelete(_batch, descriptor.EntityName, recordId);
         await _hashStore.RemoveAsync(descriptor.EntityName, recordId, cancellationToken);
+        await restOfSave(cancellationToken);
     }
 
     // The old layout's file of a record goes in the same save that replaces or deletes the record.
@@ -212,10 +218,16 @@ internal sealed class JsonColdStoreEntityRecordStore
             descriptor.CreateRecordPayload(entity, updateEntry),
             EntityWriteJsonOptions);
 
-        await WriteRecordAsync(descriptor, recordId, payload, cancellationToken);
-
-        await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry, cancellationToken);
-        await DeleteOldFileOfKeyAsync(descriptor, recordId, cancellationToken);
+        await WriteRecordAsync(
+            descriptor,
+            recordId,
+            payload,
+            async token =>
+            {
+                await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry, token);
+                await DeleteOldFileOfKeyAsync(descriptor, recordId, token);
+            },
+            cancellationToken);
     }
 
     internal async Task WriteEntityAsync(
@@ -233,14 +245,16 @@ internal sealed class JsonColdStoreEntityRecordStore
             ignoredRecordIds,
             cancellationToken);
 
-        await WriteRecordAsync(write.Descriptor, write.RecordId, write.Payload, cancellationToken);
-
-        await UpsertIndexesAsync(
+        await WriteRecordAsync(
             write.Descriptor,
             write.RecordId,
-            write.IndexValues,
+            write.Payload,
+            async token =>
+            {
+                await UpsertIndexesAsync(write.Descriptor, write.RecordId, write.IndexValues, token);
+                await DeleteOldFileOfKeyAsync(write.Descriptor, write.RecordId, token);
+            },
             cancellationToken);
-        await DeleteOldFileOfKeyAsync(write.Descriptor, write.RecordId, cancellationToken);
     }
 
     internal async Task ValidateUniqueIndexesAsync(
@@ -1185,10 +1199,15 @@ internal sealed class JsonColdStoreEntityRecordStore
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
         var recordId = descriptor.CreateRecordIdFromEntity(entity);
 
-        await DeleteRecordAsync(descriptor, recordId, cancellationToken);
-
-        await RemoveIndexesAsync(descriptor, recordId, cancellationToken);
-        await DeleteOldFileOfKeyAsync(descriptor, recordId, cancellationToken);
+        await DeleteRecordAsync(
+            descriptor,
+            recordId,
+            async token =>
+            {
+                await RemoveIndexesAsync(descriptor, recordId, token);
+                await DeleteOldFileOfKeyAsync(descriptor, recordId, token);
+            },
+            cancellationToken);
     }
 
     internal async Task DeleteEntityAsync(
@@ -1198,10 +1217,74 @@ internal sealed class JsonColdStoreEntityRecordStore
         ArgumentNullException.ThrowIfNull(delete);
 
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
-        await DeleteRecordAsync(delete.Descriptor, delete.RecordId, cancellationToken);
+        await DeleteRecordAsync(
+            delete.Descriptor,
+            delete.RecordId,
+            async token =>
+            {
+                await RemoveIndexesAsync(delete.Descriptor, delete.RecordId, token);
+                await DeleteOldFileOfKeyAsync(delete.Descriptor, delete.RecordId, token);
+            },
+            cancellationToken);
+    }
 
-        await RemoveIndexesAsync(delete.Descriptor, delete.RecordId, cancellationToken);
-        await DeleteOldFileOfKeyAsync(delete.Descriptor, delete.RecordId, cancellationToken);
+    // The rest of a save that stopped after its pending file was written, done from what is on disk, so that it can
+    // be done twice. False: the record or an index can't be used, and the pending file is to be set aside.
+    internal async Task<bool> FinishRecoveredSaveAsync(
+        string entityName,
+        string recordId,
+        CancellationToken cancellationToken)
+    {
+        var descriptor = _modelDescriptor.Entities.FirstOrDefault(
+            entity => string.Equals(entity.EntityName, entityName, StringComparison.Ordinal));
+        if (descriptor is null)
+            return true;
+
+        object? entity = null;
+        if (_session.Records.RecordExists(entityName, recordId))
+        {
+            try
+            {
+                var payload = await _session.Records.ReadRecordAsync(entityName, recordId, cancellationToken);
+                entity = VerifyPayload(payload, descriptor);
+            }
+            catch (Exception exception) when (exception
+                is not (OperationCanceledException or JsonColdStoreUnsafePathException or OutOfMemoryException))
+            {
+                return false;
+            }
+        }
+
+        try
+        {
+            await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+            if (entity is null)
+            {
+                await RemoveIndexesAsync(descriptor, recordId, cancellationToken);
+            }
+            else
+            {
+                await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry: null, cancellationToken);
+            }
+
+            await DeleteOldFileOfKeyAsync(descriptor, recordId, cancellationToken);
+            // Where the indexes of the store are saved as one unit with their heads, what was staged goes in now.
+            await CommitAsync(cancellationToken);
+        }
+        catch (Exception exception) when (exception is JsonException or InvalidDataException
+            or InvalidOperationException or NotSupportedException or FormatException or ArgumentException
+            or System.Security.Cryptography.CryptographicException)
+        {
+            // A file system error is not caught: the pending file stays for the next writer.
+            return false;
+        }
+        finally
+        {
+            // Recovery made this entity store for one save: its staged changes are not for the session's reads.
+            _session.Records.Overlay = null;
+        }
+
+        return true;
     }
 
     private async Task EnsureModelCatalogAsync(
