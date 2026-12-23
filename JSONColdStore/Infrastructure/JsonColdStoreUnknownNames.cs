@@ -1,4 +1,6 @@
+using System.Collections;
 using System.Collections.Concurrent;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -34,6 +36,8 @@ internal static class JsonColdStoreUnknownNames
     private static readonly ConditionalWeakTable<JsonColdStoreEntityDescriptor, HashSet<string>> EntityNavigations = new();
     private static readonly ConditionalWeakTable<IComplexType, Dictionary<string, Member>> ComplexMembers = new();
 
+    private static readonly ConditionalWeakTable<Type, HashSet<string>> ComputedMembers = new();
+
     private sealed record Member(Type Type, IComplexProperty? Complex);
 
     private sealed class Walk(bool writing)
@@ -47,23 +51,71 @@ internal static class JsonColdStoreUnknownNames
     }
 
     /// <summary>
-    /// Whether an added entry is an owned object that takes the place of a stored one. Any other added record starts
-    /// new, also one removed and added again under the same key, and so do the owned objects of a new owner.
+    /// The added entries that are owned objects taking the place of stored ones. Any other added record starts new,
+    /// also one removed and added again under the same key, and so do the owned objects of a new owner.
     /// </summary>
-    internal static bool ReplacesOwned(IUpdateEntry entry, IList<IUpdateEntry> entries)
+    internal static HashSet<IUpdateEntry> ReplacedOwned(IList<IUpdateEntry> entries)
     {
-        if (entry.EntityState != EntityState.Added || entry.EntityType.GetForeignKeys().FirstOrDefault(key => key.IsOwnership) is not { } ownership)
-            return false;
+        var replaced = new HashSet<IUpdateEntry>();
+        var added = entries.Where(entry => entry.EntityState == EntityState.Added).ToArray();
+        // The added owners of each ownership by their key values, built once for the save.
+        var owners = new Dictionary<IForeignKey, Dictionary<object?[], IUpdateEntry>>();
 
-        var owners = entries.Where(candidate => ownership.PrincipalEntityType.IsAssignableFrom(candidate.EntityType)
-            && ownership.PrincipalKey.Properties
-                .Select((property, index) => Equals(
-                    candidate.GetCurrentValue(property),
-                    entry.GetCurrentValue(ownership.Properties[index])))
-                .All(same => same))
-            .ToArray();
-        var added = owners.FirstOrDefault(owner => owner.EntityState == EntityState.Added);
-        return added is null || ReplacesOwned(added, entries);
+        IUpdateEntry? AddedOwner(IUpdateEntry entry, IForeignKey ownership)
+        {
+            if (!owners.TryGetValue(ownership, out var byKey))
+            {
+                owners[ownership] = byKey = new Dictionary<object?[], IUpdateEntry>(KeyValuesComparer.Instance);
+                foreach (var owner in added.Where(one => ownership.PrincipalEntityType.IsAssignableFrom(one.EntityType)))
+                {
+                    byKey.TryAdd(
+                        ownership.PrincipalKey.Properties.Select(property => owner.GetCurrentValue(property)).ToArray(),
+                        owner);
+                }
+            }
+
+            return byKey.GetValueOrDefault(
+                ownership.Properties.Select(property => entry.GetCurrentValue(property)).ToArray());
+        }
+
+        static IForeignKey? Ownership(IUpdateEntry entry) =>
+            entry.EntityType.GetForeignKeys().FirstOrDefault(key => key.IsOwnership);
+
+        foreach (var entry in added)
+        {
+            // Up through the added owners: a new record at the top makes all of it new.
+            var current = entry;
+            var ownership = Ownership(current);
+            var owned = ownership is not null;
+            while (ownership is not null && AddedOwner(current, ownership) is { } owner)
+            {
+                current = owner;
+                ownership = Ownership(current);
+                if (ownership is null)
+                    owned = false;
+            }
+
+            if (owned)
+                replaced.Add(entry);
+        }
+
+        return replaced;
+    }
+
+    private sealed class KeyValuesComparer : IEqualityComparer<object?[]>
+    {
+        internal static readonly KeyValuesComparer Instance = new();
+
+        public bool Equals(object?[]? x, object?[]? y) =>
+            StructuralComparisons.StructuralEqualityComparer.Equals(x, y);
+
+        public int GetHashCode(object?[] values)
+        {
+            var hash = new HashCode();
+            foreach (var value in values)
+                hash.Add(value is null ? 0 : StructuralComparisons.StructuralEqualityComparer.GetHashCode(value));
+            return hash.ToHashCode();
+        }
     }
 
     /// <summary>The payload with the names of the stored record that the model has no property for.</summary>
@@ -73,7 +125,7 @@ internal static class JsonColdStoreUnknownNames
             return payload;
 
         var walk = new Walk(writing: true);
-        WalkObject(walk, stored, target, MembersOf(descriptor), Navigations(descriptor), "");
+        WalkObject(walk, stored, target, descriptor.ClrType, MembersOf(descriptor), Navigations(descriptor), "");
         if (walk.Lost)
         {
             Warn(
@@ -97,7 +149,7 @@ internal static class JsonColdStoreUnknownNames
             return;
 
         var walk = new Walk(writing: false);
-        WalkObject(walk, stored, null, MembersOf(descriptor), Navigations(descriptor), "");
+        WalkObject(walk, stored, null, descriptor.ClrType, MembersOf(descriptor), Navigations(descriptor), "");
         if (walk.Names.Count == 0 || !ReportedNames.TryAdd(type, 0))
             return;
 
@@ -206,6 +258,19 @@ internal static class JsonColdStoreUnknownNames
         }
     }
 
+    // The readable properties without any setter, such as computed ones. The serializer of the old layout wrote
+    // them; where the model doesn't map one, it is neither kept nor reported.
+    private static HashSet<string> ComputedOf(Type type) =>
+        ComputedMembers.GetValue(type, static own => JsonColdStoreMembers.IsFrameworkType(own)
+            ? []
+            : own.GetProperties(BindingFlags.Instance | BindingFlags.Public)
+                .Where(property => property.GetMethod is { IsPublic: true } && property.GetIndexParameters().Length == 0
+                    && property.DeclaringType!
+                        .GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly)
+                        .Any(declared => declared.Name == property.Name && declared.SetMethod is null))
+                .Select(property => property.Name)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase));
+
     private static Dictionary<string, Member> MembersOf(JsonColdStoreEntityDescriptor descriptor) =>
         EntityMembers.GetValue(descriptor, static entity =>
         {
@@ -233,6 +298,7 @@ internal static class JsonColdStoreUnknownNames
         Walk walk,
         JsonElement stored,
         JsonObject? target,
+        Type type,
         IReadOnlyDictionary<string, Member> members,
         IReadOnlySet<string>? navigations,
         string path)
@@ -245,11 +311,17 @@ internal static class JsonColdStoreUnknownNames
                 if (!walk.Writing || node is not null)
                     WalkValue(walk, property.Value, node, member, path + property.Name);
             }
-            else if (!property.Name.StartsWith('$') && navigations?.Contains(property.Name) != true)
+            else if (!property.Name.StartsWith('$') && navigations?.Contains(property.Name) != true
+                     && !ComputedOf(type).Contains(property.Name))
             {
                 walk.Names.Add(path + property.Name);
                 if (target is not null)
-                    target[property.Name] = JsonNode.Parse(property.Value.GetRawText());
+                {
+                    // A hand-edited plain record may hold comments and trailing commas inside the value.
+                    target[property.Name] = JsonNode.Parse(
+                        property.Value.GetRawText(),
+                        documentOptions: JsonColdStorePlainRecord.ReadOptions);
+                }
             }
         }
     }
@@ -262,11 +334,11 @@ internal static class JsonColdStoreUnknownNames
             if (complex.IsCollection)
             {
                 WalkList(walk, stored, target, members.ContainsKey("Id"), (item, node) =>
-                    WalkComplex(walk, item, node, members, path + "[]."));
+                    WalkComplex(walk, item, node, complex.ComplexType.ClrType, members, path + "[]."));
             }
             else
             {
-                WalkComplex(walk, stored, target, members, path + ".");
+                WalkComplex(walk, stored, target, complex.ComplexType.ClrType, members, path + ".");
             }
 
             return;
@@ -279,11 +351,12 @@ internal static class JsonColdStoreUnknownNames
         Walk walk,
         JsonElement stored,
         JsonNode? target,
+        Type type,
         IReadOnlyDictionary<string, Member> members,
         string path)
     {
         if (stored.ValueKind == JsonValueKind.Object && (!walk.Writing || target is JsonObject))
-            WalkObject(walk, stored, target as JsonObject, members, null, path);
+            WalkObject(walk, stored, target as JsonObject, type, members, null, path);
     }
 
     private static Dictionary<string, Member> MembersOf(IComplexType complexType) =>
@@ -335,7 +408,7 @@ internal static class JsonColdStoreUnknownNames
             foreach (var property in concrete.Properties.Where(property => property.Get is not null))
                 members[property.Name] = new Member(property.PropertyType, null);
 
-            WalkObject(walk, stored, target as JsonObject, members, null, path + ".");
+            WalkObject(walk, stored, target as JsonObject, concrete.Type, members, null, path + ".");
         }
     }
 
