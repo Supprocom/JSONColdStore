@@ -545,9 +545,12 @@ internal sealed class JsonColdStoreEntityRecordStore
         CancellationToken cancellationToken = default)
         where TEntity : class
     {
-        var descriptor = _modelDescriptor.FindEntity(typeof(TEntity));
+        var descriptors = _modelDescriptor.FindEntities(typeof(TEntity));
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
-        var records = await RebuildIndexesAsync(descriptor, cancellationToken);
+        var records = 0;
+        foreach (var descriptor in descriptors)
+            records += await RebuildIndexesAsync(descriptor, cancellationToken);
+
         await CommitAsync(cancellationToken);
         _session.Records.Journal.ThrowIfUnfinished();
         return records;
@@ -577,15 +580,19 @@ internal sealed class JsonColdStoreEntityRecordStore
         var records = 0;
         var seenRecordIds = new HashSet<string>(StringComparer.Ordinal);
 
-        await foreach (var payload in _session.Records.ReadAllRecordsAsync(
+        await foreach (var record in _session.Records.ReadAllNamedRecordsAsync(
             descriptor.EntityName,
             cancellationToken))
         {
-            var entity = DeserializeEntity(payload, descriptor);
+            var entity = DeserializeEntity(record.Payload, descriptor);
             if (entity is null)
                 continue;
 
-            var recordId = descriptor.CreateRecordIdFromEntity(entity);
+            // A record of an owned class that is owned more than once is read as a dictionary, which doesn't hold
+            // the whole key: its file's name does.
+            var recordId = descriptor.ClrType.IsInstanceOfType(entity)
+                ? descriptor.CreateRecordIdFromEntity(entity)
+                : record.RecordId;
             seenRecordIds.Add(recordId);
             records++;
             AddEntityToIndexBuckets(descriptor, bucketsByIndex, entity, recordId);

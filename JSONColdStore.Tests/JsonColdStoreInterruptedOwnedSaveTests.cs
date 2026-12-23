@@ -88,6 +88,39 @@ public sealed class JsonColdStoreInterruptedOwnedSaveTests
         await context.Database.RebuildJsonColdStoreIndexesAsync<Order>();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RebuildingPutsBackTheIndexOfAClassOwnedTwice(bool encrypted)
+    {
+        var directory = NewDirectory();
+        await Save(directory, encrypted, 1);
+        await Save(directory, encrypted, 2);
+
+        // Without a key the index on the owned class is taken away, so that only the rebuild can bring it back.
+        if (!encrypted)
+            DeleteOwnedIndex(directory);
+        await using (var context = new OwnedContext(directory, encrypted))
+        {
+            Assert.Equal(4, await context.Database.RebuildJsonColdStoreIndexesAsync<Address>());
+            Assert.Equal(2, (await context.Database.VerifyJsonColdStoreAsync()).VerifiedIndexes);
+        }
+
+        if (!encrypted)
+            DeleteOwnedIndex(directory);
+        await using (var context = new OwnedContext(directory, encrypted))
+        {
+            Assert.Equal(6, await context.Database.RebuildJsonColdStoreIndexesAsync());
+            Assert.Equal(2, (await context.Database.VerifyJsonColdStoreAsync()).VerifiedIndexes);
+        }
+    }
+
+    private static void DeleteOwnedIndex(string directory) =>
+        File.Delete(Assert.Single(
+            FilesUnder(directory, "entities"),
+            path => Path.GetFileName(Path.GetDirectoryName(path)) == "indexes"
+                && !path.Contains(Encoded("Order") + Path.DirectorySeparatorChar, StringComparison.Ordinal)));
+
     private static void WrapFor(string directory, bool encrypted) =>
         JsonColdStoreInterruptedSaveTests.AsWrittenBy0131(
             directory,

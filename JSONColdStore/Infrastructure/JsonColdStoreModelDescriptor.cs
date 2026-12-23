@@ -51,6 +51,24 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
                 $"The entity type '{clrType.FullName ?? clrType.Name}' is not part of the JSONColdStore model.");
     }
 
+    // The entity type of the class; for a class that is only owned more than once, each place it is owned.
+    internal IReadOnlyList<JsonColdStoreEntityDescriptor> FindEntities(Type clrType)
+    {
+        ArgumentNullException.ThrowIfNull(clrType);
+
+        if (!typeof(IDictionary<string, object>).IsAssignableFrom(clrType)
+            && !Entities.Any(entity => !entity.IsSharedType && entity.ClrType == clrType))
+        {
+            var owned = Entities
+                .Where(entity => entity.ClrType == clrType && entity.EntityType?.IsOwned() == true)
+                .ToArray();
+            if (owned.Length > 0)
+                return owned;
+        }
+
+        return [FindEntity(clrType)];
+    }
+
     internal JsonColdStoreEntityDescriptor FindEntity(IEntityType entityType)
     {
         ArgumentNullException.ThrowIfNull(entityType);
