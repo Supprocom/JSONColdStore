@@ -149,14 +149,10 @@ internal sealed class JsonColdStoreDatabaseLock : IDisposable
         if (_ownerPath is not null)
             TryDeleteFile(_ownerPath);
 
-        // Unlink while the lock is still held on Unix so a waiter never sees the
-        // path free before the file is gone; Windows cannot delete an open file.
-        if (!OperatingSystem.IsWindows())
-            TryDeleteFile(_lockPath);
-
+        // Delete the file while the lock is still held, so that a waiter never opens a file that is about to go.
+        // On Windows the open file shares deletion: until it is closed, its name is taken or already free.
+        TryDeleteFile(_lockPath);
         _stream.Dispose();
-        if (OperatingSystem.IsWindows())
-            TryDeleteFile(_lockPath);
     }
 
     private static InvalidOperationException CreateLockFailure(string lockPath, string ownerPath, Exception innerException)
