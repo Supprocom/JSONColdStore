@@ -583,10 +583,9 @@ internal sealed class JsonColdStoreRecordStore
         if (finishSave is not null
             && manifest.TargetPathSegments is ["entities", var entity, "records", var file]
             && file.EndsWith(".jcs", StringComparison.Ordinal)
-            && !await finishSave(
-                JsonColdStoreNameEncoder.DecodePathSegment(entity),
-                JsonColdStoreNameEncoder.DecodePathSegment(file[..^".jcs".Length]),
-                cancellationToken))
+            && !(TryDecodeName(entity, out var entityName)
+                && TryDecodeName(file[..^".jcs".Length], out var recordId)
+                && await finishSave(entityName, recordId, cancellationToken)))
         {
             await MoveManifestToFailedAsync(manifestPath, cancellationToken);
             // Written also with the event log off: nothing else tells that the save was not finished.
@@ -612,6 +611,22 @@ internal sealed class JsonColdStoreRecordStore
             detail: detail,
             cancellationToken: cancellationToken);
         return true;
+    }
+
+    // A name counts only if a save could have written it: it decodes and encodes back to exactly itself.
+    private static bool TryDecodeName(string segment, out string name)
+    {
+        try
+        {
+            name = JsonColdStoreNameEncoder.DecodePathSegment(segment);
+        }
+        catch (InvalidDataException)
+        {
+            name = string.Empty;
+        }
+
+        return !string.IsNullOrWhiteSpace(name)
+            && string.Equals(JsonColdStoreNameEncoder.EncodePathSegment(name), segment, StringComparison.Ordinal);
     }
 
     private static bool HasNameTooLong(IEnumerable<string> pathSegments) =>

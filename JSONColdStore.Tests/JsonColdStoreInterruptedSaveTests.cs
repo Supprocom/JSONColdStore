@@ -93,6 +93,36 @@ public sealed class JsonColdStoreInterruptedSaveTests
         Assert.Empty(FilesUnder(directory, "_transactions", "failed"));
     }
 
+    [Theory]
+    [InlineData("foo.jcs")]
+    [InlineData("n_.jcs")]
+    public async Task APendingSaveWhoseFileNameIsNotAnEncodedKeyIsSetAside(string fileName)
+    {
+        var directory = NewDirectory();
+        await using (var context = new InterruptedContext(directory, Mode.Plain))
+        {
+            context.People.Add(new Person { Id = "kept", Name = "same" });
+            await context.SaveChangesAsync();
+        }
+
+        var record = Assert.Single(
+            FilesUnder(directory, "entities"),
+            path => path.EndsWith(".jcs", StringComparison.Ordinal));
+        var target = Path.GetRelativePath(directory, record).Split(Path.DirectorySeparatorChar);
+        target[^1] = fileName;
+        await File.WriteAllTextAsync(Path.Combine([directory, .. target]), "{}");
+        var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(target, 2);
+        await WritePending(directory, manifest, Mode.Plain);
+
+        await SaveNote(directory, Mode.Plain, eventLog: false);
+
+        Assert.Empty(FilesUnder(directory, "_transactions", "pending"));
+        Assert.Equal(
+            manifest.ManifestId.ToString("N") + ".json",
+            Path.GetFileName(Assert.Single(FilesUnder(directory, "_transactions", "failed"))));
+        Assert.Contains("save-not-finished", string.Concat(FilesUnder(directory, "_events").Select(File.ReadAllText)));
+    }
+
     // ----- the check ---------------------------------------------------------------------------
 
     private static async Task Finish(Change change, Stop stop, Mode saved, Mode reopened)
