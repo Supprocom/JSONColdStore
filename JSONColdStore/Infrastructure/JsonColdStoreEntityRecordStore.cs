@@ -1654,32 +1654,27 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             var (found, _) = await FindRecordIdAsync(descriptor, keyValues, cancellationToken);
             if (found is not null && currentRecordIds.Contains(found))
             {
+                // The record of its own is the newer one, but the old file may hold owned objects that have none.
+                await InOneEntryAsync(
+                    () => ImportEmbeddedOwnedAsync(entity, descriptor, legacyRecord.Payload, cancellationToken),
+                    cancellationToken);
                 await RemoveImportedAsync(descriptor, legacyRecord.RecordId, cancellationToken);
                 continue;
             }
 
-            // The record, its owned objects and the removal of its old file are one journal entry: a stop in between
-            // would leave an owner that the next import takes for done.
-            var alone = _commitEachOperation;
-            _commitEachOperation = false;
-            try
-            {
-                await WriteEntityAsync(
-                    entity,
-                    descriptor,
-                    ignoredRecordIds: null,
-                    updateEntry: null,
-                    cancellationToken,
-                    legacyRecord.Payload);
-                await ImportEmbeddedOwnedAsync(entity, descriptor, legacyRecord.Payload, cancellationToken);
-                if (alone)
-                    await CommitAsync(cancellationToken);
-            }
-            finally
-            {
-                _commitEachOperation = alone;
-            }
-
+            await InOneEntryAsync(
+                async () =>
+                {
+                    await WriteEntityAsync(
+                        entity,
+                        descriptor,
+                        ignoredRecordIds: null,
+                        updateEntry: null,
+                        cancellationToken,
+                        legacyRecord.Payload);
+                    await ImportEmbeddedOwnedAsync(entity, descriptor, legacyRecord.Payload, cancellationToken);
+                },
+                cancellationToken);
             currentRecordIds.Add(await ResolveRecordIdAsync(descriptor, keyValues, cancellationToken));
             await RemoveImportedAsync(descriptor, legacyRecord.RecordId, cancellationToken);
             imported++;
@@ -1688,7 +1683,26 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         return imported;
     }
 
-    // A record of the old layout holds its owned objects inside itself; they get records of their own here.
+    // What a record of the old layout brings, also the removal of its file, is one journal entry: a stop in between
+    // would leave an owner that the next import takes for done.
+    private async Task InOneEntryAsync(Func<Task> write, CancellationToken cancellationToken)
+    {
+        var alone = _commitEachOperation;
+        _commitEachOperation = false;
+        try
+        {
+            await write();
+            if (alone)
+                await CommitAsync(cancellationToken);
+        }
+        finally
+        {
+            _commitEachOperation = alone;
+        }
+    }
+
+    // A record of the old layout holds its owned objects inside itself; they get records of their own here. An owned
+    // object that has a record already is the newer one and stays.
     private async Task ImportEmbeddedOwnedAsync(
         object owner,
         JsonColdStoreEntityDescriptor descriptor,
@@ -1751,7 +1765,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                         + "have the same key.");
                 }
 
-                await WriteEntityAsync(owned, target, ignoredRecordIds: null, cancellationToken);
+                var (stored, _) = await FindRecordIdAsync(target, target.Key.GetKeyValues(owned), cancellationToken);
+                if (stored is null || !_session.Records.RecordExists(target.EntityName, stored))
+                    await WriteEntityAsync(owned, target, ignoredRecordIds: null, cancellationToken);
                 await ImportEmbeddedOwnedAsync(owned, target, item, cancellationToken);
             }
         }
