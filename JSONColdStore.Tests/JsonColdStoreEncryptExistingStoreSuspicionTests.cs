@@ -191,20 +191,32 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
             "snapshot" => Directory.GetDirectories(Path.Combine(store.Directory, "_snapshots")).Single(),
             _ => Directory.GetFiles(CustomerRecordsDirectory(store.Directory)).OrderBy(f => f, StringComparer.Ordinal).First(),
         };
+        // Windows refuses a file that is open elsewhere already to the look at the records before the conversion:
+        // then nothing of the store is changed. Everything else stops the conversion on its way.
+        var stopsBefore = OperatingSystem.IsWindows() && what is ("records" or "record");
+        var files = FilesOf(store.Directory);
         using var key = T.NewKey();
         using (Block(path, what == "record"))
         {
             var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveWithKeyAsync(store.Directory, key));
             Assert.Contains(Path.GetFileName(path), exception.ToString());
             var diagnostics = await DiagnosticsAsync(store.Directory, key);
-            Assert.True(diagnostics.EncryptionPending);
+            Assert.Equal(!stopsBefore, diagnostics.EncryptionPending);
             Assert.Null(diagnostics.EncryptedExistingStoreAt);
         }
+
+        if (stopsBefore)
+            Assert.Equal(files, FilesOf(store.Directory));
 
         await SaveWithKeyAsync(store.Directory, key);
         Assert.Empty(T.FindMarkers(store.Directory, store.Markers));
         Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
+
+    private static SortedDictionary<string, string> FilesOf(string directory) => new(
+        Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
+            .ToDictionary(file => file, file => Convert.ToHexString(File.ReadAllBytes(file))),
+        StringComparer.Ordinal);
 
     // Makes a folder or a file unreadable (or, with unreadable false, a folder undeletable) until it is disposed:
     // a Unix file mode on Linux and macOS, an open file inside it on Windows, where a mode means nothing.
@@ -532,7 +544,7 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
 
             Assert.Contains(incomplete, exception.Message);
             Assert.Contains("Repair or delete", exception.Message);
-            Assert.DoesNotContain(T.FindMarkers(store.Directory, [.. store.Markers, leftover]), hit => !hit.StartsWith("_snapshots/" + incomplete));
+            Assert.DoesNotContain(T.FindMarkers(store.Directory, [.. store.Markers, leftover]), hit => !hit.StartsWith(Path.Combine("_snapshots", incomplete)));
             Assert.True((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
         }
 
