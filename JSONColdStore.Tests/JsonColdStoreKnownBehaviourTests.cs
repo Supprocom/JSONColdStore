@@ -383,18 +383,21 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
             path => Path.GetFileName(path).Contains("visible-key", StringComparison.OrdinalIgnoreCase));
     }
 
-    // Meant: the class name names the folder, as it names the table elsewhere.
+    // Meant: the class name names the folder, as it names the table elsewhere. The records stay under the old name.
     [Fact]
-    public async Task ARenamedClassDoesNotSeeTheOldRecords()
+    public async Task ARenamedClassDoesNotSeeTheOldRecordsAndTheOldNameStillDoes()
     {
         await Save<PlainModel>(new Item { Id = 1 });
-        await using var context = Open<RenamedModel>();
-        Assert.Empty(await context.Set<ItemRenamed>().ToListAsync());
+        await using (var context = Open<RenamedModel>())
+            Assert.Empty(await context.Set<ItemRenamed>().ToListAsync());
+
+        await using var again = Open<PlainModel>();
+        Assert.Single(await again.Set<Item>().ToListAsync());
     }
 
-    // Meant: a record holds what the model has; a property the model no longer has goes with the next save.
+    // Meant: a name the model has no property for stays in the record, so that a renamed property loses nothing.
     [Fact]
-    public async Task TheValueOfARemovedPropertyIsDroppedByTheNextSave()
+    public async Task TheValueOfARemovedPropertyStaysThroughASave()
     {
         await Save<PlainModel>(new Item { Id = 1, Name = "kept-until-save" });
         await using (var context = Open<IgnoredNameModel>())
@@ -403,7 +406,7 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
             await context.SaveChangesAsync();
         }
 
-        Assert.DoesNotContain("kept-until-save", ReadRecords());
+        Assert.Contains("kept-until-save", ReadRecords());
     }
 
     // Meant: a snapshot is a copy inside the store, and deleting the store deletes it.

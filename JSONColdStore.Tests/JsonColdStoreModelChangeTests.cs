@@ -28,7 +28,7 @@ public sealed class JsonColdStoreModelChangeTests
     }
 
     [Fact]
-    public void ARemovedPropertyStillReadsAndTheNextSaveDropsTheField()
+    public void ARemovedPropertyStillReadsAndTheNextSaveKeepsTheField()
     {
         var root = NewDirectory();
         Seed<ExtraContext>(root, new Widget { Id = 1, Name = "a", Extra = "old" });
@@ -42,7 +42,9 @@ public sealed class JsonColdStoreModelChangeTests
             context.SaveChanges();
         }
 
-        Assert.DoesNotContain("\"Extra\"", File.ReadAllText(RecordFile(root, 1)));
+        Assert.Contains("\"Extra\"", File.ReadAllText(RecordFile(root, 1)));
+        using var again = Open<ExtraContext>(root);
+        Assert.Equal("old", again.Widgets.Single(w => w.Id == 1).Extra);
     }
 
     [Fact]
