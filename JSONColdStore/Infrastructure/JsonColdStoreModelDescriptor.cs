@@ -308,7 +308,8 @@ internal sealed record JsonColdStorePropertyDescriptor(
     internal object? GetValue(object entity, IUpdateEntry? updateEntry = null)
     {
         ArgumentNullException.ThrowIfNull(entity);
-        if (PropertyInfo is not null)
+        // A record of an owned class that is owned more than once is read as a dictionary, though the class has the property.
+        if (PropertyInfo is not null && PropertyInfo.DeclaringType!.IsInstanceOfType(entity))
         {
             // A new row version is on the entry until the save is accepted.
             return updateEntry is not null && Metadata is not null && JsonColdStoreConcurrencyTokens.IsGenerated(Metadata)

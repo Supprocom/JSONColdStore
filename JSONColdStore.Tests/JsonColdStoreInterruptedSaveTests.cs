@@ -311,7 +311,7 @@ public sealed class JsonColdStoreInterruptedSaveTests
     // What 0.1.3.1 wrote with a key, made from the files of the same store without one. Envelopes of version 1
     // and no file format in _store.json. With an encryption key every file is encrypted (the store file says so);
     // with only an integrity key the records carry a keyed checksum and the other files stay plain.
-    private static void AsWrittenBy0131(string directory, Mode mode)
+    internal static void AsWrittenBy0131(string directory, Mode mode)
     {
         if (mode == Mode.Plain)
             return;
