@@ -11,40 +11,26 @@
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
     <PackageReleaseNotes>Security update. Please update to 0.1.3.2.
 Make a copy of your store first: once it's encrypted or converted, there's no way back.
-Security: == on a byte[] property, or on a value type of your own without ToString, matched every record. Now the values are compared.
-Security: global query filters (HasQueryFilter) had no effect, and FromSql ignored the SQL. Now the filters are applied, one that reads related records stops with an error, and so does FromSql.
-Security: a query filter on the join record of a many-to-many relationship is applied to Include.
-Security: EF Core value converters (HasConversion) are not applied and were silently ignored. A model that has one now stops at first use; allow a property with the annotation JSONColdStore:StoreWithoutConverter. Converters between an enum and its number or text need nothing.
-Security: adding an encryption key to an existing store encrypted nothing. Now the first write with the key encrypts it. Folders that don't belong to the model stay as they are. RequireEncryptedStore refuses store files that are not encrypted.
-Security: links inside the store's folder are never followed, also when one appears while the store is in use.
-Security: concurrency tokens (IsConcurrencyToken, IsRowVersion) had no effect. Now a save over a record that changed since it was read is refused.
-Security: a store with an encryption or integrity key now checks what it reads against what it last saved, and refuses a file that differs. Its first save converts it to file format 3. In an encrypted store, record file names no longer show the key.
-Security: error messages and warnings name keys only with EnableSensitiveDataLogging. A message about a damaged or missing file still names the file, and in a store without encryption the file name shows the key.
-Security: on Linux and macOS, the new folder of a store with an encryption key is for its owner only. An existing folder keeps its permissions.
-Fixed: adding a record with a key that is already stored replaced the stored record. Now it fails.
-Fixed: a text key that was too long, or a local date at the edge of its range, could block saving or reading.
-Fixed: opening a store for writing deleted a record of the old layout whose key contains ".tmp-".
-Fixed: EnsureDeleted holds the writer lock until the store's files are gone, and can be done again when it was stopped.
-Fixed: a repair sets aside one damaged record however it is damaged, and moves none when the configured keys don't fit the records. A damaged interrupted save is set aside and no longer stops the store.
-Fixed: a damaged note of a partly applied save is reported as unreadable, and Repair moves the files of the save that the note's file name says.
-Fixed: adding a key also encrypts the old-layout folder of a type whose name starts with an underscore.
-Fixed: a folder of the old layout that is a link is an error that names it; its records were left out before.
-Fixed: queries and unique checks read the old layout's records instead of its index files, so a record that such a file lacks is no longer missed.
-Fixed: an index file that holds null is reported as damaged instead of being read as empty.
-Fixed: loading a record again with Include no longer writes the stored state over relationships that were changed and not saved yet.
-Fixed: two records of the old layout with one key and different content stop EnsureCreated with an error that names both files. Until now, one of them was removed without a word.
-Fixed: a file of the old layout whose name isn't the key it holds is kept and brought over. Until now, a save of the record with that name as its key, or EnsureCreated, deleted it.
-Fixed: Contains over a collection with its own comparer, such as a case-insensitive set, matches what the collection matches, also on a key or an indexed property.
-Fixed: a record that a required, filtered relationship drops is removed from HashSet navigations too.
-Fixed: a second OrderBy replaces the one before it, as in EF Core; it was added to it like a ThenBy.
-Fixed: a model with a generic entity type, such as Box&lt;MyType&gt;, or with a property of a generic type, such as int?, no longer matched its store after the assembly version of a type argument changed (a .NET update or a new version of the app), so the store refused reads and saves. A folder the store has keeps its name; a new one is named without assembly and version. An earlier JSONColdStore refuses a store with a generic entity type first stored by this version.
-Fixed: a process that was killed while saving could leave the indexes behind the records. Now the next writer finishes the save. If that may have happened to your store, rebuild its indexes once.
-Fixed: two ThenIncludes under one navigation left only what the second one loaded.
-Changed: only one process writes at a time, on Linux and macOS as well. A save that counted but couldn't be put in place yet is logged as a warning.
-A store encrypted under one key id isn't converted while another is configured.
-Updating: update all programs that share a store together, because earlier versions can't read a converted store. 0.2.2 opens it without another conversion; once 0.2.2 has saved to it, 0.1.3.2 no longer opens it.
-After the conversion, set UseMinimumFileFormat(3). A converted store whose _store.json is missing or older than the conversion is refused until you restore the whole store from a backup or call RepairJsonColdStoreAsync(takeFilesAsTheyAre: true), which keeps the files as they are now. Call it also after restoring a single file from a backup.
-Known: a transaction takes one SaveChanges; a second one stops with an error.
+Security: == on a byte[] property, or on a value type of your own without ToString, matched every record.
+Security: query filters (HasQueryFilter) had no effect, and FromSql ignored the SQL. Now filters are applied; one that reads related records stops with an error, and so does FromSql.
+Security: value converters (HasConversion) were silently ignored. A model with one now stops at first use; allow a property with the annotation JSONColdStore:StoreWithoutConverter. Converters between an enum and its number or text need nothing.
+Security: adding an encryption key to an existing store encrypted nothing. Now the first write with the key encrypts it; folders outside the model stay as they are.
+Security: links inside the store's folder are never followed.
+Security: concurrency tokens (IsConcurrencyToken, IsRowVersion) had no effect. Now a save over a record changed since it was read is refused.
+Security: with an encryption or integrity key, a file that differs from what was last saved is refused. The first save converts the store to file format 3; encrypted record file names no longer show the key.
+Security: errors and warnings name keys only with EnableSensitiveDataLogging. A message about a damaged or missing file still names the file.
+Security: on Linux and macOS, the new folder of an encrypted store is for its owner only.
+Fixed: adding a record with a stored key replaced it. Now it fails.
+Fixed: a save that was killed could leave the indexes behind the records. The next writer finishes it; if that may have happened to you, rebuild the indexes once.
+Fixed: the index rebuild for owned classes; a filter for an empty text key; on Windows, keys like "con".
+Fixed: records of the old layout could be deleted or left out without a word.
+Fixed: a too long text key or a local date at the edge of its range could block saving or reading; a damaged file could block Repair or the store.
+Fixed: ThenInclude, Include on a tracked record, a second OrderBy, Contains with its own comparer, and generic types after a .NET or app update.
+Changed: a shared-type dictionary entity couldn't be read back, so saving one is now refused (many-to-many joins work as before).
+Changed: only one process writes at a time.
+Updating: update all programs that share a store together; earlier versions can't read a converted store. 0.2.2 opens it, and once 0.2.2 has saved to it, 0.1.3.2 doesn't.
+After the conversion, set UseMinimumFileFormat(3). A store whose _store.json is missing or older than the conversion is then refused until you restore the whole store from a backup or call RepairJsonColdStoreAsync(takeFilesAsTheyAre: true), which keeps the files as they are. Call it also after restoring a single file.
+Known: a transaction takes one SaveChanges.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 3.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/Supprocom/JSONColdStore</RepositoryUrl>
