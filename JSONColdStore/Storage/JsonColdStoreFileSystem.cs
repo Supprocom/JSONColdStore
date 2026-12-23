@@ -9,6 +9,9 @@ namespace JSONColdStore.Storage;
 /// </summary>
 internal static class JsonColdStoreFileSystem
 {
+    // ERROR_INVALID_NAME. On other systems an IOException carries the error number itself, which is never this.
+    private const int InvalidNameOnWindows = unchecked((int)0x8007007B);
+
     /// <summary>Whether a file is there. A folder of that name is not a file.</summary>
     internal static bool FileExists(string path)
     {
@@ -78,6 +81,11 @@ internal static class JsonColdStoreFileSystem
         catch (Exception exception) when (exception is PathTooLongException or ArgumentException or NotSupportedException)
         {
             // What File.Exists answers false for: a name that is too long or has characters a path can't have is not there.
+            return null;
+        }
+        catch (IOException exception) when (exception.HResult == InvalidNameOnWindows)
+        {
+            // Windows's answer for a name that no file can have, such as one that is too long: it is not there.
             return null;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
