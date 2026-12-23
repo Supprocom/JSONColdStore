@@ -270,7 +270,12 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
 
     private static CheckResult RunCheck(string store, int[] sets)
     {
-        using var process = new Process { StartInfo = StartInfo(["check", store, .. sets.Select(s => s.ToString(CultureInfo.InvariantCulture))]) };
+        return RunToEnd(StartInfo(["check", store, .. sets.Select(s => s.ToString(CultureInfo.InvariantCulture))]));
+    }
+
+    private static CheckResult RunToEnd(ProcessStartInfo info)
+    {
+        using var process = new Process { StartInfo = info };
         var lines = new List<string>();
         process.OutputDataReceived += (_, e) =>
         {
@@ -291,7 +296,7 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
         {
             process.Kill(entireProcessTree: true);
             process.WaitForExit();
-            Assert.Fail("The check did not finish within " + CheckTimeout.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture) + " s.");
+            Assert.Fail("The child process did not finish within " + CheckTimeout.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture) + " s.");
         }
 
         process.WaitForExit();
@@ -350,6 +355,20 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
         public void WaitForReturned(TimeSpan timeout)
         {
             Assert.True(WaitForReturnedAfter(0, timeout), "The saving process printed no 'returned' line within " + timeout.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture) + " s." + "\n" + Output());
+        }
+
+        public void WaitForReady(TimeSpan timeout)
+        {
+            var deadline = Stopwatch.StartNew();
+            lock (_lines)
+            {
+                while (!_lines.Contains("ready"))
+                {
+                    var left = timeout - deadline.Elapsed;
+                    Assert.True(left > TimeSpan.Zero && !_process.HasExited, "The saving process did not get ready.\n" + JoinLines(_lines));
+                    Monitor.Wait(_lines, left < TimeSpan.FromMilliseconds(200) ? left : TimeSpan.FromMilliseconds(200));
+                }
+            }
         }
 
         public bool WaitForReturnedAfter(int number, TimeSpan timeout)
