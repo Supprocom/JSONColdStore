@@ -4,6 +4,7 @@ using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Update;
@@ -84,6 +85,9 @@ internal sealed class JsonColdStoreDatabase : IDatabase
     {
         if (entries.Count == 0)
             return 0;
+
+        foreach (var entry in entries)
+            ThrowIfCannotBeReadBack(entry.EntityType);
 
         var modelDescriptor = JsonColdStoreModelDescriptor.Create(entries[0].Context);
         if (_transactionManager.CurrentJsonColdStoreTransaction is { } transaction)
@@ -174,6 +178,24 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         await entityStore.CommitAsync(cancellationToken);
         JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
         return saved;
+    }
+
+    // A shared-type dictionary entity can be written but not read back, so it is refused before anything is written.
+    // The join entity of a many-to-many relationship is read through its navigations.
+    private static void ThrowIfCannotBeReadBack(IEntityType entityType)
+    {
+        if (!entityType.HasSharedClrType || !entityType.IsPropertyBag || entityType.IsOwned())
+            return;
+        if (entityType.Model.GetEntityTypes()
+            .SelectMany(type => type.GetDeclaredSkipNavigations())
+            .Any(navigation => navigation.JoinEntityType == entityType))
+        {
+            return;
+        }
+
+        throw new NotSupportedException(
+            $"JSONColdStore can't read the shared-type entity '{entityType.Name}' back, so it doesn't save it. "
+            + "Map a class of its own for it. A dictionary entity is supported as the join of a many-to-many relationship.");
     }
 
     private static JsonColdStoreTransactionalSaveBatch CreateTransactionalSaveBatch(
