@@ -30,6 +30,10 @@ internal static class JsonColdStoreUnknownNames
     private static readonly ConcurrentDictionary<(Type Context, string Folder), byte> LookedForClasses = new();
     private static readonly ConditionalWeakTable<JsonColdStoreEntityDescriptor, Dictionary<string, Member>> EntityMembers = new();
 
+    // Looked up for every record that is read, so both are built once.
+    private static readonly ConditionalWeakTable<JsonColdStoreEntityDescriptor, HashSet<string>> EntityNavigations = new();
+    private static readonly ConditionalWeakTable<IComplexType, Dictionary<string, Member>> ComplexMembers = new();
+
     private sealed record Member(Type Type, IComplexProperty? Complex);
 
     private sealed class Walk(bool writing)
@@ -216,14 +220,14 @@ internal static class JsonColdStoreUnknownNames
         });
 
     private static HashSet<string> Navigations(JsonColdStoreEntityDescriptor descriptor) =>
-        descriptor.EntityType is { } type
+        EntityNavigations.GetValue(descriptor, static entity => entity.EntityType is { } type
             ? type.GetNavigations().Cast<IReadOnlyNavigationBase>()
                 .Concat(type.GetSkipNavigations())
                 .Concat(type.GetDerivedTypes().SelectMany(derived => derived.GetDeclaredNavigations()))
                 .Concat(type.GetDerivedTypes().SelectMany(derived => derived.GetDeclaredSkipNavigations()))
                 .Select(navigation => navigation.Name)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase)
-            : [];
+            : []);
 
     private static void WalkObject(
         Walk walk,
@@ -282,17 +286,18 @@ internal static class JsonColdStoreUnknownNames
             WalkObject(walk, stored, target as JsonObject, members, null, path);
     }
 
-    private static Dictionary<string, Member> MembersOf(IComplexType type)
-    {
-        var members = new Dictionary<string, Member>(StringComparer.OrdinalIgnoreCase);
-        foreach (var property in type.GetProperties())
-            members[property.Name] = new Member(property.ClrType, null);
+    private static Dictionary<string, Member> MembersOf(IComplexType complexType) =>
+        ComplexMembers.GetValue(complexType, static type =>
+        {
+            var members = new Dictionary<string, Member>(StringComparer.OrdinalIgnoreCase);
+            foreach (var property in type.GetProperties())
+                members[property.Name] = new Member(property.ClrType, null);
 
-        foreach (var nested in type.GetComplexProperties())
-            members[nested.Name] = new Member(nested.ClrType, nested);
+            foreach (var nested in type.GetComplexProperties())
+                members[nested.Name] = new Member(nested.ClrType, nested);
 
-        return members;
-    }
+            return members;
+        });
 
     // A value of the app's own class, or a collection or dictionary of them, as the serializer sees it.
     private static void WalkType(Walk walk, JsonElement stored, JsonNode? target, Type type, string path)
