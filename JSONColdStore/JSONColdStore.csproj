@@ -22,7 +22,7 @@ Security: errors and warnings name keys only with EnableSensitiveDataLogging. A 
 Security: on Linux and macOS, the new folder of an encrypted store is for its owner only.
 Fixed: adding a record with a stored key replaced it. Now it fails.
 Fixed: a save that was killed could leave the indexes behind the records. The next writer finishes it; if that may have happened to you, rebuild the indexes once.
-Fixed: the index rebuild for owned classes; a filter for an empty text key; on Windows, keys like "con".
+Fixed: the index rebuild for owned classes; a filter for an empty text key; keys like "con" where Windows takes them for a device.
 Fixed: records of the old layout could be deleted or left out without a word.
 Fixed: a too long text key or a local date at the edge of its range could block saving or reading; a damaged file could block Repair or the store.
 Fixed: ThenInclude, Include on a tracked record, a second OrderBy, Contains with its own comparer, and generic types after a .NET or app update.
