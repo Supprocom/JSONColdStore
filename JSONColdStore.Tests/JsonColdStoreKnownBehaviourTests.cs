@@ -278,6 +278,17 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
     }
 
     [Fact]
+    public async Task ANewCompositeIndexNeedsAnAllowedScanUntilItIsBuilt()
+    {
+        await Save<PlainModel>(new Item { Id = 1, Name = "a", Version = 2 });
+        await using var context = Open<CompositeIndexModel>(JsonColdStoreScanPolicy.FailUnlessExplicit);
+        var version = 2;
+        var error = await Assert.ThrowsAsync<NotSupportedException>(
+            () => context.Set<Item>().Where(item => item.Name == "a" && item.Version == version).ToListAsync());
+        Assert.Contains("isn't built yet", error.Message);
+    }
+
+    [Fact]
     public async Task AutoIncludeLoadsTheNavigationsAndTheirs()
     {
         await SeedBlog<AutoModel>();
