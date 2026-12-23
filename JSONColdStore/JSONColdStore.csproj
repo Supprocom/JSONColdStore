@@ -11,6 +11,10 @@
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
     <PackageReleaseNotes>0.2.2 is a security update. Please update. Make a copy of your store first: a store with an encryption or integrity key, or with value converters, is converted by its first save, and there's no way back.
 Update all programs that use a store together: 0.2.1 and earlier, 0.1.3.2 included, can't open a converted store, or one that holds a key under a new kind of name. Other plain stores stay readable by them.
+Changed: a query that would read every record of a type now needs the scan to be allowed also when an Include, an owned collection, a query filter or an index that isn't built yet leads to it. It stops with an error that says why.
+What to do: declare a single-property index on the property the error names, or query by primary key. Or allow the scan: set UseFullScanPolicy to AllowExplicitScans and call AsJsonColdStoreExplicitScan on the query, or set it to AllowSilentScans for small stores. For an index that isn't built yet, call Database.EnsureCreated() or save a change.
+Changed: a store last written before 0.2.0 and opened without write access needs an allowed scan for filters on an index and for Includes, until a process that may write has rebuilt the indexes.
+Fixed: ordinary Includes use the index of the foreign key instead of reading every record.
 Security: a store with an encryption or integrity key moves to file format 4, which binds each file to the store and its place and writes down what was saved. 0.1.3.2 refuses format 4.
 Security: once a store is converted, set UseMinimumFileFormat(4): a store that is not fully in that format is then refused.
 Security: in an encrypted store, record file names no longer show the keys.
