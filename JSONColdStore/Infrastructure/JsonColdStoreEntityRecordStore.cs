@@ -1235,56 +1235,59 @@ internal sealed class JsonColdStoreEntityRecordStore
         string recordId,
         CancellationToken cancellationToken)
     {
-        var descriptor = _modelDescriptor.Entities.FirstOrDefault(
-            entity => string.Equals(entity.EntityName, entityName, StringComparison.Ordinal));
-        if (descriptor is null)
-            return true;
-
-        object? entity = null;
-        if (_session.Records.RecordExists(entityName, recordId))
-        {
-            try
-            {
-                var payload = await _session.Records.ReadRecordAsync(entityName, recordId, cancellationToken);
-                entity = VerifyPayload(payload, descriptor);
-            }
-            catch (Exception exception) when (exception
-                is not (OperationCanceledException or JsonColdStoreUnsafePathException or OutOfMemoryException))
-            {
-                return false;
-            }
-        }
-
+        // Recovery made this entity store for one save: however this ends, what it staged is not for the session's reads.
         try
         {
-            await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
-            if (entity is null)
+            var descriptor = _modelDescriptor.Entities.FirstOrDefault(
+                entity => string.Equals(entity.EntityName, entityName, StringComparison.Ordinal));
+            if (descriptor is null)
+                return true;
+
+            object? entity = null;
+            if (_session.Records.RecordExists(entityName, recordId))
             {
-                await RemoveIndexesAsync(descriptor, recordId, cancellationToken);
-            }
-            else
-            {
-                await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry: null, cancellationToken);
+                try
+                {
+                    var payload = await _session.Records.ReadRecordAsync(entityName, recordId, cancellationToken);
+                    entity = VerifyPayload(payload, descriptor);
+                }
+                catch (Exception exception) when (exception
+                    is not (OperationCanceledException or JsonColdStoreUnsafePathException or OutOfMemoryException))
+                {
+                    return false;
+                }
             }
 
-            await DeleteOldFileOfKeyAsync(descriptor, recordId, cancellationToken);
-            // Where the indexes of the store are saved as one unit with their heads, what was staged goes in now.
-            await CommitAsync(cancellationToken);
-        }
-        catch (Exception exception) when (exception is JsonException or InvalidDataException
-            or InvalidOperationException or NotSupportedException or FormatException or ArgumentException
-            or System.Security.Cryptography.CryptographicException)
-        {
-            // A file system error is not caught: the pending file stays for the next writer.
-            return false;
+            try
+            {
+                await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
+                if (entity is null)
+                {
+                    await RemoveIndexesAsync(descriptor, recordId, cancellationToken);
+                }
+                else
+                {
+                    await UpsertIndexesAsync(descriptor, entity, recordId, updateEntry: null, cancellationToken);
+                }
+
+                await DeleteOldFileOfKeyAsync(descriptor, recordId, cancellationToken);
+                // Where the indexes of the store are saved as one unit with their heads, what was staged goes in now.
+                await CommitAsync(cancellationToken);
+            }
+            catch (Exception exception) when (exception is JsonException or InvalidDataException
+                or InvalidOperationException or NotSupportedException or FormatException or ArgumentException
+                or System.Security.Cryptography.CryptographicException)
+            {
+                // A file system error is not caught: the pending file stays for the next writer.
+                return false;
+            }
+
+            return true;
         }
         finally
         {
-            // Recovery made this entity store for one save: its staged changes are not for the session's reads.
             _session.Records.Overlay = null;
         }
-
-        return true;
     }
 
     private async Task EnsureModelCatalogAsync(
