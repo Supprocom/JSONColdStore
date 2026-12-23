@@ -2367,7 +2367,10 @@ internal sealed class JsonColdStoreEntityRecordStore
             }
 
             if (!entityType.GetComplexProperties().Any())
+            {
+                plan.AddInitialValues(materializationContext, values, present);
                 return descriptor.Materializer!.GetMaterializer(entityType)(materializationContext);
+            }
 
             // EF's materializer for this constructor also reads the complex values from a value buffer that
             // holds the complex types' properties; they are read from their own JSON object instead.

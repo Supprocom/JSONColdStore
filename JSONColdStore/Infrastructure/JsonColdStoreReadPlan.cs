@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace JSONColdStore.Infrastructure;
 
@@ -14,6 +15,12 @@ internal sealed class JsonColdStoreReadPlan
 {
     private static readonly ConditionalWeakTable<IEntityType, JsonColdStoreReadPlan> Plans = new();
 
+    // The constructor EF uses, alone: its values and services come from the materialization context.
+    private readonly Lazy<Func<MaterializationContext, object>> _construct;
+
+    // Where a new instance holds a property's value; null for one the constructor takes, and for one that is not in the class.
+    private readonly MemberInfo?[] _initialValueMembers;
+
     private JsonColdStoreReadPlan(IEntityType entityType)
     {
         Properties = entityType.GetProperties().OrderBy(property => property.GetIndex()).ToArray();
@@ -22,6 +29,7 @@ internal sealed class JsonColdStoreReadPlan
             .ToArray();
         var defaults = new Dictionary<int, object?>();
         var keys = new HashSet<int>();
+        var taken = new HashSet<int>();
         if (entityType.ConstructorBinding is { } binding)
         {
             var parameters = (binding as ConstructorBinding)?.Constructor.GetParameters();
@@ -32,6 +40,7 @@ internal sealed class JsonColdStoreReadPlan
                     if (consumed is not IProperty bound || bound.IsShadowProperty())
                         continue;
 
+                    taken.Add(bound.GetIndex());
                     if (bound.IsPrimaryKey())
                         keys.Add(bound.GetIndex());
                     if (parameters is not null
@@ -48,6 +57,12 @@ internal sealed class JsonColdStoreReadPlan
         ConstructorDefaults = defaults;
         ConstructorKeys = keys;
         UsesConstructor = entityType.ConstructorBinding?.ParameterBindings.Count > 0;
+        _construct = new(() => CreateConstruct(entityType));
+        _initialValueMembers = Properties
+            .Select(property => property.IsShadowProperty() || property.IsIndexerProperty() || taken.Contains(property.GetIndex())
+                ? null
+                : property.GetMemberInfo(forMaterialization: true, forSet: false))
+            .ToArray();
     }
 
     // The default of a constructor parameter as a value of the property's type; null when there is none to take
@@ -89,6 +104,32 @@ internal sealed class JsonColdStoreReadPlan
 
     internal static JsonColdStoreReadPlan For(IEntityType entityType) =>
         Plans.GetValue(entityType, type => new JsonColdStoreReadPlan(type));
+
+    /// <summary>
+    /// EF's materializer sets every property the constructor doesn't take. One that is not in the record gets the value
+    /// that the class gives it, from an instance made by the constructor alone, only when a record lacks one.
+    /// </summary>
+    internal void AddInitialValues(MaterializationContext context, object?[] values, bool[] present)
+    {
+        object? initial = null;
+        for (var index = 0; index < values.Length; index++)
+        {
+            if (present[index] || _initialValueMembers[index] is not { } member)
+                continue;
+
+            initial ??= _construct.Value(context);
+            values[index] = member is FieldInfo field ? field.GetValue(initial) : ((PropertyInfo)member).GetValue(initial);
+        }
+    }
+
+    private static Func<MaterializationContext, object> CreateConstruct(IEntityType entityType)
+    {
+        var context = Expression.Parameter(typeof(MaterializationContext), "context");
+        var construct = entityType.ConstructorBinding!.CreateConstructorExpression(new ParameterBindingInfo(entityType, context));
+        return Expression
+            .Lambda<Func<MaterializationContext, object>>(Expression.Convert(construct, typeof(object)), context)
+            .Compile();
+    }
 
     private static Action<object, object?>? CreateSetter(IProperty property)
     {
