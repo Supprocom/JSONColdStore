@@ -18,6 +18,7 @@ Security: links in the store's folder are no longer followed when an interrupted
 Fixed: adding a record with a key that is already stored replaced the stored record. Now it fails.
 Fixed: loading a record again with Include overwrote relationships that were changed and not saved yet, and could empty a reference.
 Fixed: a text key that was too long, or a local date at the edge of its range, could block saving or reading.
+Fixed: a process that was killed while saving could leave the indexes behind the records. Now the next writer finishes the save. If that may have happened to your store, rebuild its indexes once.
 Changed: only one process writes at a time, on Linux and macOS as well.
 Known: concurrency tokens (IsConcurrencyToken, IsRowVersion) have no effect.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 3.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.

@@ -117,7 +117,8 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(_currentDbContext.Context))).ConfigureAwait(false);
+                JsonColdStoreModelDescriptor.Create(_currentDbContext.Context)),
+            model: JsonColdStoreModelDescriptor.Create(_currentDbContext.Context)).ConfigureAwait(false);
         var modelCatalog = new JsonColdStoreModelCatalog(
             _options,
             session.Metadata.Policy.EncryptionEnabled);

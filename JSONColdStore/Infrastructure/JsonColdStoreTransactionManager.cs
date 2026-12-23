@@ -211,7 +211,8 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                         _options,
                         _writerLock,
                         cancellationToken,
-                        JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(_modelDescriptor))
+                        JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(_modelDescriptor),
+                        _modelDescriptor)
                     .ConfigureAwait(false);
                 var entityStore = new JsonColdStoreEntityRecordStore(session, _modelDescriptor);
                 await CommitOperationsAsync(entityStore, operations, cancellationToken)

@@ -1,3 +1,5 @@
+using JSONColdStore.Infrastructure;
+
 namespace JSONColdStore.Storage;
 
 internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposable
@@ -43,7 +45,8 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         bool acquireWriterLock = true,
         CancellationToken cancellationToken = default,
         IReadOnlyCollection<string>? legacyFolders = null,
-        JsonColdStoreEncryptionConversionSettings? conversionSettings = null)
+        JsonColdStoreEncryptionConversionSettings? conversionSettings = null,
+        JsonColdStoreModelDescriptor? model = null)
     {
         return await OpenCoreAsync(
             options,
@@ -52,6 +55,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             ownsWriterLock: acquireWriterLock,
             legacyFolders,
             conversionSettings,
+            model,
             cancellationToken);
     }
 
@@ -59,7 +63,8 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         JsonColdStoreOptions options,
         JsonColdStoreDatabaseLock writerLock,
         CancellationToken cancellationToken = default,
-        IReadOnlyCollection<string>? legacyFolders = null)
+        IReadOnlyCollection<string>? legacyFolders = null,
+        JsonColdStoreModelDescriptor? model = null)
     {
         ArgumentNullException.ThrowIfNull(writerLock);
 
@@ -70,6 +75,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             ownsWriterLock: false,
             legacyFolders,
             conversionSettings: null,
+            model,
             cancellationToken);
     }
 
@@ -80,6 +86,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         bool ownsWriterLock,
         IReadOnlyCollection<string>? legacyFolders,
         JsonColdStoreEncryptionConversionSettings? conversionSettings,
+        JsonColdStoreModelDescriptor? model,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -108,7 +115,25 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
                 protectRecordPayloads: metadata.Policy.EncryptionEnabled);
             var legacyRecords = new JsonColdStoreLegacyRecordStore(options);
             var recoveryResult = acquireWriterLock
-                ? await records.RecoverPendingManifestsAsync(cancellationToken)
+                ? await records.RecoverPendingManifestsAsync(
+                    cancellationToken,
+                    model is null
+                        ? null
+                        : (entityName, recordId, token) =>
+                        {
+                            // The entity store works on a session: this one has the parts recovery has opened.
+                            var recovering = new JsonColdStoreDatabaseSession(
+                                options,
+                                metadata,
+                                new JsonColdStoreRecoveryResult(0, 0),
+                                new JsonColdStoreStartupValidationResult(0),
+                                records,
+                                legacyRecords,
+                                writerLock,
+                                ownsWriterLock: false);
+                            return new JsonColdStoreEntityRecordStore(recovering, model)
+                                .FinishRecoveredSaveAsync(entityName, recordId, token);
+                        })
                 : new JsonColdStoreRecoveryResult(0, 0);
             recoveryResult = recoveryResult with
             {
@@ -125,6 +150,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
                     records,
                     conversionSettings,
                     legacyFolders,
+                    model,
                     cancellationToken);
             }
 

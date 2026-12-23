@@ -120,7 +120,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context)));
+                JsonColdStoreModelDescriptor.Create(context)),
+            model: JsonColdStoreModelDescriptor.Create(context));
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context));
@@ -147,7 +148,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context)));
+                JsonColdStoreModelDescriptor.Create(context)),
+            model: JsonColdStoreModelDescriptor.Create(context));
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context));
@@ -219,7 +221,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context)));
+                JsonColdStoreModelDescriptor.Create(context)),
+            model: JsonColdStoreModelDescriptor.Create(context));
 
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
@@ -254,7 +257,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context)));
+                JsonColdStoreModelDescriptor.Create(context)),
+            model: JsonColdStoreModelDescriptor.Create(context));
         var snapshots = new JsonColdStoreSnapshotStore(session.Options);
         return await snapshots.CreateSnapshotAsync(cancellationToken);
     }

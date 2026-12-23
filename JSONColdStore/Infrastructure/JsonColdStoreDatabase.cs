@@ -93,7 +93,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             acquireWriterLock: true,
             cancellationToken,
             legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                modelDescriptor));
+                modelDescriptor),
+            model: modelDescriptor);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
         EnsureInsertedKeysAreNew(pendingChanges, entityStore);

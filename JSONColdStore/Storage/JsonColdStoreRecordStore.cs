@@ -41,7 +41,8 @@ internal sealed class JsonColdStoreRecordStore
         string entityName,
         string recordId,
         ReadOnlyMemory<byte> utf8Json,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<CancellationToken, Task>? restOfSave = null)
     {
         RequireStorageMutations();
         ThrowIfRecordNameTooLong(entityName, recordId);
@@ -64,27 +65,24 @@ internal sealed class JsonColdStoreRecordStore
             manifestBytes,
             cancellationToken);
 
-        try
-        {
-            PublishStagedWrite(manifest);
-            DeleteIfExists(manifestPath);
-            await _eventLog.AppendAsync(
-                "record.write",
-                entityName,
-                recordId,
-                manifest.ManifestId,
-                cancellationToken: cancellationToken);
-        }
-        catch
-        {
-            throw;
-        }
+        PublishStagedWrite(manifest);
+        // The pending file goes last: a save that stops before is finished by the next writer.
+        if (restOfSave is not null)
+            await restOfSave(cancellationToken);
+        DeleteIfExists(manifestPath);
+        await _eventLog.AppendAsync(
+            "record.write",
+            entityName,
+            recordId,
+            manifest.ManifestId,
+            cancellationToken: cancellationToken);
     }
 
     internal async Task DeleteRecordAsync(
         string entityName,
         string recordId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<CancellationToken, Task>? restOfSave = null)
     {
         RequireStorageMutations();
         ThrowIfRecordNameTooLong(entityName, recordId);
@@ -107,6 +105,8 @@ internal sealed class JsonColdStoreRecordStore
 
         DeleteFileIfExists(targetPath);
 
+        if (restOfSave is not null)
+            await restOfSave(cancellationToken);
         DeleteIfExists(manifestPath);
         await _eventLog.AppendAsync(
             "record.delete",
@@ -417,8 +417,13 @@ internal sealed class JsonColdStoreRecordStore
         _ = JsonColdStoreNameEncoder.DecodePathSegment(Path.GetFileName(entityDirectory));
     }
 
+    /// <summary>
+    /// Finishes the saves that left a pending file. <paramref name="finishSave"/> gets the entity name and record id
+    /// of a finished record and does the rest of its save from what is on disk; false sets the pending file aside.
+    /// </summary>
     internal async Task<JsonColdStoreRecoveryResult> RecoverPendingManifestsAsync(
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<string, string, CancellationToken, Task<bool>>? finishSave = null)
     {
         RequireStorageMutations();
 
@@ -503,16 +508,13 @@ internal sealed class JsonColdStoreRecordStore
                         _ =>
                         {
                             DeleteStagedIfExists(manifest);
-                            File.Delete(manifestPath);
                             return Task.CompletedTask;
                         },
                         cancellationToken);
-                    await _eventLog.AppendAsync(
-                        "manifest.recovered",
-                        manifestId: manifest.ManifestId,
-                        detail: "write",
-                        cancellationToken: cancellationToken);
-                    completed++;
+                    if (await CompleteRecoveryAsync(manifestPath, manifest, "write", finishSave, cancellationToken))
+                        completed++;
+                    else
+                        failed++;
                     break;
 
                 case JsonColdStoreManifestOperation.Write
@@ -522,16 +524,13 @@ internal sealed class JsonColdStoreRecordStore
                         _ =>
                         {
                             PublishStagedWrite(manifest);
-                            File.Delete(manifestPath);
                             return Task.CompletedTask;
                         },
                         cancellationToken);
-                    await _eventLog.AppendAsync(
-                        "manifest.recovered",
-                        manifestId: manifest.ManifestId,
-                        detail: "write-staged",
-                        cancellationToken: cancellationToken);
-                    completed++;
+                    if (await CompleteRecoveryAsync(manifestPath, manifest, "write-staged", finishSave, cancellationToken))
+                        completed++;
+                    else
+                        failed++;
                     break;
 
                 case JsonColdStoreManifestOperation.Write:
@@ -549,16 +548,13 @@ internal sealed class JsonColdStoreRecordStore
                         _ =>
                         {
                             DeleteFileIfExists(targetPath);
-                            DeleteFileIfExists(manifestPath);
                             return Task.CompletedTask;
                         },
                         cancellationToken);
-                    await _eventLog.AppendAsync(
-                        "manifest.recovered",
-                        manifestId: manifest.ManifestId,
-                        detail: "delete",
-                        cancellationToken: cancellationToken);
-                    completed++;
+                    if (await CompleteRecoveryAsync(manifestPath, manifest, "delete", finishSave, cancellationToken))
+                        completed++;
+                    else
+                        failed++;
                     break;
 
                 default:
@@ -575,6 +571,47 @@ internal sealed class JsonColdStoreRecordStore
 
         var deletedOrphanedStagedWrites = DeleteOrphanedStagedWrites(ReadPendingManifestIds());
         return new JsonColdStoreRecoveryResult(completed, failed, deletedOrphanedStagedWrites);
+    }
+
+    private async Task<bool> CompleteRecoveryAsync(
+        string manifestPath,
+        JsonColdStoreWriteManifest manifest,
+        string detail,
+        Func<string, string, CancellationToken, Task<bool>>? finishSave,
+        CancellationToken cancellationToken)
+    {
+        if (finishSave is not null
+            && manifest.TargetPathSegments is ["entities", var entity, "records", var file]
+            && file.EndsWith(".jcs", StringComparison.Ordinal)
+            && !await finishSave(
+                JsonColdStoreNameEncoder.DecodePathSegment(entity),
+                JsonColdStoreNameEncoder.DecodePathSegment(file[..^".jcs".Length]),
+                cancellationToken))
+        {
+            await MoveManifestToFailedAsync(manifestPath, cancellationToken);
+            // Written also with the event log off: nothing else tells that the save was not finished.
+            await _eventLog.AppendAsync(
+                "manifest.failed",
+                manifestId: manifest.ManifestId,
+                detail: "save-not-finished",
+                cancellationToken: cancellationToken,
+                evenIfDisabled: true);
+            return false;
+        }
+
+        await ExecuteReplayAsync(
+            _ =>
+            {
+                File.Delete(manifestPath);
+                return Task.CompletedTask;
+            },
+            cancellationToken);
+        await _eventLog.AppendAsync(
+            "manifest.recovered",
+            manifestId: manifest.ManifestId,
+            detail: detail,
+            cancellationToken: cancellationToken);
+        return true;
     }
 
     private static bool HasNameTooLong(IEnumerable<string> pathSegments) =>
