@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 // Saves in a loop for the crash tests.
 //   loop <folder> [set] [pause]  saves forever, waits pause ms after each save (default 0), and prints "returned <number>" after every save
 //   check <folder> [set..] opens the store for writing and exits 0 only when every named set is consistent
+//   accounts-seed, accounts-change and accounts-check: see AccountsAndNotes.cs
 // A set is ten counter rows that always carry the same number, plus one added row named for that number.
 // Every save moves a set to the next number: it changes all ten counters, adds one row and deletes one.
 const int CounterCount = 10;
@@ -29,17 +30,25 @@ if (args.Length == 3 && args[0] == "readd")
 }
 
 if (args.Length < 2)
-    return Fail("usage: loop <folder> [set] | check <folder> [set..]");
+    return Fail("usage: loop <folder> [set] | check <folder> [set..] | accounts-seed|accounts-change|accounts-check <folder> ..");
 
 var folder = args[1];
-var values = args.Skip(2).Select(int.Parse).ToArray();
+int[] Numbers() => args.Skip(2).Select(int.Parse).ToArray();
 
 switch (args[0])
 {
     case "loop":
+        var values = Numbers();
         return await LoopAsync(folder, values.Length > 0 ? values[0] : 0, values.Length > 1 ? values[1] : 0);
     case "check":
-        return await CheckAsync(folder, values.Length == 0 ? [0] : values);
+        var sets = Numbers();
+        return await CheckAsync(folder, sets.Length == 0 ? [0] : sets);
+    case "accounts-seed":
+        return await AccountsAndNotes.SeedAsync(folder);
+    case "accounts-change" when args.Length == 4:
+        return await AccountsAndNotes.ChangeAsync(folder, args[2], args[3] == "transaction");
+    case "accounts-check":
+        return await AccountsAndNotes.CheckAsync(folder);
     default:
         return Fail("unknown mode " + args[0]);
 }
@@ -98,6 +107,8 @@ static async Task<int> LoopAsync(string folder, int set, int pause)
 
     var counters = await LoadAsync();
     var number = counters.Max(r => r.Number);
+    Console.WriteLine("ready");
+    Console.Out.Flush();
     while (true)
     {
         number++;
