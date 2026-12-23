@@ -743,6 +743,8 @@ internal static class JsonColdStoreSafeFiles
         private const int FileNotFound = 2;
         private const int PathNotFound = 3;
         private const int AccessDenied = 5;
+        // The answer for a name that no file can have, such as one that is too long.
+        private const int InvalidName = 123;
         private const int AlreadyExists = 183;
         private const int FileNameTooLong = 206;
         private const int NotAFolderName = 267;
@@ -792,7 +794,7 @@ internal static class JsonColdStoreSafeFiles
                 }
 
                 var error = RtlNtStatusToDosError(status);
-                if (error is not (FileNotFound or PathNotFound))
+                if (error is not (FileNotFound or PathNotFound or InvalidName))
                     throw Error(error, PathOf(name), isFolder: true);
 
                 found = Found.Nothing;
@@ -829,8 +831,14 @@ internal static class JsonColdStoreSafeFiles
                 Use.GetTime => (ReadAttributes | Synchronize, ShareAll, OpenExisting),
                 _ => (ReadAttributes | WriteAttributes | Synchronize, ShareAll, OpenExisting),
             };
-            var handle = TryOpen(name, access, share, what, 0, out var status)
-                ?? throw Error(RtlNtStatusToDosError(status), PathOf(name), isFolder: false);
+            var handle = TryOpen(name, access, share, what, 0, out var status);
+            if (handle is null)
+            {
+                var error = RtlNtStatusToDosError(status);
+                // To open what is there, a name that no file can have is a file that isn't there.
+                throw Error(error == InvalidName && what == OpenExisting ? FileNotFound : error, PathOf(name), isFolder: false);
+            }
+
             if ((AttributesOrDispose(handle) & FileAttributes.ReparsePoint) == 0)
                 return handle;
 
@@ -847,7 +855,7 @@ internal static class JsonColdStoreSafeFiles
         internal override bool Exists(string name)
         {
             using var handle = TryOpen(name, ReadAttributes | Synchronize, ShareAll, OpenExisting, 0, out var status);
-            return handle is not null || RtlNtStatusToDosError(status) is not (FileNotFound or PathNotFound);
+            return handle is not null || RtlNtStatusToDosError(status) is not (FileNotFound or PathNotFound or InvalidName);
         }
 
         internal override bool Rename(string name, Folder target, string targetName, bool overwrite)
@@ -898,7 +906,7 @@ internal static class JsonColdStoreSafeFiles
             if (handle is null)
             {
                 var error = RtlNtStatusToDosError(status);
-                return error is FileNotFound or PathNotFound
+                return error is FileNotFound or PathNotFound or InvalidName
                     ? false
                     : throw Error(error, PathOf(name), isFolder);
             }
