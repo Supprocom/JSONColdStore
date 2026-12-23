@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Globalization;
 using System.Linq.Expressions;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using JSONColdStore.Storage;
@@ -1625,12 +1626,82 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 updateEntry: null,
                 cancellationToken,
                 legacyRecord.Payload);
+            await ImportEmbeddedOwnedAsync(entity, descriptor, legacyRecord.Payload, cancellationToken);
             currentRecordIds.Add(await ResolveRecordIdAsync(descriptor, keyValues, cancellationToken));
             await RemoveImportedAsync(descriptor, legacyRecord.RecordId, cancellationToken);
             imported++;
         }
 
         return imported;
+    }
+
+    // A record of the old layout holds its owned objects inside itself; they get records of their own here.
+    private async Task ImportEmbeddedOwnedAsync(
+        object owner,
+        JsonColdStoreEntityDescriptor descriptor,
+        byte[] payload,
+        CancellationToken cancellationToken)
+    {
+        if (descriptor.OwnedNavigations.Count == 0)
+            return;
+
+        using var document = JsonDocument.Parse(payload);
+        await ImportEmbeddedOwnedAsync(owner, descriptor, document.RootElement, cancellationToken);
+    }
+
+    private async Task ImportEmbeddedOwnedAsync(
+        object owner,
+        JsonColdStoreEntityDescriptor descriptor,
+        JsonElement json,
+        CancellationToken cancellationToken)
+    {
+        foreach (var navigation in descriptor.OwnedNavigations)
+        {
+            if (!TryGetJsonProperty(json, navigation.Name, out var value) || value.ValueKind == JsonValueKind.Null)
+                continue;
+
+            var target = _modelDescriptor.FindEntity(navigation.TargetEntityName) with { IsSharedType = false };
+            JsonElement[] items = navigation.IsCollection ? [.. value.EnumerateArray()] : [value];
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            for (var position = 0; position < items.Length; position++)
+            {
+                var item = items[position];
+                if (item.ValueKind == JsonValueKind.Null)
+                    continue;
+
+                var owned = DeserializeEntity(Encoding.UTF8.GetBytes(item.GetRawText()), target)
+                    ?? throw new InvalidDataException(
+                        $"An owned object of '{descriptor.EntityName}.{navigation.Name}' in the old layout can't be read.");
+                for (var part = 0; part < navigation.ForeignKeyPropertyNames.Count; part++)
+                {
+                    target.FindProperty(navigation.ForeignKeyPropertyNames[part]).SetValue(
+                        owned,
+                        descriptor.FindProperty(navigation.PrincipalKeyPropertyNames[part]).GetValue(owner));
+                }
+
+                // An item that the old record gives no Id is numbered by its place in the list.
+                foreach (var name in target.Key.PropertyNames.Except(navigation.ForeignKeyPropertyNames))
+                {
+                    var property = target.FindProperty(name);
+                    var type = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
+                    if (!TryGetJsonProperty(item, name, out _)
+                        && (type == typeof(int) || type == typeof(long) || type == typeof(short)))
+                    {
+                        property.SetValue(owned, Convert.ChangeType(position + 1, type, CultureInfo.InvariantCulture));
+                    }
+                }
+
+                if (!keys.Add(string.Join('\u001F', target.Key.GetKeyValues(owned))))
+                {
+                    throw new InvalidDataException(
+                        $"Two items of '{descriptor.EntityName}.{navigation.Name}' in one record of the old layout "
+                        + "have the same key.");
+                }
+
+                await WriteEntityAsync(owned, target, ignoredRecordIds: null, cancellationToken);
+                await ImportEmbeddedOwnedAsync(owned, target, item, cancellationToken);
+            }
+        }
     }
 
     private async Task<int> ImportLegacySharedRowsAsync(
