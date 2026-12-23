@@ -173,7 +173,10 @@ public sealed class JsonColdStoreOptionsBuilder
         return this;
     }
 
-    /// <summary>Sets periodic cold-index maintenance behavior.</summary>
+    /// <summary>
+    /// Sets periodic cold-index maintenance behavior. This setting has no effect in this version: indexes are rebuilt
+    /// by <c>RebuildJsonColdStoreIndexesAsync</c>.
+    /// </summary>
     public JsonColdStoreOptionsBuilder UseIndexMaintenance(
         TimeSpan rescanInterval,
         bool rebuildOnCatalogMismatch = true)
@@ -203,7 +206,11 @@ public sealed class JsonColdStoreOptionsBuilder
         return this;
     }
 
-    /// <summary>Sets disaster-recovery snapshot behavior.</summary>
+    /// <summary>
+    /// Sets disaster-recovery snapshot behavior. <paramref name="enabled"/> and <paramref name="interval"/> have no
+    /// effect in this version: snapshots are made by <c>CreateJsonColdStoreSnapshotAsync</c>, which keeps at most
+    /// <paramref name="retentionCount"/> of them.
+    /// </summary>
     public JsonColdStoreOptionsBuilder UseSnapshots(bool enabled, TimeSpan interval, int retentionCount)
     {
         if (interval <= TimeSpan.Zero)

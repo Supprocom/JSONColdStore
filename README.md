@@ -49,6 +49,9 @@ public sealed class NotesDb : DbContext
 }
 ```
 
+A renamed entity class doesn't see the records stored under its old name, and the value of a property that the model no longer
+has is dropped at the record's next save.
+
 ## Durability
 
 - A save is all or nothing. `SaveChanges` writes each changed record to a staged file, then writes a manifest that lists them.

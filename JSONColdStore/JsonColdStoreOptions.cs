@@ -178,13 +178,16 @@ public sealed record JsonColdStoreQuarantineOptions
     public TimeSpan Retention { get; init; } = Timeout.InfiniteTimeSpan;
 }
 
-/// <summary>Cold index maintenance behavior.</summary>
+/// <summary>
+/// Cold index maintenance behavior. These settings have no effect in this version: nothing rescans or rebuilds by
+/// them. Indexes are rebuilt by <c>RebuildJsonColdStoreIndexesAsync</c>.
+/// </summary>
 public sealed record JsonColdStoreIndexMaintenanceOptions
 {
-    /// <summary>Periodic full-rescan interval. <see cref="TimeSpan.Zero"/> disables it.</summary>
+    /// <summary>Periodic full-rescan interval. It has no effect in this version.</summary>
     public TimeSpan RescanInterval { get; init; } = TimeSpan.FromHours(1);
 
-    /// <summary>Whether catalog mismatches should trigger index rebuilds.</summary>
+    /// <summary>Whether catalog mismatches should trigger index rebuilds. It has no effect in this version.</summary>
     public bool RebuildOnCatalogMismatch { get; init; } = true;
 }
 
@@ -201,10 +204,16 @@ public sealed record JsonColdStoreEventLogOptions
 /// <summary>Disaster-recovery snapshot behavior.</summary>
 public sealed record JsonColdStoreSnapshotOptions
 {
-    /// <summary>Whether periodic snapshots are enabled.</summary>
+    /// <summary>
+    /// Whether periodic snapshots are enabled. It has no effect in this version: snapshots are made by
+    /// <c>CreateJsonColdStoreSnapshotAsync</c>.
+    /// </summary>
     public bool Enabled { get; init; }
 
-    /// <summary>Time between automatic snapshots.</summary>
+    /// <summary>
+    /// Time between automatic snapshots. It has no effect in this version: snapshots are made by
+    /// <c>CreateJsonColdStoreSnapshotAsync</c>.
+    /// </summary>
     public TimeSpan Interval { get; init; } = TimeSpan.FromHours(24);
 
     /// <summary>Maximum number of snapshots to keep.</summary>
