@@ -26,6 +26,10 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         Converters = { new JsonStringEnumConverter(), new NullableGuidConverter(), new JsonColdStoreDateTimeText.Converter() },
     };
 
+    /// <summary>The names and member types of a type as records are read.</summary>
+    internal static System.Text.Json.Serialization.Metadata.JsonTypeInfo ReadTypeInfo(Type type) =>
+        EntityReadJsonOptions.GetTypeInfo(type);
+
     /// <summary>The value as a stored record reads it back: written and read with the options of a record.</summary>
     internal static object? ReadBack(object value) =>
         JsonSerializer.Deserialize(
@@ -82,7 +86,14 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         _stampStore = new JsonColdStoreStampStore(session.Options, _batch);
         if (_modelDescriptor.HasConversions)
             ResolveStoredForms();
+        JsonColdStoreUnknownNames.ReportCollectionsWithoutClass(
+            session.Records,
+            _modelDescriptor,
+            session.Options.DatabaseDirectory);
     }
+
+    /// <summary>The added entries of a save that take the place of a stored owned object.</summary>
+    internal IReadOnlySet<IUpdateEntry> ReplacedOwnedEntries { get; set; } = new HashSet<IUpdateEntry>();
 
     /// <summary>Whether the store's indexes still wait for their one-time rebuild (a store written before 0.2.0).</summary>
     internal bool IndexesNeedRebuild => _session.Metadata.IndexesNeedRebuild;
@@ -296,12 +307,15 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             cancellationToken);
         var values = descriptor.CreateRecordPayload(entity, updateEntry);
         IReadOnlySet<string> kept = new HashSet<string>();
-        if ((updateEntry is null || !JsonColdStoreDatabase.IsInsert(updateEntry))
-            && JsonColdStoreValueRoundTrip.HasInexactValue(descriptor, values)
-            && await ReadStoredJsonAsync(descriptor, recordId, source, cancellationToken) is { } stored)
-        {
-            kept = JsonColdStoreValueRoundTrip.KeepStored(descriptor, values, stored);
-        }
+        var update = updateEntry is null || !JsonColdStoreDatabase.IsInsert(updateEntry);
+        // A new record, also one removed and added again, takes nothing over.
+        var keepsNames = updateEntry is null || updateEntry.EntityState != EntityState.Added
+            || ReplacedOwnedEntries.Contains(updateEntry);
+        var stored = keepsNames || (update && JsonColdStoreValueRoundTrip.HasInexactValue(descriptor, values))
+            ? await ReadStoredJsonAsync(descriptor, recordId, source, cancellationToken)
+            : null;
+        if (update && stored is { } before && JsonColdStoreValueRoundTrip.HasInexactValue(descriptor, values))
+            kept = JsonColdStoreValueRoundTrip.KeepStored(descriptor, values, before);
 
         // A record from the old layout holds what was read from it, and nobody could change a refused value.
         if (source is null)
@@ -312,6 +326,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         }
 
         var payload = JsonSerializer.SerializeToUtf8Bytes(values, EntityWriteJsonOptions);
+        // The names of the stored record that the model has no property for are written back as they are.
+        if (keepsNames && stored is { } previous)
+            payload = JsonColdStoreUnknownNames.Keep(descriptor, previous, payload);
 
         if (JsonColdStoreNameEncoder.IsExactId(recordId))
             StageExactNamesFormat(_batch);
@@ -348,6 +365,16 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 payload = await _session.Records.ReadRecordAsync(descriptor.EntityName, recordId, cancellationToken);
             else if (payload is null && !descriptor.IsSharedType && _session.LegacyRecords.RecordExists(descriptor, recordId))
                 payload = await _session.LegacyRecords.ReadRecordAsync(descriptor, recordId, cancellationToken);
+            else if (payload is null && descriptor.IsSharedType
+                     && _session.LegacyRecords.SharedRowsDocumentExists(descriptor))
+            {
+                await foreach (var row in _session.LegacyRecords.ReadAllSharedRowsAsync(descriptor, cancellationToken))
+                {
+                    if (string.Equals(row.RecordId, recordId, StringComparison.Ordinal))
+                        payload = row.Source;
+                }
+            }
+
             if (payload is null)
                 return null;
 
@@ -2869,6 +2896,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         JsonColdStoreEntityDescriptor descriptor,
         bool tolerateMissing)
     {
+        JsonColdStoreUnknownNames.ReportOnRead(descriptor, root);
         var entity = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var property in descriptor.Properties)
         {
@@ -2980,6 +3008,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         JsonElement root,
         JsonColdStoreEntityDescriptor descriptor)
     {
+        JsonColdStoreUnknownNames.ReportOnRead(descriptor, root);
         if (descriptor.Materializer is null || descriptor.EntityType is null || descriptor.Context is null)
         {
             throw new InvalidOperationException(

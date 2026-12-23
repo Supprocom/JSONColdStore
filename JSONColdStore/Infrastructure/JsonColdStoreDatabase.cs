@@ -155,6 +155,10 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             entries = missing;
         }
 
+        entityStore.ReplacedOwnedEntries = entries
+            .Where(entry => JsonColdStoreUnknownNames.ReplacesOwned(entry, entries))
+            .ToHashSet();
+
         ThrowIfFolderNameTooLong(entries, modelDescriptor);
         // A transaction holds the writer lock from its start to its commit, so comparing here is enough there.
         await JsonColdStoreConcurrencyTokens.ApplyAsync(entityStore.Options, entries, modelDescriptor, entityStore, cancellationToken);
