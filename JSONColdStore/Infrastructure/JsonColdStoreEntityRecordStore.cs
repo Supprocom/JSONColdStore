@@ -92,6 +92,9 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             session.Options.DatabaseDirectory);
     }
 
+    // The rows of the old layout's one document of a shared type, by record id, as they were first read.
+    private readonly Dictionary<string, Dictionary<string, byte[]>> _sharedRows = new(StringComparer.Ordinal);
+
     /// <summary>The added entries of a save that take the place of a stored owned object.</summary>
     internal IReadOnlySet<IUpdateEntry> ReplacedOwnedEntries { get; set; } = new HashSet<IUpdateEntry>();
 
@@ -368,11 +371,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             else if (payload is null && descriptor.IsSharedType
                      && _session.LegacyRecords.SharedRowsDocumentExists(descriptor))
             {
-                await foreach (var row in _session.LegacyRecords.ReadAllSharedRowsAsync(descriptor, cancellationToken))
-                {
-                    if (string.Equals(row.RecordId, recordId, StringComparison.Ordinal))
-                        payload = row.Source;
-                }
+                payload = (await SharedRowsAsync(descriptor, cancellationToken)).GetValueOrDefault(recordId);
             }
 
             if (payload is null)
@@ -388,6 +387,27 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             // Nothing can be kept from a damaged record: the save replaces it, as it always did.
             return null;
         }
+    }
+
+    private async Task<Dictionary<string, byte[]>> SharedRowsAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        CancellationToken cancellationToken)
+    {
+        if (_sharedRows.TryGetValue(descriptor.EntityName, out var rows))
+            return rows;
+
+        rows = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        try
+        {
+            await foreach (var row in _session.LegacyRecords.ReadAllSharedRowsAsync(descriptor, cancellationToken))
+                rows[row.RecordId] = row.Source;
+        }
+        catch (Exception exception) when (JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
+        {
+            // A damaged document: nothing to keep from it, and it isn't read again for the next row.
+        }
+
+        return _sharedRows[descriptor.EntityName] = rows;
     }
 
     internal async Task ValidateUniqueIndexesAsync(
@@ -1665,6 +1685,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         {
             _session.LegacyRecords.DeleteSharedRowsIfExists(descriptor);
         }
+
+        _sharedRows.Remove(descriptor.EntityName);
 
         return imported;
     }
