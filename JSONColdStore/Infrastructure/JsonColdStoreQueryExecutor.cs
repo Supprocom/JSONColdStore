@@ -606,7 +606,9 @@ internal static class JsonColdStoreQueryExecutor
         var filterResolver = new JsonColdStoreIncludeFilterResolver(queryContext, plan.IgnoredFilters);
         _ = filterResolver.EnableDrops(typeof(TEntity), plan.Includes);
         droppedRoots ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
-        foreach (var include in plan.Includes)
+        // Paths that start the same way are loaded together: loading a step twice would leave the second
+        // copy of its records, without what the first path had put into them.
+        foreach (var branch in plan.Includes.GroupBy(include => include.NavigationPath[0], StringComparer.Ordinal))
         {
             await LoadIncludePathAsync(
                     entityStore,
@@ -615,7 +617,7 @@ internal static class JsonColdStoreQueryExecutor
                     queryContext,
                     filterResolver,
                     results.Cast<object>().ToArray(),
-                    include.NavigationPath,
+                    branch.Select(include => include.NavigationPath).ToArray(),
                     depth: 0,
                     includedEntities,
                     resolveTrackedEntities,
@@ -638,17 +640,18 @@ internal static class JsonColdStoreQueryExecutor
         QueryContext queryContext,
         JsonColdStoreIncludeFilterResolver filterResolver,
         IReadOnlyList<object> sourceEntities,
-        IReadOnlyList<string> navigationPath,
+        IReadOnlyList<IReadOnlyList<string>> navigationPaths,
         int depth,
         List<JsonColdStoreMaterializedEntity> includedEntities,
         bool resolveTrackedEntities,
         HashSet<object> dropped,
         CancellationToken cancellationToken)
     {
-        if (sourceEntities.Count == 0 || depth >= navigationPath.Count)
+        if (sourceEntities.Count == 0)
             return;
 
-        var navigationName = navigationPath[depth];
+        // Every path given has the same name at this depth.
+        var navigationName = navigationPaths[0][depth];
         var referenceNavigation = sourceDescriptor.FindReferenceNavigation(navigationName);
         if (referenceNavigation is not null)
         {
@@ -673,7 +676,7 @@ internal static class JsonColdStoreQueryExecutor
                     queryContext,
                     filterResolver,
                     related,
-                    navigationPath,
+                    navigationPaths,
                     depth,
                     includedEntities,
                     resolveTrackedEntities,
@@ -723,7 +726,7 @@ internal static class JsonColdStoreQueryExecutor
                     queryContext,
                     filterResolver,
                     related,
-                    navigationPath,
+                    navigationPaths,
                     depth,
                     includedEntities,
                     resolveTrackedEntities,
@@ -767,7 +770,7 @@ internal static class JsonColdStoreQueryExecutor
                     queryContext,
                     filterResolver,
                     related,
-                    navigationPath,
+                    navigationPaths,
                     depth,
                     includedEntities,
                     resolveTrackedEntities,
@@ -801,27 +804,33 @@ internal static class JsonColdStoreQueryExecutor
         QueryContext queryContext,
         JsonColdStoreIncludeFilterResolver filterResolver,
         IReadOnlyList<object> related,
-        IReadOnlyList<string> navigationPath,
+        IReadOnlyList<IReadOnlyList<string>> navigationPaths,
         int depth,
         List<JsonColdStoreMaterializedEntity> includedEntities,
         bool resolveTrackedEntities,
         CancellationToken cancellationToken)
     {
         var deeperDropped = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        await LoadIncludePathAsync(
-                entityStore,
-                modelDescriptor,
-                targetDescriptor,
-                queryContext,
-                filterResolver,
-                related,
-                navigationPath,
-                depth + 1,
-                includedEntities,
-                resolveTrackedEntities,
-                deeperDropped,
-                cancellationToken)
-            .ConfigureAwait(false);
+        foreach (var branch in navigationPaths
+                     .Where(path => path.Count > depth + 1)
+                     .GroupBy(path => path[depth + 1], StringComparer.Ordinal))
+        {
+            await LoadIncludePathAsync(
+                    entityStore,
+                    modelDescriptor,
+                    targetDescriptor,
+                    queryContext,
+                    filterResolver,
+                    related,
+                    branch.ToArray(),
+                    depth + 1,
+                    includedEntities,
+                    resolveTrackedEntities,
+                    deeperDropped,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         return deeperDropped;
     }
 

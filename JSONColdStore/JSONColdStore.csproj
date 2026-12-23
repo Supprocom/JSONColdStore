@@ -39,6 +39,7 @@ Fixed: a record that a required, filtered relationship drops is removed from Has
 Fixed: a second OrderBy replaces the one before it, as in EF Core; it was added to it like a ThenBy.
 Fixed: a model with a generic entity type, such as Box&lt;MyType&gt;, or with a property of a generic type, such as int?, no longer matched its store after the assembly version of a type argument changed (a .NET update or a new version of the app), so the store refused reads and saves. A folder the store has keeps its name; a new one is named without assembly and version. An earlier JSONColdStore refuses a store with a generic entity type first stored by this version.
 Fixed: a process that was killed while saving could leave the indexes behind the records. Now the next writer finishes the save. If that may have happened to your store, rebuild its indexes once.
+Fixed: two ThenIncludes under one navigation left only what the second one loaded.
 Changed: only one process writes at a time, on Linux and macOS as well. A save that counted but couldn't be put in place yet is logged as a warning.
 A store encrypted under one key id isn't converted while another is configured.
 Updating: update all programs that share a store together, because earlier versions can't read a converted store. 0.2.2 opens it without another conversion; once 0.2.2 has saved to it, 0.1.3.2 no longer opens it.
