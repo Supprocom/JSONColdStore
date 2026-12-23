@@ -51,7 +51,8 @@ public sealed class NotesDb : DbContext
 
 A renamed entity class doesn't see the records stored under its old name; a warning names them. A renamed or removed
 property loses no value: a stored name that the model has no property for stays in the record through later saves, also in
-owned types, complex properties and own classes, and a warning names it. So the value of a removed property stays in the
+owned types, complex properties and own classes (not inside a value that a value converter replaces: the converter says
+what it becomes), and a warning names it. So the value of a removed property stays in the
 file until the record is removed. To delete such a value, for example on a person's request, remove the record, save, and
 add it again (snapshots, quarantined files and backups keep their copies). In a collection whose items have no `Id`, the
 names of an item that changed are not carried over, and the log says so.
