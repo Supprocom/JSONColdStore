@@ -43,21 +43,19 @@ internal static class JsonColdStoreLegacyRecordNames
         if (recordId.AsSpan().IndexOfAny(InvalidFileNameChars) >= 0)
             return false;
 
-        // Windows takes "con", "nul", "com1" and the like, with or without an extension, for a device, not a file,
-        // so no such file can exist there. On other systems an old-layout store can hold one, and it is a record.
-        if (OperatingSystem.IsWindows())
-        {
-            var dot = recordId.IndexOf('.');
-            if (JsonColdStoreNameEncoder.IsReservedDeviceName(dot < 0 ? recordId : recordId[..dot]))
-                return false;
-
-            // The system may take more names for a device, "con " with a space at the end or "CONIN$" for example. Its path
-            // is then not the one in the folder, and no such file can be there either.
-            var path = @"C:\store\" + recordId + ".json";
-            if (!string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal))
-                return false;
-        }
-
         return string.Equals(Path.GetFileName(recordId), recordId, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Whether this system takes the record's file name for a device, as Windows does with "con", "nul" or "com1". Its
+    /// path is then not the one in the folder. The system is asked, because the names differ between versions.
+    /// </summary>
+    internal static bool IsDeviceOnThisSystem(string recordId)
+    {
+        if (!OperatingSystem.IsWindows())
+            return false;
+
+        var path = @"C:\store\" + recordId + ".json";
+        return !string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal);
     }
 }
