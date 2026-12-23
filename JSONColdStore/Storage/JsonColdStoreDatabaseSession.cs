@@ -228,7 +228,12 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         using (writerLock)
         {
             await using var session = await OpenWithExistingWriterLockAsync(
-                options, writerLock, cancellationToken, model: model);
+                options,
+                writerLock,
+                cancellationToken,
+                // Finishing also converts a store that is due: its old-layout folders are converted with it.
+                model is null ? null : JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(model),
+                model);
         }
 
         return (true, null);
