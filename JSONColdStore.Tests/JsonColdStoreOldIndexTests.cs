@@ -75,8 +75,9 @@ public sealed class JsonColdStoreOldIndexTests
         }
     }
 
+    // The name holds "c0", a value the warning test looks for: a check must not be satisfied by the folder's path.
     private static string NewDirectory() =>
-        Path.Combine(Path.GetTempPath(), "jsoncoldstore-old-index-tests", Guid.NewGuid().ToString("N"));
+        Path.Combine(Path.GetTempPath(), "jsoncoldstore-old-index-tests", "c0" + Guid.NewGuid().ToString("N"));
 
     private static JsonColdStoreOptions Options(string directory, JsonColdStoreEncryptionKey? key = null)
     {
@@ -277,8 +278,10 @@ public sealed class JsonColdStoreOldIndexTests
         await SaveOneAsync(directory, log: log);
 
         Assert.Contains(log, line => line.Contains("u0, u1", StringComparison.Ordinal) && line.Contains("Uq.Code", StringComparison.Ordinal));
-        Assert.DoesNotContain(log, line => line.Contains("c0", StringComparison.Ordinal) && !line.Contains("u0", StringComparison.Ordinal));
-        Assert.DoesNotContain(log, line => line.Contains("'c0'", StringComparison.Ordinal));
+        // The lines name the store's folder, whose random name may hold the value.
+        var lines = log.Select(line => line.Replace(directory, "", StringComparison.Ordinal)).ToList();
+        Assert.DoesNotContain(lines, line => line.Contains("c0", StringComparison.Ordinal) && !line.Contains("u0", StringComparison.Ordinal));
+        Assert.DoesNotContain(lines, line => line.Contains("'c0'", StringComparison.Ordinal));
         Assert.Equal(6, (await ScanUqsAsync(directory)).Count);
         await using var db = new Db(directory);
         db.Uqs.Add(new Uq { Id = "u7", Code = "c0" });
