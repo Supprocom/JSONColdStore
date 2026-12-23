@@ -375,7 +375,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 string.Equals(candidate.Name, member.Name, StringComparison.OrdinalIgnoreCase));
             if (property is null)
             {
-                document[member.Name] = JsonNode.Parse(member.Value.GetRawText());
+                document[member.Name] = JsonNode.Parse(
+                    member.Value.GetRawText(), documentOptions: JsonColdStorePlainRecord.ReadOptions);
                 continue;
             }
 
@@ -391,7 +392,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             }
             else
             {
-                document[property.Name] = JsonNode.Parse(member.Value.GetRawText());
+                document[property.Name] = JsonNode.Parse(
+                    member.Value.GetRawText(), documentOptions: JsonColdStorePlainRecord.ReadOptions);
             }
         }
 
