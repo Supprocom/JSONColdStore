@@ -34,6 +34,12 @@ internal sealed class JsonColdStoreLegacyRecordStore
         ArgumentNullException.ThrowIfNull(descriptor);
         if (!JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
             return false;
+        if (IsDeviceWithoutFile(descriptor, recordId))
+        {
+            ThrowIfPresenceIsNotListed(
+                GetLegacyEntityDirectoryName(descriptor), recordId, GetEntityDirectory(descriptor), exists: false);
+            return false;
+        }
 
         var exists = LegacyDirectoryExistsAndIsSafe(GetEntityDirectory(descriptor))
             && LegacyRecordFileExists(descriptor, recordId);
@@ -119,6 +125,9 @@ internal sealed class JsonColdStoreLegacyRecordStore
                 continue;
             }
 
+            if (JsonColdStoreLegacyRecordNames.IsDeviceOnThisSystem(stem))
+                throw CannotOpen(file);
+
             var recordId = names.OldLayoutId(stem);
             if (!listed.Add(recordId))
                 continue;
@@ -194,6 +203,8 @@ internal sealed class JsonColdStoreLegacyRecordStore
         ThrowIfExistingLegacyDirectoryIsReparsePoint(
             GetEntityDirectory(descriptor),
             "The legacy entity directory cannot be a reparse point.");
+        if (IsDeviceWithoutFile(descriptor, recordId))
+            return;
 
         var recordPath = GetRecordPath(descriptor, recordId);
         if (File.Exists(recordPath))
@@ -514,6 +525,32 @@ internal sealed class JsonColdStoreLegacyRecordStore
         // Also the path of a record that is not there.
         return JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, folder, recordId + ".json");
     }
+
+    // A key like "con" on Windows: the record's old file can't be opened there. Without such a file the record has none,
+    // and a save goes on. With one, copied from another system, nothing may act as if the record were not there.
+    private bool IsDeviceWithoutFile(JsonColdStoreEntityDescriptor descriptor, string recordId)
+    {
+        if (!JsonColdStoreLegacyRecordNames.IsDeviceOnThisSystem(recordId))
+            return false;
+
+        var folder = GetLegacyEntityDirectoryName(descriptor);
+        var directory = GetEntityDirectory(descriptor);
+        if (!LegacyDirectoryExistsAndIsSafe(directory))
+            return true;
+
+        // With sealed names the file doesn't show the key, and it opens like any other.
+        var names = JsonColdStoreRecordNames.ForOldLayout(_options, folder);
+        if (names.Sealed && File.Exists(Path.Combine(directory, names.OldLayoutName(recordId) + ".json")))
+            return false;
+
+        var file = Directory.EnumerateFiles(directory, "*.json").FirstOrDefault(path =>
+            string.Equals(Path.GetFileName(path), recordId + ".json", StringComparison.OrdinalIgnoreCase));
+        return file is null ? true : throw CannotOpen(file);
+    }
+
+    private static IOException CannotOpen(string file) => new(
+        $"The record file '{file}' can't be opened, because Windows takes its name for a device. Nothing was changed. "
+        + "Open the store on Linux or macOS and save the record there, which gives it a file name that works on Windows too.");
 
     private bool LegacyRecordFileExists(JsonColdStoreEntityDescriptor descriptor, string recordId)
     {

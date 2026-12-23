@@ -40,4 +40,17 @@ internal static class JsonColdStoreLegacyRecordNames
 
         return string.Equals(Path.GetFileName(recordId), recordId, StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// Whether this system takes the record's file name for a device, as Windows does with "con", "nul" or "com1". Its
+    /// path is then not the one in the folder. The system is asked, because the names differ between versions.
+    /// </summary>
+    internal static bool IsDeviceOnThisSystem(string recordId)
+    {
+        if (!OperatingSystem.IsWindows())
+            return false;
+
+        var path = @"C:\store\" + recordId + ".json";
+        return !string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal);
+    }
 }
