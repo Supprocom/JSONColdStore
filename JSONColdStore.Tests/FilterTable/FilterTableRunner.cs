@@ -369,10 +369,15 @@ public static class ByteContent
             var span = node.Object is null && node.Arguments.Count == 3 && node.Method.DeclaringType == typeof(MemoryExtensions);
             Expression? source = node.Object is null && (node.Arguments.Count == 2 || span) ? node.Arguments[0] : node.Object;
             Expression? item = node.Object is null && (node.Arguments.Count == 2 || span) ? node.Arguments[1] : node.Arguments.Count == 1 ? node.Arguments[0] : null;
-            while (source is UnaryExpression { NodeType: ExpressionType.Convert } wrapped
-                   && typeof(IEnumerable<byte[]>).IsAssignableFrom(wrapped.Operand.Type))
+            // The array behind the span that C# 14 binds array.Contains to.
+            while (source is { Type.IsByRefLike: true })
             {
-                source = wrapped.Operand;
+                source = source switch
+                {
+                    UnaryExpression { NodeType: ExpressionType.Convert } converted => converted.Operand,
+                    MethodCallExpression { Method.Name: "op_Implicit", Arguments.Count: 1 } converted => converted.Arguments[0],
+                    _ => null,
+                };
             }
 
             if (node.Method.Name == "Contains" && source is not null && item is not null && item.Type == typeof(byte[])
