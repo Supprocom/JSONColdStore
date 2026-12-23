@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 
@@ -7,7 +8,8 @@ namespace JSONColdStore.Tests;
 
 /// <summary>
 /// A save that stopped between two of its steps is finished by the next writer: the record, its indexes and the
-/// old-layout file of its key end up as after a whole save.
+/// old-layout file of its key end up as after a whole save. A store with a key is put together the way 0.1.3.1
+/// wrote it (no file format, no journal, a pending file of one save), so that the first opening also converts it.
 /// </summary>
 public sealed class JsonColdStoreInterruptedSaveTests
 {
@@ -39,6 +41,42 @@ public sealed class JsonColdStoreInterruptedSaveTests
     [InlineData(Change.Delete, Stop.RecordInPlace)]
     public async Task TheFirstWriterWithAKeyFinishesASaveOfAPlainStore(Change change, Stop stop) =>
         await Finish(change, stop, Mode.Plain, Mode.Encrypted);
+
+    [Theory]
+    [InlineData(Change.Add, Stop.RecordNotInPlace, Mode.Encrypted)]
+    [InlineData(Change.Add, Stop.RecordInPlace, Mode.Encrypted)]
+    [InlineData(Change.Update, Stop.RecordInPlace, Mode.Encrypted)]
+    [InlineData(Change.Delete, Stop.RecordInPlace, Mode.Encrypted)]
+    [InlineData(Change.Add, Stop.RecordInPlace, Mode.IntegrityKey)]
+    [InlineData(Change.Update, Stop.RecordInPlace, Mode.IntegrityKey)]
+    [InlineData(Change.Delete, Stop.RecordNotInPlace, Mode.IntegrityKey)]
+    public async Task AReaderFinishesTheSaveAndTheStoreIsConverted(Change change, Stop stop, Mode mode)
+    {
+        var directory = NewDirectory();
+        await Prepare(directory, change, stop, mode);
+
+        await ReadPeople(directory, mode);
+
+        await AssertFinished(directory, change, stop, mode);
+    }
+
+    [Fact]
+    public async Task AReaderThatFinishesASaveOfAPlainStoreEncryptsItsOldLayoutFoldersToo()
+    {
+        var directory = NewDirectory();
+        await Prepare(directory, Change.Add, Stop.RecordInPlace, Mode.Plain);
+        var oldFile = Path.Combine(directory, nameof(Note), "old.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(oldFile)!);
+        await File.WriteAllTextAsync(oldFile, """{"Id":"old","Extra":"plainOldText"}""");
+
+        await ReadPeople(directory, Mode.Encrypted);
+
+        Assert.DoesNotContain(
+            "plainOldText",
+            string.Concat(FilesUnder(directory, nameof(Note)).Select(File.ReadAllText)),
+            StringComparison.Ordinal);
+        await AssertFinished(directory, Change.Add, Stop.RecordInPlace, Mode.Encrypted);
+    }
 
     [Fact]
     public async Task APendingSaveWhoseRecordCannotBeReadIsSetAside()
@@ -85,7 +123,7 @@ public sealed class JsonColdStoreInterruptedSaveTests
         Directory.CreateDirectory(Path.Combine([directory, .. target[..^1]]));
         await File.WriteAllTextAsync(Path.Combine([directory, .. target]), "{}");
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(target, 2);
-        await WritePending(directory, manifest, Mode.Plain);
+        await WritePending(directory, manifest);
 
         await SaveNote(directory, Mode.Plain, id: "second");
 
@@ -112,7 +150,7 @@ public sealed class JsonColdStoreInterruptedSaveTests
         target[^1] = fileName;
         await File.WriteAllTextAsync(Path.Combine([directory, .. target]), "{}");
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(target, 2);
-        await WritePending(directory, manifest, Mode.Plain);
+        await WritePending(directory, manifest);
 
         await SaveNote(directory, Mode.Plain, eventLog: false);
 
@@ -132,9 +170,32 @@ public sealed class JsonColdStoreInterruptedSaveTests
 
         await SaveNote(directory, reopened);
 
+        await AssertFinished(directory, change, stop, reopened);
+        if (pending.OldFile is not null)
+            Assert.False(File.Exists(Path.Combine(directory, pending.OldFile)));
+    }
+
+    // A query of a context: it reads beside writers, so it is the reader that meets the pending file.
+    private static async Task ReadPeople(string directory, Mode mode)
+    {
+        await using var reader = new InterruptedContext(directory, mode);
+        _ = await reader.People.AsNoTracking().ToListAsync();
+    }
+
+    private static async Task AssertFinished(string directory, Change change, Stop stop, Mode mode)
+    {
         Assert.Empty(FilesUnder(directory, "_transactions", "pending"));
         Assert.Empty(FilesUnder(directory, "_transactions", "failed"));
-        await using var context = new InterruptedContext(directory, reopened);
+        if (mode != Mode.Plain)
+        {
+            // Converted: heads are kept and the records are bound to their places (envelope version 2).
+            Assert.True(File.Exists(Path.Combine(directory, "_heads.json")));
+            Assert.All(
+                FilesUnder(directory, "entities").Where(path => path.EndsWith(".jcs", StringComparison.Ordinal)),
+                path => Assert.Equal(2, File.ReadAllBytes(path)[4]));
+        }
+
+        await using var context = new InterruptedContext(directory, mode);
         await context.Database.VerifyJsonColdStoreAsync();
         var people = await context.People.ToListAsync();
 
@@ -157,9 +218,6 @@ public sealed class JsonColdStoreInterruptedSaveTests
                 people.Where(person => person.Name == name).Select(person => person.Id).Order(StringComparer.Ordinal),
                 indexed.Select(person => person.Id).Order(StringComparer.Ordinal));
         }
-
-        if (pending.OldFile is not null)
-            Assert.False(File.Exists(Path.Combine(directory, pending.OldFile)));
     }
 
     // ----- the state a stopped save leaves -----------------------------------------------------
@@ -169,7 +227,9 @@ public sealed class JsonColdStoreInterruptedSaveTests
     // The whole save is made once; the state is then put together from the files before and after it.
     private static async Task<Pending> Prepare(string directory, Change change, Stop stop, Mode mode)
     {
-        await using (var context = new InterruptedContext(directory, mode))
+        // The saves are made without a key: such a store has the files and names 0.1.3.1 used. With a key they are
+        // wrapped afterwards, see AsWrittenBy0131.
+        await using (var context = new InterruptedContext(directory, Mode.Plain))
         {
             context.People.Add(new Person { Id = "kept", Name = "same" });
             context.People.Add(new Person { Id = "target", Name = "old" });
@@ -185,7 +245,7 @@ public sealed class JsonColdStoreInterruptedSaveTests
         }
 
         var before = Snapshot(directory);
-        await using (var context = new InterruptedContext(directory, mode))
+        await using (var context = new InterruptedContext(directory, Mode.Plain))
         {
             if (change == Change.Add)
             {
@@ -233,25 +293,62 @@ public sealed class JsonColdStoreInterruptedSaveTests
             state[Path.Combine(manifest.StagedPathSegments!)] = after[record];
 
         Restore(directory, state);
-        await WritePending(directory, manifest, mode);
+        await WritePending(directory, manifest);
+        AsWrittenBy0131(directory, mode);
         return new Pending(manifest.ManifestId, record, oldFile);
     }
 
-    private static async Task WritePending(string directory, JsonColdStoreWriteManifest manifest, Mode mode)
+    private static async Task WritePending(string directory, JsonColdStoreWriteManifest manifest)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(
             manifest,
             new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
-        if (mode == Mode.Encrypted)
-        {
-            var builder = new JsonColdStoreOptionsBuilder(directory);
-            Configure(builder, mode);
-            json = JsonColdStorePayloadCodec.Encode(json, builder.Build());
-        }
-
         var path = Path.Combine([directory, .. JsonColdStoreRecordStore.GetPendingManifestPathSegments(manifest.ManifestId)]);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await File.WriteAllBytesAsync(path, json);
+    }
+
+    // What 0.1.3.1 wrote with a key, made from the files of the same store without one. Envelopes of version 1
+    // and no file format in _store.json. With an encryption key every file is encrypted (the store file says so);
+    // with only an integrity key the records carry a keyed checksum and the other files stay plain.
+    private static void AsWrittenBy0131(string directory, Mode mode)
+    {
+        if (mode == Mode.Plain)
+            return;
+
+        var builder = new JsonColdStoreOptionsBuilder(directory);
+        Configure(builder, mode);
+        var keyed = builder.Build();
+        var plain = new JsonColdStoreOptionsBuilder(directory).Build();
+        // The event log isn't needed for what is checked here.
+        var events = Path.Combine(directory, "_events");
+        if (Directory.Exists(events))
+            Directory.Delete(events, recursive: true);
+
+        foreach (var path in Directory.GetFiles(directory, "*", SearchOption.AllDirectories))
+        {
+            if (Path.GetRelativePath(directory, path).StartsWith("_locks", StringComparison.Ordinal))
+                continue;
+
+            var extension = Path.GetExtension(path);
+            if (extension == ".jcs")
+            {
+                var record = JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(path), plain);
+                File.WriteAllBytes(path, JsonColdStorePayloadCodec.Encode(record, keyed));
+            }
+            else if (extension == ".json" && mode == Mode.Encrypted)
+            {
+                var json = File.ReadAllBytes(path);
+                if (Path.GetFileName(path) == "_store.json")
+                {
+                    var metadata = JsonNode.Parse(json)!;
+                    metadata["policy"]!["encryptionEnabled"] = true;
+                    json = Encoding.UTF8.GetBytes(metadata.ToJsonString());
+                }
+
+                File.WriteAllBytes(path, JsonColdStorePayloadCodec.Encode(json, keyed));
+            }
+        }
     }
 
     private static Dictionary<string, byte[]> Snapshot(string directory) =>
