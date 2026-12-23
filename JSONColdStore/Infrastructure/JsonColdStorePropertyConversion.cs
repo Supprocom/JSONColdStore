@@ -26,7 +26,10 @@ internal sealed class JsonColdStorePropertyConversion(ValueConverter converter, 
         if (property.FindAnnotation(JsonColdStoreConverterCheck.AnnotationName)?.Value is true)
             return null;
 
-        var converter = property.GetValueConverter() ?? property.FindTypeMapping()?.Converter;
+        var converter = property.GetValueConverter()
+            ?? (property.DeclaringType.Model is IModel model && JsonColdStoreConverterCheck.HasTypeMappings(model)
+                ? property.FindTypeMapping()?.Converter
+                : null);
         return converter is null
             ? null
             : new JsonColdStorePropertyConversion(converter, property.DeclaringType.DisplayName() + "." + property.Name)

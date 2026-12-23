@@ -1106,7 +1106,9 @@ internal static class JsonColdStoreSafeFiles
             return use switch
             {
                 Use.CreateNew => File.OpenHandle(path, FileMode.CreateNew, FileAccess.Write, FileShare.None),
-                Use.Exclusive => File.OpenHandle(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None),
+                // The writer lock: nobody else may write it, and its holder deletes it while it is still open.
+                Use.Exclusive => File.OpenHandle(
+                    path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete),
                 Use.Append => File.OpenHandle(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read),
                 _ => File.OpenHandle(path, FileMode.Open, FileAccess.Read, all),
             };

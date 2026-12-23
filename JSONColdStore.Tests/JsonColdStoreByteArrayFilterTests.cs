@@ -99,6 +99,51 @@ public sealed class JsonColdStoreByteArrayFilterTests
         Assert.Equal([2], context.Blobs.Where(blob => Equals(blob.Data, wanted)).Select(blob => blob.Id).ToArray());
     }
 
+    [Theory]
+    [MemberData(nameof(IndexModes))]
+    public void NegatedContainsOverAnArrayAListAndASetComparesContent(bool indexed)
+    {
+        using var context = Seeded(indexed);
+        byte[][] array = [[1], [2]];
+        List<byte[]> list = [[1], [2]];
+        HashSet<byte[]> set = [[1], [2]];
+
+        Assert.Equal([1, 2], context.Blobs.Where(blob => array.Contains(blob.Data!)).OrderBy(blob => blob.Id).Select(blob => blob.Id).ToArray());
+        Assert.Equal([3, 4], context.Blobs.Where(blob => !array.Contains(blob.Data!)).OrderBy(blob => blob.Id).Select(blob => blob.Id).ToArray());
+        Assert.Equal([3, 4], context.Blobs.Where(blob => !list.Contains(blob.Data!)).OrderBy(blob => blob.Id).Select(blob => blob.Id).ToArray());
+        Assert.Equal([3, 4], context.Blobs.Where(blob => !set.Contains(blob.Data!)).OrderBy(blob => blob.Id).Select(blob => blob.Id).ToArray());
+    }
+
+    [Fact]
+    public void ContainsOverAByteArrayKeyComparesContent()
+    {
+        var directory = Path.Combine(
+            Path.GetTempPath(),
+            "jsoncoldstore-tests",
+            "bytes-" + Guid.NewGuid().ToString("N"));
+        using (var seed = new KeyedContext(directory))
+        {
+            seed.Database.EnsureCreated();
+            seed.Add(new Keyed { Data = [1] });
+            seed.SaveChanges();
+        }
+
+        using var context = new KeyedContext(directory);
+        byte[][] array = [[1], [2]];
+        List<byte[]> list = [[1], [2]];
+        HashSet<byte[]> set = [[1], [2]];
+        byte[][] other = [[2]];
+
+        Assert.Equal(1, context.Rows.Count(row => array.Contains(row.Data)));
+        Assert.Equal(1, context.Rows.Count(row => list.Contains(row.Data)));
+        Assert.Equal(1, context.Rows.Count(row => set.Contains(row.Data)));
+        Assert.Equal(0, context.Rows.Count(row => !array.Contains(row.Data)));
+        Assert.Equal(0, context.Rows.Count(row => !list.Contains(row.Data)));
+        Assert.Equal(0, context.Rows.Count(row => !set.Contains(row.Data)));
+        Assert.Equal(0, context.Rows.Count(row => other.Contains(row.Data)));
+        Assert.Equal(1, context.Rows.Count(row => !other.Contains(row.Data)));
+    }
+
     private static BlobContext Seeded(bool indexed)
     {
         var directory = Path.Combine(
@@ -128,6 +173,24 @@ public sealed class JsonColdStoreByteArrayFilterTests
         public byte[]? Data { get; set; }
 
         public string Name { get; set; } = "";
+    }
+
+    private sealed class Keyed
+    {
+        public byte[] Data { get; set; } = [];
+    }
+
+    private sealed class KeyedContext(string directory) : DbContext
+    {
+        public DbSet<Keyed> Rows => Set<Keyed>();
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.EnableServiceProviderCaching(false).UseJsonColdStoreDatabase(
+                directory,
+                builder => builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            modelBuilder.Entity<Keyed>().HasKey(row => row.Data);
     }
 
     private sealed class BlobContext(string directory, bool indexed) : DbContext

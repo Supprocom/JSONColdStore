@@ -301,7 +301,8 @@ public sealed class JsonColdStoreMissingIndexFileTests
         {
             db.Uqs.Add(new Uq { Id = "u6", Code = "c6" });
             var exception = await Assert.ThrowsAnyAsync<Exception>(() => db.SaveChangesAsync());
-            Assert.Contains("c0", exception.Message, StringComparison.Ordinal);
+            // Without the store's folder, whose random name may hold the value.
+            Assert.Contains("c0", exception.Message.Replace(directory, "", StringComparison.Ordinal), StringComparison.Ordinal);
         }
 
         Assert.False(File.Exists(file));

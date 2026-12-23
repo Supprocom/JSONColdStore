@@ -2831,7 +2831,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             object? entity;
             try
             {
-                entity = descriptor.IsSharedType
+                entity = descriptor.IsReadAsDictionary
                     ? BuildSharedEntity(root, descriptor, tolerateMissing: true)
                     : BuildMappedEntity(root, descriptor);
             }
@@ -2900,7 +2900,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         byte[] payload,
         JsonColdStoreEntityDescriptor descriptor)
     {
-        if (!descriptor.IsSharedType)
+        if (!descriptor.IsReadAsDictionary)
             return DeserializeMappedEntity(payload, descriptor);
 
         using var document = JsonDocument.Parse(payload);
