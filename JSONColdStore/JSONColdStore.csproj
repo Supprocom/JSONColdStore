@@ -11,53 +11,33 @@
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
     <PackageReleaseNotes>0.2.2 is a security update. Please update. Make a copy of your store first: a store with an encryption or integrity key, or with value converters, is converted by its first save, and there's no way back.
 Update all programs that use a store together: 0.2.1 and earlier, 0.1.3.2 included, can't open a converted store, or one that holds a key under a new kind of name. Other plain stores stay readable by them.
-Changed: a query that would read every record of a type now needs the scan to be allowed also when an Include, an owned collection, a query filter or an index that isn't built yet leads to it. It stops with an error that says why.
-What to do: declare a single-property index on the property the error names, or query by primary key. Or allow the scan: set UseFullScanPolicy to AllowExplicitScans and call AsJsonColdStoreExplicitScan on the query, or set it to AllowSilentScans for small stores. For an index that isn't built yet, call Database.EnsureCreated() or save a change.
-Changed: a store last written before 0.2.0 and opened without write access needs an allowed scan for filters on an index and for Includes, until a process that may write has rebuilt the indexes.
-Fixed: ordinary Includes use the index of the foreign key instead of reading every record.
-Security: a store with an encryption or integrity key moves to file format 4, which binds each file to the store and its place and writes down what was saved. 0.1.3.2 refuses format 4.
-Security: once a store is converted, set UseMinimumFileFormat(4): a store that is not fully in that format is then refused.
-Security: in an encrypted store, record file names no longer show the keys.
+Security: a store with an encryption or integrity key moves to file format 4, which binds each file to the store and its place and writes down what was saved. Then set UseMinimumFileFormat(4): a store that is not fully in that format is refused.
+Security: in an encrypted store, record file names no longer show the keys. On Linux and macOS, a new encrypted store's folder is for its owner only.
 Security: messages and warnings name keys and values only with EnableSensitiveDataLogging. A message about a damaged or missing file still names the file, and in a store without encryption the file name shows the key.
-Security: a query filter on the join record of a many-to-many relationship is applied to Include.
-Security: adding a key also encrypts the old-layout folder of a type whose name starts with an underscore.
-Security: on Linux and macOS, the new folder of an encrypted store is for its owner only (0700).
 Security: concurrency tokens and row versions had no effect. Now a save over a record that changed since it was read is refused.
-Security: links inside the store's folder are never followed, also when one appears while the store is in use.
-Fixed: records of a generic entity type, such as Box&lt;MyType&gt;, were no longer found after the assembly version of a type argument changed (a .NET update or a new version of the app). A folder the store has keeps its name; a new one is named without assembly and version. An earlier JSONColdStore doesn't see the records of a generic type first stored by this version. If it saves one, it starts a folder of its own, which this version warns about but doesn't read.
+Security: links inside the store's folder are never followed.
 New: EF Core value converters (HasConversion) are applied, also to values stored before.
 New: int, long and short keys are generated on add, and items of OwnsMany no longer need a key of their own.
 New: queries that read related records, ExecuteUpdate over derived types, and OfType, is and casts that stopped before are answered.
-New: keys that have the same text or are too long for a file name are stored, where they were refused before.
+New: keys that have the same text or are too long for a file name are stored.
+Changed: a query that would read every record of a type needs the scan to be allowed, also when an Include, an owned collection, a query filter or an index that isn't built yet leads to it. Declare the index the error names, query by primary key, or set UseFullScanPolicy.
 Changed: Update and Remove of a record that is not stored throw DbUpdateConcurrencyException.
-Changed: a save stops for a null in a required property and for a value that would not come back from its record; losing only private members is a warning.
+Changed: a save stops for a null in a required property and for a value that would not come back from its record.
+Changed: the value of a removed or renamed property stays in the record's file until the record is removed.
 Fixed: changes inside own classes were not saved, and their members without a public setter came back empty.
-Fixed: queries with missing related values, and paging followed by further steps, now answer as EF Core does.
+Fixed: of two ThenIncludes under the same navigation, only the last one's records were loaded.
+Fixed: AutoInclude was ignored, and Include from the principal side of a one-to-one relationship stopped with an error.
+Fixed: composite indexes and composite keys are used by queries. Ordinary Includes use the index of the foreign key.
+Fixed: queries with missing related values, and paging followed by further steps, answer as EF Core does.
 Fixed: a unique value freed by a change can be taken by another record in the same save.
 Fixed: records changed by hand are found by queries and not overwritten by saves.
-Fixed: of two ThenIncludes under the same navigation, only the last one's records were loaded.
-Fixed: AutoInclude was ignored. It is applied now, and IgnoreAutoIncludes leaves it out.
-Fixed: Include from the principal side of a one-to-one relationship stopped with an error.
-Fixed: a composite index was not used, and a lookup by a composite key needed a full scan.
-Fixed: no other process saves into a store that EnsureDeleted is deleting, and a stopped deletion can be done again.
-Fixed: a store isn't converted while another key id than the one of its files is configured.
-Fixed: loading a record again with Include overwrote relationships that were changed and not saved yet, and could empty a reference.
-Fixed: Contains over a collection with its own comparer, and an Include whose filter reads an owned object, gave wrong rows. Records dropped by a filtered relationship stayed in HashSet navigations.
-Fixed: a filter that compares two properties of a record with == failed.
-Fixed: records of the old layout could be left out or lost when an index file lacked them, when a file's name wasn't the key it holds, or when two files held one key. Two that differ now stop the import with an error that names both.
-Fixed: a repair that also had to write the counter file anew could give a key number twice.
-Fixed: ReadJsonColdStoreIndexAsync missed records after an index changed in the model, until the next save.
-Fixed: a change inside an own class that is written differently each time was not saved, and a stored null in a nullable struct came back as a value.
-Fixed: half of a two-part character was only refused down to 16 levels of nesting.
-Changed: if one decimal, double, float or own-comparer key is stored under two spellings, an error names both files; move one out and rebuild the indexes.
-Repair: one damaged record is set aside, however it is damaged; takeFilesAsTheyAre: true keeps the files as they are after a save that is only partly in place, after hashes.json or _heads.json is lost or damaged, or after a single file was restored.
-Changed: with a key, and DbContexts with different models on one store, old-layout files of a type unknown to the converting context are refused; repair with takeFilesAsTheyAre: true from a context that knows it.
-Changed: a filter over a navigation that is only a field stops with an error; it found the navigation empty before.
-Fixed: a save dropped the stored value of a property that the class no longer had under that name. A renamed property now loses nothing, and the log names what no property reads.
-Changed: the value of a removed property now stays in the record's file until the record is removed. To delete such data, for example for a person's request, remove the record, save, and add it again; snapshots, quarantined files and backups keep their copies.
+Fixed: records of the old layout could be left out or lost.
+Fixed: records of a generic entity type were no longer found after the assembly version of a type argument changed.
+Fixed: repair, EnsureDeleted and the conversion to a key are safer against lost records and saves from other processes.
 Known limit: a record file added by hand under another name than the library's is not found by its key.
 Known limit: changing part of a value whose type can't read it all back rewrites the whole value.
 Known limit: a whole store folder replaced with an older copy of itself isn't noticed.
+This version comes with version 4.0 of the Supprocom Commercial License.
 Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/Supprocom/JSONColdStore</RepositoryUrl>
