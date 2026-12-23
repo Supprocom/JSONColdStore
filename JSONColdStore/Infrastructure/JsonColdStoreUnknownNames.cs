@@ -22,9 +22,9 @@ namespace JSONColdStore.Infrastructure;
 /// </summary>
 internal static class JsonColdStoreUnknownNames
 {
-    internal static readonly EventId NamesWithoutProperty = new(63062, "JsonColdStore.StoredNamesWithoutProperty");
-    internal static readonly EventId CollectionsWithoutClass = new(63063, "JsonColdStore.StoredTypesWithoutClass");
-    internal static readonly EventId NamesNotKept = new(63064, "JsonColdStore.StoredNamesNotKept");
+    internal static readonly EventId NamesWithoutProperty = new(63081, "JsonColdStore.StoredNamesWithoutProperty");
+    internal static readonly EventId CollectionsWithoutClass = new(63082, "JsonColdStore.StoredTypesWithoutClass");
+    internal static readonly EventId NamesNotKept = new(63083, "JsonColdStore.StoredNamesNotKept");
 
     private static readonly ConcurrentDictionary<(Type Context, string Entity), byte> ReportedNames = new();
     private static readonly ConcurrentDictionary<(Type Context, string Folder), byte> LookedForClasses = new();
