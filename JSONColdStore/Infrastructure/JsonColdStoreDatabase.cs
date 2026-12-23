@@ -134,6 +134,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, journalBatch);
         // Before any record name of this save is built: values stored before converters were applied are converted.
         await entityStore.ConvertStoredValuesAsync(cancellationToken);
+        // Committed on its own, also in a transaction: it moves records, and changes none.
+        await new JsonColdStoreEntityRecordStore(session, modelDescriptor).ImportOwnersFromOldLayoutAsync(cancellationToken);
         // Before anything reads a key of an added entry.
         await JsonColdStoreKeyGeneration.AssignAsync(entityStore.Options, entries, modelDescriptor, entityStore, cancellationToken);
         if (deleteWithSave is not null)

@@ -549,6 +549,9 @@ internal static class JsonColdStoreQueryExecutor
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, updateBatch);
         var entityDescriptor = modelDescriptor.FindEntity(typeof(TEntity));
         await entityStore.ConvertStoredValuesAsync(cancellationToken).ConfigureAwait(false);
+        await new JsonColdStoreEntityRecordStore(session, modelDescriptor)
+            .ImportOwnersFromOldLayoutAsync(cancellationToken)
+            .ConfigureAwait(false);
         await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.AbsorbHandEditsAsync(
                 [(entityDescriptor, true)],

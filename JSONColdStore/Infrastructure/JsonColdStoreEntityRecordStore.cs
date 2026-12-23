@@ -53,7 +53,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     private readonly JsonColdStoreHashStore _hashStore;
     private readonly JsonColdStoreJournalBatch _batch;
     private readonly JsonColdStoreStampStore _stampStore;
-    private readonly bool _commitEachOperation;
+    private bool _commitEachOperation;
     private readonly HashSet<string> _staleIndexes = new(StringComparer.Ordinal);
     private readonly HashSet<string> _entitiesWithCheckedIndexFiles = new(StringComparer.Ordinal);
     private bool _modelCatalogValidatedForReads;
@@ -91,6 +91,27 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             session.Records,
             _modelDescriptor,
             session.Options.DatabaseDirectory);
+        ThrowIfOldRowsBelongToAClass();
+    }
+
+    // The rows of a shared type of the old layout are read as dictionaries. For a class of its own added as a shared
+    // type that is not done, so such a document is refused before anything is written from the model.
+    private void ThrowIfOldRowsBelongToAClass()
+    {
+        foreach (var descriptor in _modelDescriptor.Entities)
+        {
+            if (descriptor.IsSharedType
+                && !descriptor.IsReadAsDictionary
+                && descriptor.EntityType?.IsOwned() != true
+                && _session.LegacyRecords.SharedRowsDocumentExists(descriptor))
+            {
+                throw new NotSupportedException(
+                    $"JSONColdStore can't read the rows of the shared-type entity '{descriptor.EntityName}' in the old "
+                    + $"folder layout ('{JsonColdStoreOldLayout.SharedRowsFileName}'), because it has a class of its own. "
+                    + "Nothing of them was changed. Map the class as an ordinary entity type and add its rows, or move "
+                    + "the document out of the store.");
+            }
+        }
     }
 
     // The rows of the old layout's one document of a shared type, by record id, as they were first read.
@@ -1569,6 +1590,24 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         return imported;
     }
 
+    // A record of the old layout that holds owned objects is read without them. So that a save does not replace such a
+    // record with what was read, the types that own objects are imported before anything is saved.
+    internal async Task ImportOwnersFromOldLayoutAsync(CancellationToken cancellationToken)
+    {
+        var owners = _modelDescriptor.Entities
+            .Where(descriptor => !descriptor.IsSharedType
+                && descriptor.EntityType?.IsOwned() != true
+                && descriptor.HasOwnedNavigationsHereOrBelow
+                && _session.LegacyRecords.EntityHasRecords(descriptor))
+            .ToList();
+        if (owners.Count == 0)
+            return;
+
+        await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
+        foreach (var descriptor in owners)
+            await ImportLegacyRecordsAsync(descriptor, cancellationToken);
+    }
+
     private async Task<int> ImportLegacyRecordsAsync(
         JsonColdStoreEntityDescriptor descriptor,
         CancellationToken cancellationToken)
@@ -1619,14 +1658,28 @@ internal sealed partial class JsonColdStoreEntityRecordStore
                 continue;
             }
 
-            await WriteEntityAsync(
-                entity,
-                descriptor,
-                ignoredRecordIds: null,
-                updateEntry: null,
-                cancellationToken,
-                legacyRecord.Payload);
-            await ImportEmbeddedOwnedAsync(entity, descriptor, legacyRecord.Payload, cancellationToken);
+            // The record, its owned objects and the removal of its old file are one journal entry: a stop in between
+            // would leave an owner that the next import takes for done.
+            var alone = _commitEachOperation;
+            _commitEachOperation = false;
+            try
+            {
+                await WriteEntityAsync(
+                    entity,
+                    descriptor,
+                    ignoredRecordIds: null,
+                    updateEntry: null,
+                    cancellationToken,
+                    legacyRecord.Payload);
+                await ImportEmbeddedOwnedAsync(entity, descriptor, legacyRecord.Payload, cancellationToken);
+                if (alone)
+                    await CommitAsync(cancellationToken);
+            }
+            finally
+            {
+                _commitEachOperation = alone;
+            }
+
             currentRecordIds.Add(await ResolveRecordIdAsync(descriptor, keyValues, cancellationToken));
             await RemoveImportedAsync(descriptor, legacyRecord.RecordId, cancellationToken);
             imported++;

@@ -23,6 +23,8 @@ public sealed class JsonColdStoreOldLayoutOwnedTests : IDisposable
     {
         public int Id { get; set; }
 
+        public string Name { get; set; } = "";
+
         public Address? Home { get; set; }
 
         public List<Line> Lines { get; set; } = [];
@@ -45,13 +47,19 @@ public sealed class JsonColdStoreOldLayoutOwnedTests : IDisposable
         }
     }
 
+    private const string OldRecord = """{"id":1,"name":"Ana","home":{"city":"Split"},"lines":[{"text":"a"},{"text":"b"}]}""";
+
+    private string OldFile => Path.Combine(_directory, nameof(Person), "1.json");
+
+    private async Task WriteOldAsync(string record)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(OldFile)!);
+        await File.WriteAllTextAsync(OldFile, record);
+    }
+
     private async Task ImportAsync()
     {
-        var folder = Path.Combine(_directory, nameof(Person));
-        Directory.CreateDirectory(folder);
-        await File.WriteAllTextAsync(
-            Path.Combine(folder, "1.json"),
-            """{"id":1,"home":{"city":"Split"},"lines":[{"text":"a"},{"text":"b"}]}""");
+        await WriteOldAsync(OldRecord);
         await using var context = new Db(_directory);
         await context.Database.EnsureCreatedAsync();
     }
@@ -67,6 +75,47 @@ public sealed class JsonColdStoreOldLayoutOwnedTests : IDisposable
         await using var context = new Db(_directory);
         Assert.Equal("Split|a,b", Show(await context.People.SingleAsync()));
         Assert.Equal(4, (await context.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
+    }
+
+    // The two lines have one Id, so the import stops after it has written the owner and the first line.
+    [Fact]
+    public async Task AStoppedImportLeavesTheOwnerToBeImportedAgain()
+    {
+        await WriteOldAsync("""{"id":1,"home":{"city":"Split"},"lines":[{"id":7,"text":"a"},{"id":7,"text":"b"}]}""");
+        await using (var context = new Db(_directory))
+            await Assert.ThrowsAsync<InvalidDataException>(() => context.Database.EnsureCreatedAsync());
+        Assert.True(File.Exists(OldFile));
+
+        await WriteOldAsync(OldRecord);
+        await using (var context = new Db(_directory))
+            await context.Database.EnsureCreatedAsync();
+
+        await using var read = new Db(_directory);
+        Assert.Equal("Split|a,b", Show(await read.People.SingleAsync()));
+    }
+
+    // Read before any import, the record comes without its owned objects. The save must not lose them.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASaveOfAnOwnerReadBeforeTheImportKeepsTheOwnedObjects(bool inTransaction)
+    {
+        await WriteOldAsync(OldRecord);
+
+        await using (var context = new Db(_directory))
+        {
+            var person = await context.People.SingleAsync();
+            await using var transaction = inTransaction ? await context.Database.BeginTransactionAsync() : null;
+            person.Name = "Iva";
+            await context.SaveChangesAsync();
+            if (transaction is not null)
+                await transaction.CommitAsync();
+        }
+
+        await using var read = new Db(_directory);
+        var saved = await read.People.SingleAsync();
+        Assert.Equal("Iva", saved.Name);
+        Assert.Equal("Split|a,b", Show(saved));
     }
 
     [Fact]

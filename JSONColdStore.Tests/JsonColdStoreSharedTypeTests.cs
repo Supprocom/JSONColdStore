@@ -108,6 +108,24 @@ public sealed class JsonColdStoreSharedTypeTests : IDisposable
     }
 
     [Fact]
+    public async Task OldRowsOfAClassUnderANameAreRefused()
+    {
+        var folder = Path.Combine(_directory, "Parts");
+        Directory.CreateDirectory(folder);
+        var rows = Path.Combine(folder, "_rows.json");
+        await File.WriteAllTextAsync(rows, """[{"Id":1,"Name":"old"}]""");
+
+        await using var context = new Db(_directory);
+        context.Spares.Add(new Part { Id = 1, Name = "tube" });
+        var error = await Assert.ThrowsAnyAsync<NotSupportedException>(() => context.SaveChangesAsync());
+
+        Assert.Contains("'Parts'", error.Message, StringComparison.Ordinal);
+        Assert.Equal("""[{"Id":1,"Name":"old"}]""", await File.ReadAllTextAsync(rows));
+        var records = Path.Combine(_directory, "entities");
+        Assert.False(Directory.Exists(records) && Directory.EnumerateFiles(records, "*", SearchOption.AllDirectories).Any());
+    }
+
+    [Fact]
     public async Task ADictionaryTypeIsReadChangedAndRemoved()
     {
         await using (var context = new Db(_directory))
