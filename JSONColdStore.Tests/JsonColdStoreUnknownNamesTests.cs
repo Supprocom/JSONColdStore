@@ -113,6 +113,23 @@ public sealed class JsonColdStoreUnknownNamesTests
     }
 
     [Fact]
+    public async Task AnOwnedObjectReplacedUnderASavedOwnerKeepsTheOldValues()
+    {
+        await Seed(null);
+        await using (var db = Open<After>())
+        {
+            var note = (await db.Set<Note>().FindAsync(1))!;
+            note.Part = new Part { Other = "replaced" };
+            await db.SaveChangesAsync();
+        }
+
+        await using var again = Open<Before>();
+        var part = (await again.Set<Note>().FindAsync(1))!.Part!;
+        Assert.Equal("owned", part.Name);
+        Assert.Equal("replaced", part.Other);
+    }
+
+    [Fact]
     public async Task ARecordRemovedAndAddedAgainStartsNew()
     {
         await Seed(null);

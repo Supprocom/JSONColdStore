@@ -1,3 +1,4 @@
+using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
@@ -69,6 +70,41 @@ public sealed class JsonColdStoreSharedTypeTests : IDisposable
         Assert.Equal("rim", Assert.Single(await read.Parts.ToListAsync()).Name);
         Assert.Equal("tube", Assert.Single(await read.Spares.ToListAsync()).Name);
         Assert.Equal(3, (await read.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
+    }
+
+    // The rows of a shared type are one document in the old layout.
+    [Fact]
+    public async Task TheOldRowsDocumentIsNotReadOnceForEverySavedRow()
+    {
+        Assert.Equal(await OpensOfTheRowsDocumentAsync(1), await OpensOfTheRowsDocumentAsync(5));
+    }
+
+    private async Task<int> OpensOfTheRowsDocumentAsync(int saved)
+    {
+        var directory = Path.Combine(_directory, "old-" + saved);
+        Directory.CreateDirectory(Path.Combine(directory, "Bag"));
+        var rows = string.Join(",", Enumerable.Range(1, 5).Select(id => $$"""{"Id":{{id}},"Name":"old"}"""));
+        await File.WriteAllTextAsync(Path.Combine(directory, "Bag", "_rows.json"), $"[{rows}]");
+        await using var context = new Db(directory);
+        for (var id = 1; id <= saved; id++)
+            context.Bags.Update(new Dictionary<string, object> { ["Id"] = id, ["Name"] = "new" });
+
+        var opens = 0;
+        JsonColdStoreSafeFiles.BetweenFolderAndFileForTests.Value = path =>
+        {
+            if (path.EndsWith("_rows.json", StringComparison.Ordinal))
+                Interlocked.Increment(ref opens);
+        };
+        try
+        {
+            await context.SaveChangesAsync();
+        }
+        finally
+        {
+            JsonColdStoreSafeFiles.BetweenFolderAndFileForTests.Value = null;
+        }
+
+        return opens;
     }
 
     [Fact]
