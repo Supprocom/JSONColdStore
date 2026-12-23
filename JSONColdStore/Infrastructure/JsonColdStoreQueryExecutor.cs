@@ -291,7 +291,7 @@ internal static class JsonColdStoreQueryExecutor
         CancellationToken cancellationToken)
         where TEntity : class
     {
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context);
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context).ForRoot(plan.SharedRootName);
         await using var ownedSession = transaction?.Session is not null
             ? null
             : await JsonColdStoreOldIndexes.OpenReaderAsync(
@@ -497,7 +497,7 @@ internal static class JsonColdStoreQueryExecutor
         CancellationToken cancellationToken)
         where TEntity : class
     {
-        if (!entityDescriptor.HasOwnedNavigationsHereOrBelow || entityDescriptor.IsSharedType)
+        if (!entityDescriptor.HasOwnedNavigationsHereOrBelow || entityDescriptor.IsReadAsDictionary)
             return Task.CompletedTask;
 
         if (plan.Filters.Count == 0
@@ -527,7 +527,7 @@ internal static class JsonColdStoreQueryExecutor
         if (plan.UpdateAssignments.Count == 0)
             throw Unsupported("ExecuteUpdate requires at least one SetProperty assignment.");
 
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context);
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(queryContext.Context).ForRoot(plan.SharedRootName);
         // Inside a transaction the update is staged into a copy of its batch, like a save.
         var transaction = CurrentTransaction(queryContext);
         await using var ownedSession = transaction is not null
@@ -964,7 +964,7 @@ internal static class JsonColdStoreQueryExecutor
         JsonColdStoreEntityDescriptor entityDescriptor,
         JsonColdStoreQueryPlan plan)
     {
-        if (entityDescriptor.IsSharedType || plan.Projection is not null)
+        if (plan.Projection is not null)
             return false;
 
         if (plan.Terminal is JsonColdStoreQueryTerminal.Count
@@ -1737,7 +1737,11 @@ internal static class JsonColdStoreQueryExecutor
         var tracked = new List<TEntity>(results.Count);
         foreach (var entity in results)
         {
-            tracked.Add((TEntity)TrackEntityResult(queryContext, entityDescriptor, entity));
+            // A shared type is tracked through its set: the instance does not say which type it is.
+            var sharedEntry = entityDescriptor.IsSharedType
+                ? queryContext.Context.Set<TEntity>(entityDescriptor.EntityType!.Name).Entry(entity)
+                : null;
+            tracked.Add((TEntity)TrackEntityResult(queryContext, entityDescriptor, entity, sharedEntry));
         }
 
         return tracked;
@@ -1764,13 +1768,14 @@ internal static class JsonColdStoreQueryExecutor
     private static object TrackEntityResult(
         QueryContext queryContext,
         JsonColdStoreEntityDescriptor entityDescriptor,
-        object entity)
+        object entity,
+        EntityEntry? sharedEntry = null)
     {
         var existing = FindTrackedEntity(queryContext, entityDescriptor, entity);
         if (existing is not null)
             return existing;
 
-        var entry = queryContext.Context.Entry(entity);
+        var entry = sharedEntry ?? queryContext.Context.Entry(entity);
         entry.State = EntityState.Unchanged;
         JsonColdStoreShadowPropertyStore.ApplyTo(queryContext.Context, entity, entityDescriptor);
         entry.State = EntityState.Unchanged;
@@ -1823,6 +1828,8 @@ internal static class JsonColdStoreQueryExecutor
         foreach (var entry in queryContext.Context.ChangeTracker.Entries())
         {
             if (!entityDescriptor.ClrType.IsInstanceOfType(entry.Entity))
+                continue;
+            if (entityDescriptor.IsSharedType && entry.Metadata.Name != entityDescriptor.EntityType?.Name)
                 continue;
             if (EntityKeysEqual(entityDescriptor, entry.Entity, entity))
                 return entry.Entity;
@@ -3150,6 +3157,9 @@ internal sealed record JsonColdStoreQueryPlan(
     bool ExplicitScan,
     JsonColdStoreIgnoredFilters IgnoredFilters)
 {
+    // Set when the query starts from a shared-type entity.
+    internal string? SharedRootName { get; init; }
+
     // The one gate of the query. Set where it is run, which knows the policy.
     internal JsonColdStoreScanGate Gate { get; init; } =
         JsonColdStoreScanGate.ForQuery(JsonColdStoreScanPolicy.FailUnlessExplicit, explicitScan: false);
@@ -3191,7 +3201,7 @@ internal sealed record JsonColdStoreQueryPlan(
                 $"The query filter of '{builder.EntityType.Name}'",
                 modelFilter,
                 RelatedTarget(builder, model, filterPaths),
-                JsonColdStoreQueryGuard.ModeFor(model, builder.EntityType));
+                JsonColdStoreQueryGuard.ModeFor(builder.Metadata(model)));
         }
 
         // A projection returns no records of the queried type, and ExecuteUpdate returns none at all.
@@ -3219,6 +3229,7 @@ internal sealed record JsonColdStoreQueryPlan(
             builder.ExplicitScan,
             ignoredFilters)
         {
+            SharedRootName = builder.SharedRoot?.Name,
             FilterPaths = filterPaths,
             ProjectionPaths = projectionPaths,
             LaterSteps = builder.LaterSteps,
@@ -3241,7 +3252,7 @@ internal sealed record JsonColdStoreQueryPlan(
         HashSet<string> filterPaths,
         HashSet<string> projectionPaths)
     {
-        var mode = JsonColdStoreQueryGuard.ModeFor(model, builder.EntityType);
+        var mode = JsonColdStoreQueryGuard.ModeFor(builder.Metadata(model));
         var related = RelatedTarget(builder, model, filterPaths);
         foreach (var filter in builder.Filters)
             JsonColdStoreQueryGuard.CheckLambda(model, "The filter", filter, related, mode);
@@ -3303,7 +3314,7 @@ internal sealed record JsonColdStoreQueryPlan(
         var parameter = Expression.Parameter(builder.EntityType, "e");
         foreach (var body in JsonColdStoreQueryFilterBinder.CreateBodies(
                      queryContext,
-                     builder.EntityType,
+                     builder.Metadata(queryContext.Context.Model),
                      ignoredFilters,
                      parameter))
         {
@@ -3315,7 +3326,10 @@ internal sealed record JsonColdStoreQueryPlan(
     {
         // FromSql, table functions and temporal queries derive from the root; only the plain root is a table read.
         if (expression is EntityQueryRootExpression root && root.GetType() == typeof(EntityQueryRootExpression))
-            return new JsonColdStoreQueryPlanBuilder(root.EntityType.ClrType);
+            return new JsonColdStoreQueryPlanBuilder(root.EntityType.ClrType)
+            {
+                SharedRoot = root.EntityType.HasSharedClrType ? root.EntityType : null,
+            };
 
         if (expression is EntityQueryRootExpression)
         {
@@ -3740,6 +3754,12 @@ internal sealed record JsonColdStoreQueryPlan(
                 && node.Arguments[1] is ConstantExpression { Value: string name })
             {
                 var instance = Visit(node.Arguments[0])!;
+                if (typeof(IDictionary<string, object>).IsAssignableFrom(instance.Type))
+                {
+                    Expression value = Expression.Property(instance, "Item", Expression.Constant(name));
+                    return value.Type == node.Type ? value : Expression.Convert(value, node.Type);
+                }
+
                 var property = instance.Type.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
                 if (property is not null)
                 {
@@ -3861,6 +3881,10 @@ internal sealed record JsonColdStoreQueryPlan(
 internal sealed class JsonColdStoreQueryPlanBuilder(Type entityType)
 {
     internal Type EntityType { get; private set; } = entityType;
+
+    internal IEntityType? SharedRoot { get; init; }
+
+    internal IEntityType? Metadata(IModel model) => SharedRoot ?? model.FindEntityType(EntityType);
 
     // OfType: the filters and orderings written before it now run over the derived type.
     internal void NarrowTo(Type derivedType)

@@ -109,7 +109,10 @@ internal static class JsonColdStoreQueryGuard
 
     // The mode for a filter or ordering over this entity type.
     internal static WalkMode ModeFor(IModel model, Type entityClrType) =>
-        model.FindEntityType(entityClrType) is { } entity
+        ModeFor(model.FindEntityType(entityClrType));
+
+    internal static WalkMode ModeFor(IEntityType? entity) =>
+        entity is not null
         && !entity.GetDerivedTypesInclusive().Any(type => type.GetNavigations().Any() || type.GetSkipNavigations().Any())
             ? WalkMode.Lenient
             : WalkMode.Strict;

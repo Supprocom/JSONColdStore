@@ -26,6 +26,7 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
 
         // Every save, query and library call builds this first. A refused model is refused here each time.
         JsonColdStoreConverterCheck.CheckOnce(model);
+        RefuseNavigationsOfSharedClasses(model);
 
         var materializer = context.GetService<IStructuralTypeMaterializerSource>();
         var showsValues = JsonColdStoreSensitiveData.IsShown(context);
@@ -43,12 +44,45 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
         return new JsonColdStoreModelDescriptor(entities);
     }
 
+    // Related records are looked up by class, which does not say which shared type is meant.
+    private static void RefuseNavigationsOfSharedClasses(IModel model)
+    {
+        var joins = model.GetEntityTypes()
+            .SelectMany(entityType => entityType.GetSkipNavigations())
+            .Select(navigation => navigation.JoinEntityType)
+            .ToHashSet();
+        var refused = model.GetEntityTypes().FirstOrDefault(entityType =>
+            entityType.HasSharedClrType
+            && !entityType.IsOwned()
+            && !joins.Contains(entityType)
+            && !typeof(IDictionary<string, object>).IsAssignableFrom(entityType.ClrType)
+            && (entityType.GetNavigations().Any(navigation => !navigation.ForeignKey.IsOwnership)
+                || entityType.GetSkipNavigations().Any()));
+        if (refused is not null)
+        {
+            throw new NotSupportedException(
+                $"JSONColdStore does not support navigations on the shared-type entity '{refused.Name}'. "
+                + "Use an ordinary entity type, or keep the foreign key and query the related records by it.");
+        }
+    }
+
+    // The type a query starts from when it is a shared type: its class alone does not name it.
+    private JsonColdStoreEntityDescriptor? SharedRoot { get; init; }
+
+    internal JsonColdStoreModelDescriptor ForRoot(string? sharedEntityName) =>
+        sharedEntityName is null
+            ? this
+            : this with { SharedRoot = Entities.First(entity => entity.EntityType?.Name == sharedEntityName) };
+
     internal bool HasConversions =>
         Entities.Any(entity => entity.Properties.Any(property => property.Conversion is not null));
 
     internal JsonColdStoreEntityDescriptor FindEntity(Type clrType)
     {
         ArgumentNullException.ThrowIfNull(clrType);
+
+        if (SharedRoot is { } root && root.ClrType == clrType)
+            return root;
 
         return Entities.FirstOrDefault(entity => !entity.IsSharedType && entity.ClrType == clrType)
             ?? throw new InvalidOperationException(
@@ -315,9 +349,9 @@ internal sealed record JsonColdStoreEntityDescriptor(
 
     internal IEntityType? EntityType { get; init; }
 
-    // Join rows and dictionary types have no class of their own to fill. An owned class that is owned more than once
-    // is a shared type to EF too, but its records are objects of that class.
-    internal bool IsReadAsDictionary => IsSharedType && EntityType?.IsOwned() != true;
+    // Join rows and dictionary types have no class of their own to fill. A class that EF knows as a shared type (owned
+    // more than once, or added with SharedTypeEntity) is a shared type too, but its records are objects of that class.
+    internal bool IsReadAsDictionary => IsSharedType && typeof(IDictionary<string, object>).IsAssignableFrom(ClrType);
 
     internal IStructuralTypeMaterializerSource? Materializer { get; init; }
 
