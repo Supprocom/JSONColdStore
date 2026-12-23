@@ -3,7 +3,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
 
-// Keys that Windows takes for devices ("con", "nul", "com1", also with an extension) are ordinary keys: the encoded
+// Keys that some versions of Windows take for devices ("con", "nul", "com1", also with an extension) are ordinary keys: the encoded
 // record name does not look like a device, and without a legacy-layout file of that name the lookup finds nothing.
 public sealed class JsonColdStoreDeviceNameKeysTests
 {
@@ -69,7 +69,7 @@ public sealed class JsonColdStoreDeviceNameKeysTests
         }
     }
 
-    // A record file of the old layout, <type>/<key>.json, whose name Windows takes for a device. Where the file can be
+    // A record file of the old layout, <type>/<key>.json, whose name some versions of Windows take for a device. Where the file can be
     // opened it is a record like any other; where it can't, everything that meets it names it instead of leaving it out.
     [Theory]
     [InlineData("con")]

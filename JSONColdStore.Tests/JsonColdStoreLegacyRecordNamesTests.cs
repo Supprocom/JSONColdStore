@@ -29,7 +29,7 @@ public sealed class JsonColdStoreLegacyRecordNamesTests
         Assert.False(JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId));
     }
 
-    // Windows takes these for devices; on Linux an old-layout store can hold them, so they are records everywhere.
+    // Some versions of Windows take these for devices; on Linux an old-layout store can hold them, so they are records everywhere.
     [Theory]
     [InlineData("con")]
     [InlineData("CON")]

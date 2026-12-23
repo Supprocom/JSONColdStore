@@ -47,8 +47,8 @@ internal static class JsonColdStoreLegacyRecordNames
     }
 
     /// <summary>
-    /// Whether this system takes the record's file name for a device, as Windows does with "con", "nul" or "com1". Its
-    /// path is then not the one in the folder. The system is asked, because the names differ between versions.
+    /// Whether this system takes the record's file name for a device, as some versions of Windows do with "con", "nul"
+    /// or "com1". Its path is then not the one in the folder. The system is asked, because the versions differ.
     /// </summary>
     internal static bool IsDeviceOnThisSystem(string recordId)
     {

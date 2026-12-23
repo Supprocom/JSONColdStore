@@ -628,8 +628,8 @@ internal sealed class JsonColdStoreLegacyRecordStore
         return JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, folder, recordId + ".json");
     }
 
-    // A key like "con" on Windows: the record's old file can't be opened there. Without such a file the record has none,
-    // and a save goes on. With one, copied from another system, nothing may act as if the record were not there.
+    // A key like "con" on a Windows that takes the name for a device: the record's old file can't be opened there.
+    // Without such a file the record has none, and a save goes on. With one, copied from another system, nothing may act as if the record were not there.
     private bool IsDeviceWithoutFile(JsonColdStoreEntityDescriptor descriptor, string recordId)
     {
         if (!JsonColdStoreLegacyRecordNames.IsDeviceOnThisSystem(recordId))
@@ -644,7 +644,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
     }
 
     private static IOException CannotOpen(string file) => new(
-        $"The record file '{file}' can't be opened, because Windows takes its name for a device. Nothing was changed. "
+        $"The record file '{file}' can't be opened, because this version of Windows takes its name for a device. Nothing was changed. "
         + "Open the store on Linux or macOS and save the record there, which gives it a file name that works on Windows too.");
 
     private bool LegacyRecordFileExists(JsonColdStoreEntityDescriptor descriptor, string recordId)
