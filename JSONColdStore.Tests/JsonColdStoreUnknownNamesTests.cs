@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -178,6 +179,94 @@ public sealed class JsonColdStoreUnknownNamesTests
         Assert.Equal(3, (await again.Set<Card>().ToListAsync()).Count);
     }
 
+    [Fact]
+    public async Task CommentsAndTrailingCommasInsideAnUnknownValueDoNotStopASave()
+    {
+        await using (var db = Open<HandEdited>())
+        {
+            db.Add(new Item { Id = 1 });
+            await db.SaveChangesAsync();
+        }
+
+        await File.WriteAllTextAsync(RecordFile(), """
+            {
+              "Id": 1,
+              "Count": 0,
+              "Extra": {
+                // by hand
+                "list": [1, 2,],
+              }
+            }
+            """);
+
+        await using (var db = Open<HandEdited>())
+        {
+            (await db.Set<Item>().FindAsync(1))!.Count = 2;
+            await db.SaveChangesAsync();
+        }
+
+        using var record = JsonDocument.Parse(await File.ReadAllTextAsync(RecordFile()));
+        Assert.Equal(2, record.RootElement.GetProperty("Count").GetInt32());
+        Assert.Equal(2, record.RootElement.GetProperty("Extra").GetProperty("list").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task AnImportOfTheOldLayoutKeepsUnknownNamesAndNotComputedMembers()
+    {
+        Directory.CreateDirectory(Path.Combine(_directory, nameof(Old)));
+        await File.WriteAllTextAsync(Path.Combine(_directory, nameof(Old), "1.json"), """
+            {
+              "Id": 1,
+              "Label": "abc",
+              "Full": "stale-full",
+              "Gone": { /* by hand */ "v": "kept-value", },
+              "Spot": { "City": "town", "Shout": "stale-shout", "Zip": "kept-zip" }
+            }
+            """);
+
+        await using (var db = Open<Reversed>())
+        {
+            await db.Database.EnsureCreatedAsync();
+            db.Add(new Old { Id = 2, Label = "xyz" });
+            await db.SaveChangesAsync();
+        }
+
+        var record = await File.ReadAllTextAsync(RecordFile());
+        Assert.Contains("cba", record);
+        Assert.Contains("kept-value", record);
+        Assert.Contains("kept-zip", record);
+        Assert.DoesNotContain("stale-", record);
+        var warning = Assert.Single(_warnings, text => text.Contains(NamesWarning, StringComparison.Ordinal));
+        Assert.Contains("Gone", warning);
+        Assert.Contains("Spot.Zip", warning);
+        Assert.DoesNotContain("Full", warning);
+        Assert.DoesNotContain("Shout", warning);
+    }
+
+    [Fact]
+    public async Task TheConversionOfAStoreKeepsUnknownNames()
+    {
+        await using (var db = Open<NotYetReversed>())
+        {
+            db.Add(new Old { Id = 1, Label = "abc", Gone = "kept-value" });
+            await db.SaveChangesAsync();
+        }
+
+        Assert.Contains("abc", await File.ReadAllTextAsync(RecordFile()));
+        await using (var db = Open<ReversedAtASave>())
+        {
+            db.Add(new Old { Id = 2, Label = "xyz" });
+            await db.SaveChangesAsync();
+        }
+
+        var record = await File.ReadAllTextAsync(RecordFile());
+        Assert.Contains("cba", record);
+        Assert.Contains("kept-value", record);
+    }
+
+    private string RecordFile() =>
+        Directory.EnumerateFiles(Path.Combine(_directory, "entities"), "1.json", SearchOption.AllDirectories).Single();
+
     private async Task KeepsTheOldValues(bool encrypted, Func<Db<After>, Task> change)
     {
         using var key = encrypted ? NewKey() : null;
@@ -297,6 +386,63 @@ public sealed class JsonColdStoreUnknownNamesTests
     {
         public static void Build(ModelBuilder model) =>
             model.Entity<RenamedCard>().Property(row => row.Id).ValueGeneratedNever();
+    }
+
+    // "Gone" is a property only of the model that wrote the store.
+    private sealed class Reversed : IModel
+    {
+        public static void Build(ModelBuilder model) => model.Entity<Old>(old =>
+        {
+            old.Property(row => row.Id).ValueGeneratedNever();
+            old.Ignore(row => row.Gone);
+            old.Property(row => row.Label).HasConversion(value => Reverse(value), stored => Reverse(stored));
+            old.ComplexProperty(row => row.Spot);
+        });
+    }
+
+    // Context types of their own: a warning is given once per context type.
+    private sealed class ReversedAtASave : IModel
+    {
+        public static void Build(ModelBuilder model) => Reversed.Build(model);
+    }
+
+    private sealed class HandEdited : IModel
+    {
+        public static void Build(ModelBuilder model) => WithoutName.Build(model);
+    }
+
+    private sealed class NotYetReversed : IModel
+    {
+        public static void Build(ModelBuilder model) => model.Entity<Old>(old =>
+        {
+            old.Property(row => row.Id).ValueGeneratedNever();
+            old.Property(row => row.Label)
+                .HasConversion(value => Reverse(value), stored => Reverse(stored))
+                .HasAnnotation("JSONColdStore:StoreWithoutConverter", true);
+            old.ComplexProperty(row => row.Spot);
+        });
+    }
+
+    private static string Reverse(string value) => new(value.Reverse().ToArray());
+
+    private sealed class Old
+    {
+        public int Id { get; set; }
+
+        public string Label { get; set; } = "";
+
+        public string? Gone { get; set; }
+
+        public string Full => Label + "!";
+
+        public Spot Spot { get; set; } = new();
+    }
+
+    private sealed class Spot
+    {
+        public string? City { get; set; }
+
+        public string Shout => City + "!";
     }
 
     private sealed class Note
