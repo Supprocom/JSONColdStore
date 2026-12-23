@@ -19,7 +19,7 @@ internal static class JsonColdStoreDirectoryGuard
                 root,
                 [.. directorySegments]);
 
-            if (Directory.Exists(directory))
+            if (JsonColdStoreFileSystem.DirectoryExists(directory))
             {
                 ThrowIfReparsePoint(directory);
                 continue;
@@ -32,10 +32,38 @@ internal static class JsonColdStoreDirectoryGuard
         return JsonColdStorePathValidator.GetSafeChildPath(root, pathSegments);
     }
 
+    /// <summary>
+    /// Throws when a folder between the store's root and the last segment is a link. A check of the file alone
+    /// follows such a link and finds an ordinary file outside the store.
+    /// </summary>
+    internal static void ThrowIfLinkInFolders(string databaseDirectory, IReadOnlyList<string> pathSegments)
+    {
+        for (var length = 1; length < pathSegments.Count; length++)
+        {
+            var folder = JsonColdStorePathValidator.GetSafeChildPath(
+                databaseDirectory,
+                [.. pathSegments.Take(length)]);
+            JsonColdStoreFileGuard.ThrowIfReparsePoint(
+                folder,
+                "The JSONColdStore path cannot contain reparse-point child directories.");
+        }
+    }
+
     internal static string CreateDatabaseRoot(string databaseDirectory)
     {
         var root = JsonColdStorePathValidator.NormalizeDatabaseDirectory(databaseDirectory);
-        Directory.CreateDirectory(root);
+        try
+        {
+            Directory.CreateDirectory(root);
+        }
+        catch (IOException ex) when (JsonColdStoreFileSystem.FileExists(root))
+        {
+            throw new IOException(
+                $"The store folder '{root}' can't be created, because a file with that name is in the way. "
+                + "Choose another folder name in UseJsonColdStoreDatabase, or move the file.",
+                ex);
+        }
+
         ThrowIfDatabaseRootIsReparsePoint(root);
         return root;
     }
@@ -43,13 +71,13 @@ internal static class JsonColdStoreDirectoryGuard
     internal static bool ExistingDatabaseRootIsSafe(string databaseDirectory)
     {
         var root = JsonColdStorePathValidator.NormalizeDatabaseDirectory(databaseDirectory);
-        return Directory.Exists(root) && !JsonColdStoreDirectoryWalker.IsReparsePoint(root);
+        return JsonColdStoreFileSystem.DirectoryExists(root) && !JsonColdStoreFileSystem.IsReparsePoint(root);
     }
 
     internal static void ThrowIfExistingDatabaseRootIsReparsePoint(string databaseDirectory)
     {
         var root = JsonColdStorePathValidator.NormalizeDatabaseDirectory(databaseDirectory);
-        if (!Directory.Exists(root))
+        if (!JsonColdStoreFileSystem.DirectoryExists(root))
             return;
 
         ThrowIfDatabaseRootIsReparsePoint(root);
@@ -57,7 +85,7 @@ internal static class JsonColdStoreDirectoryGuard
 
     internal static void ThrowIfReparsePoint(string path)
     {
-        if (JsonColdStoreDirectoryWalker.IsReparsePoint(path))
+        if (JsonColdStoreFileSystem.IsReparsePoint(path))
         {
             throw new JsonColdStoreUnsafePathException(
                 "The JSONColdStore path cannot contain reparse-point child directories.");
@@ -90,7 +118,7 @@ internal static class JsonColdStoreDirectoryGuard
 
     private static void ThrowIfDatabaseRootIsReparsePoint(string root)
     {
-        if (JsonColdStoreDirectoryWalker.IsReparsePoint(root))
+        if (JsonColdStoreFileSystem.IsReparsePoint(root))
         {
             throw new JsonColdStoreUnsafePathException(
                 "The configured JSONColdStore database directory cannot be a reparse point.");
@@ -103,7 +131,7 @@ internal static class JsonColdStoreDirectoryGuard
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
+        if (JsonColdStoreFileSystem.IsReparsePoint(directory))
         {
             throw new JsonColdStoreUnsafePathException(
                 "The JSONColdStore directory cannot be deleted because it contains a reparse point.");
@@ -112,7 +140,7 @@ internal static class JsonColdStoreDirectoryGuard
         foreach (var file in Directory.EnumerateFiles(directory).Order(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (JsonColdStoreDirectoryWalker.IsReparsePoint(file))
+            if (JsonColdStoreFileSystem.IsReparsePoint(file))
             {
                 throw new JsonColdStoreUnsafePathException(
                     "The JSONColdStore directory cannot be deleted because it contains a reparse point.");

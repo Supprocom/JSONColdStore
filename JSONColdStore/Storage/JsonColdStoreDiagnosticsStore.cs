@@ -34,7 +34,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
                 DiagnosticCounter.Empty,
                 DiagnosticCounter.Empty,
                 DiagnosticCounter.Empty,
-                DiagnosticCounter.Empty,
+                default(JsonColdStoreQuarantineSummary),
                 snapshots: 0,
                 DiagnosticCounter.Empty,
                 DiagnosticCounter.Empty,
@@ -52,7 +52,9 @@ internal sealed class JsonColdStoreDiagnosticsStore
         var pendingManifests = CountFiles(skippedUnsafePaths, "_transactions", "pending", "*.json");
         var failedManifests = CountFiles(skippedUnsafePaths, "_transactions", "failed", "*.json");
         var stagedWrites = CountRecordFiles(skippedUnsafePaths, "_transactions", "staged");
-        var quarantineFiles = CountRecordFiles(skippedUnsafePaths, "_quarantine", "records");
+        var quarantineFiles = JsonColdStoreQuarantineNotice.Summarize(
+            _options.DatabaseDirectory,
+            path => RecordSkippedUnsafePath(skippedUnsafePaths, path));
         var snapshots = CountDirectories(skippedUnsafePaths, "_snapshots");
         var eventLogs = CountFiles(skippedUnsafePaths, "_events", "*.jsonl");
         var temporaryFiles = CountTemporaryFiles(_options.DatabaseDirectory, skippedUnsafePaths);
@@ -80,7 +82,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
         DiagnosticCounter pendingManifests,
         DiagnosticCounter failedManifests,
         DiagnosticCounter stagedWrites,
-        DiagnosticCounter quarantineFiles,
+        JsonColdStoreQuarantineSummary quarantineFiles,
         int snapshots,
         DiagnosticCounter eventLogs,
         DiagnosticCounter temporaryFiles,
@@ -111,11 +113,16 @@ internal sealed class JsonColdStoreDiagnosticsStore
             LegacyChecksumSidecarFileCount =
                 entityDiagnostics.Sum(entity => entity.LegacyChecksumSidecarFileCount),
             LegacySharedRowsFileCount = entityDiagnostics.Sum(entity => entity.LegacySharedRowsFileCount),
+            EncryptionPending = metadata?.EncryptionPending ?? false,
+            EncryptedExistingStoreAt = metadata?.EncryptedExistingStoreAt,
+            EncryptedExistingFileCount = metadata?.EncryptedExistingFiles ?? 0,
             PlaintextProtectedDocumentCount = plaintextProtectedDocuments.Count,
             PendingManifestCount = pendingManifests.Count,
             FailedManifestCount = failedManifests.Count,
             StagedWriteCount = stagedWrites.Count,
             QuarantineFileCount = quarantineFiles.Count,
+            QuarantineBytes = quarantineFiles.Bytes,
+            OldestQuarantineAt = quarantineFiles.Oldest,
             SnapshotCount = snapshots,
             EventLogFileCount = eventLogs.Count,
             TemporaryFileCount = temporaryFiles.Count,
@@ -147,9 +154,6 @@ internal sealed class JsonColdStoreDiagnosticsStore
             var unsafeStorePathExists = skippedUnsafePaths.Count > skippedBeforeMetadataProbe;
             return new JsonColdStoreMetadataDiagnostics(unsafeStorePathExists, false, null);
         }
-
-        if (!File.Exists(storePath))
-            return new JsonColdStoreMetadataDiagnostics(false, false, null);
 
         var protectedMetadata = false;
         try
@@ -193,34 +197,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
         ISet<string> skippedUnsafePaths)
     {
         var root = JsonColdStorePathValidator.NormalizeDatabaseDirectory(databaseDirectory);
-        try
-        {
-            var attributes = File.GetAttributes(root);
-            var safe = (attributes & FileAttributes.Directory) != 0
-                && (attributes & FileAttributes.ReparsePoint) == 0;
-            if (!safe)
-                RecordSkippedUnsafePath(skippedUnsafePaths, root);
-
-            return safe;
-        }
-        catch (FileNotFoundException)
-        {
-            return false;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return false;
-        }
-        catch (IOException)
-        {
-            RecordSkippedUnsafePath(skippedUnsafePaths, root);
-            return false;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            RecordSkippedUnsafePath(skippedUnsafePaths, root);
-            return false;
-        }
+        return DirectoryExistsAndIsSafe(root, skippedUnsafePaths);
     }
 
     private JsonColdStoreEntityDiagnostics CreateEntityDiagnostics(
@@ -469,6 +446,9 @@ internal sealed class JsonColdStoreDiagnosticsStore
             var count = 0;
             foreach (var childDirectory in Directory.EnumerateDirectories(directory))
             {
+                if (Path.GetFileName(childDirectory).StartsWith(JsonColdStoreSnapshotStore.IncompletePrefix, StringComparison.Ordinal))
+                    continue;
+
                 if (JsonColdStoreDirectoryWalker.IsReparsePoint(childDirectory))
                 {
                     RecordSkippedUnsafePath(skippedUnsafePaths, childDirectory);
@@ -538,68 +518,36 @@ internal sealed class JsonColdStoreDiagnosticsStore
         }
     }
 
+    // Not there: false. A link, the wrong kind, or a path that can't be looked at: false, and reported as skipped.
     private static bool DirectoryExistsAndIsSafe(
         string directory,
-        ISet<string> skippedUnsafePaths)
-    {
-        try
-        {
-            var attributes = File.GetAttributes(directory);
-            var safe = (attributes & FileAttributes.Directory) != 0
-                && (attributes & FileAttributes.ReparsePoint) == 0;
-            if (!safe)
-                RecordSkippedUnsafePath(skippedUnsafePaths, directory);
-
-            return safe;
-        }
-        catch (FileNotFoundException)
-        {
-            return false;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return false;
-        }
-        catch (IOException)
-        {
-            RecordSkippedUnsafePath(skippedUnsafePaths, directory);
-            return false;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            RecordSkippedUnsafePath(skippedUnsafePaths, directory);
-            return false;
-        }
-    }
+        ISet<string> skippedUnsafePaths) =>
+        ExistsAndIsSafe(directory, FileAttributes.Directory, skippedUnsafePaths);
 
     private static bool FileExistsAndIsSafe(
         string path,
+        ISet<string> skippedUnsafePaths) =>
+        ExistsAndIsSafe(path, default, skippedUnsafePaths);
+
+    private static bool ExistsAndIsSafe(
+        string path,
+        FileAttributes kind,
         ISet<string> skippedUnsafePaths)
     {
         try
         {
-            var attributes = File.GetAttributes(path);
-            var safe = (attributes & FileAttributes.Directory) == 0
-                && (attributes & FileAttributes.ReparsePoint) == 0;
+            var attributes = JsonColdStoreFileSystem.TryGetAttributes(path);
+            if (attributes is null)
+                return false;
+
+            var safe = (attributes.Value & FileAttributes.Directory) == kind
+                && (attributes.Value & FileAttributes.ReparsePoint) == 0;
             if (!safe)
                 RecordSkippedUnsafePath(skippedUnsafePaths, path);
 
             return safe;
         }
-        catch (FileNotFoundException)
-        {
-            return false;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return false;
-        }
         catch (IOException)
-        {
-            RecordSkippedUnsafePath(skippedUnsafePaths, path);
-            return false;
-        }
-        catch (UnauthorizedAccessException)
         {
             RecordSkippedUnsafePath(skippedUnsafePaths, path);
             return false;
@@ -613,7 +561,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
         try
         {
             var header = new byte[4];
-            using var stream = File.OpenRead(path);
+            using var stream = JsonColdStoreFileReader.OpenShared(path);
             var read = stream.Read(header);
             return read < header.Length || !JsonColdStorePayloadCodec.IsEnvelope(header);
         }
@@ -633,7 +581,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
         string directory,
         ISet<string> skippedUnsafePaths)
     {
-        if (!Directory.Exists(directory))
+        if (!DirectoryExistsAndIsSafe(directory, skippedUnsafePaths))
             return DiagnosticCounter.Empty;
 
         var count = 0;
@@ -648,7 +596,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
                     continue;
                 }
 
-                if (Path.GetFileName(file).Contains(".tmp-", StringComparison.Ordinal))
+                if (JsonColdStoreTemporaryFileCleaner.IsTemporaryFile(file))
                     count++;
             }
 

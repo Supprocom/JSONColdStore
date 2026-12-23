@@ -62,6 +62,15 @@ public sealed record JsonColdStoreDiagnosticsResult
     /// <summary>Number of compatible legacy shared-row documents visible under mapped shared entity directories.</summary>
     public int LegacySharedRowsFileCount { get; init; }
 
+    /// <summary>Whether the store is still being encrypted: a key was added to a plain store and the conversion was interrupted.</summary>
+    public bool EncryptionPending { get; init; }
+
+    /// <summary>When a key added to a plain store finished encrypting it, or <see langword="null"/> when that never happened.</summary>
+    public DateTimeOffset? EncryptedExistingStoreAt { get; init; }
+
+    /// <summary>Number of files that were encrypted when a key was added to a plain store.</summary>
+    public int EncryptedExistingFileCount { get; init; }
+
     /// <summary>Number of current protected documents still stored as plaintext.</summary>
     public int PlaintextProtectedDocumentCount { get; init; }
 
@@ -74,8 +83,14 @@ public sealed record JsonColdStoreDiagnosticsResult
     /// <summary>Number of staged write payload files.</summary>
     public int StagedWriteCount { get; init; }
 
-    /// <summary>Number of quarantined record files.</summary>
+    /// <summary>Number of quarantined record files, in <c>_quarantine/records</c> and <c>_quarantine/kept</c>.</summary>
     public int QuarantineFileCount { get; init; }
+
+    /// <summary>Total size in bytes of the quarantined record files.</summary>
+    public long QuarantineBytes { get; init; }
+
+    /// <summary>Last-write time of the oldest quarantined record file, or null when there is none.</summary>
+    public DateTimeOffset? OldestQuarantineAt { get; init; }
 
     /// <summary>Number of snapshot directories.</summary>
     public int SnapshotCount { get; init; }

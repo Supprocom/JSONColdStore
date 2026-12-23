@@ -620,7 +620,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
 
         Assert.True(context.Database.EnsureCreated());
 
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(context.Model);
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(context);
         var sharedDescriptor = Assert.Single(modelDescriptor.Entities, entity => entity.IsSharedType);
         var sharedRecordId = sharedDescriptor.CreateRecordIdFromEntity(
             new Dictionary<string, object?>
@@ -1112,7 +1112,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public async Task TransactionCommitFailureDoesNotWriteEarlierStagedRecords()
+    public async Task TransactionSaveFailureWritesNothingOfTheRefusedSave()
     {
         var directory = TestDirectory("transaction-commit-failure-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<UniqueWritableDbContext>();
@@ -1146,11 +1146,12 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
                 Value = "reserved-transaction-value",
             });
 
-            Assert.Equal(2, await context.SaveChangesAsync());
+            // The unique index is checked at the save, not at commit; the refused save queues nothing.
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-                () => transaction.CommitAsync());
+                () => context.SaveChangesAsync());
 
             Assert.Contains("unique index", exception.Message);
+            await transaction.CommitAsync();
             Assert.Null(context.Database.CurrentTransaction);
         }
 
@@ -1874,7 +1875,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         var model = CreateWritableModel();
         var store = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(model));
+            JsonColdStoreTestModels.Descriptor(model));
 
         var read = await store.ReadEntityAsync<WritableEntity>(entity.Id);
         Assert.NotNull(read);
@@ -1907,7 +1908,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         var model = CreateWritableModel();
         var store = new JsonColdStoreEntityRecordStore(
             session,
-            JsonColdStoreModelDescriptor.Create(model));
+            JsonColdStoreTestModels.Descriptor(model));
 
         var read = await store.ReadEntityAsync<WritableEntity>(entity.Id);
         Assert.Null(read);
@@ -2186,7 +2187,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
     }
 
     [Fact]
-    public async Task SaveChangesAllowsReplacingSameLegacyUniqueIndexRecord()
+    public async Task SaveChangesRefusesAddingAndAllowsUpdatingSameLegacyUniqueIndexRecord()
     {
         var directory = TestDirectory("savechanges-legacy-unique-same-" + Guid.NewGuid().ToString("N"));
         var builder = new DbContextOptionsBuilder<UniqueWritableDbContext>();
@@ -2206,14 +2207,37 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
             "legacy-same-record",
             [id.ToString()]);
 
+        var legacyFile = Path.Combine(directory, nameof(WritableEntity), $"{id}.json");
+        var before = await File.ReadAllBytesAsync(legacyFile);
+        var changed = new WritableEntity
+        {
+            Id = id,
+            Value = "legacy-same-record",
+            Score = 2,
+        };
+
+        // As for a record in the current layout: an Add never replaces a stored record.
         using (var context = new UniqueWritableDbContext(builder.Options))
         {
-            context.Entities.Add(new WritableEntity
-            {
-                Id = id,
-                Value = "legacy-same-record",
-                Score = 2,
-            });
+            context.Entities.Add(changed);
+
+            var exception = Assert.Throws<DbUpdateException>(() => context.SaveChanges());
+
+            Assert.Contains("already contains a record with the added entity's key", exception.Message, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(before, await File.ReadAllBytesAsync(legacyFile));
+        using (var context = new UniqueWritableDbContext(builder.Options))
+        {
+            var kept = await context.Database.ReadJsonColdStoreAsync<WritableEntity>(id);
+
+            Assert.NotNull(kept);
+            Assert.Equal(1, kept.Score);
+        }
+
+        using (var context = new UniqueWritableDbContext(builder.Options))
+        {
+            context.Entities.Update(changed);
 
             Assert.Equal(1, context.SaveChanges());
         }
@@ -2223,7 +2247,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
 
         Assert.NotNull(read);
         Assert.Equal(2, read.Score);
-        Assert.False(File.Exists(Path.Combine(directory, nameof(WritableEntity), $"{id}.json")));
+        Assert.False(File.Exists(legacyFile));
     }
 
     [Fact]
@@ -2867,7 +2891,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         Assert.Equal("keep me", valid.Value);
         Assert.Contains(validId.ToString(), indexText, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(corruptId.ToString(), indexText, StringComparison.OrdinalIgnoreCase);
-        Assert.Single(Directory.GetFiles(Path.Combine(directory, "_quarantine", "records"), "*.jcs"));
+        Assert.Single(Directory.GetFiles(Path.Combine(directory, "_quarantine", "records"), "*.jcs", SearchOption.AllDirectories));
     }
 
     [Fact]
@@ -3133,9 +3157,9 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         var directory = TestDirectory("diagnostics-temp-" + Guid.NewGuid().ToString("N"));
         var nestedDirectory = Path.Combine(directory, "entities", "Entity", "records");
         var snapshotDirectory = Path.Combine(directory, "_snapshots", "snapshot-1");
-        var rootTemp = Path.Combine(directory, "_store.json.tmp-diagnostic");
-        var nestedTemp = Path.Combine(nestedDirectory, "1.jcs.tmp-diagnostic");
-        var snapshotTemp = Path.Combine(snapshotDirectory, "kept.jcs.tmp-diagnostic");
+        var rootTemp = Path.Combine(directory, "_store.json.tmp-0123456789abcdef0123456789abcdef");
+        var nestedTemp = Path.Combine(nestedDirectory, "1.jcs.tmp-0123456789abcdef0123456789abcdef");
+        var snapshotTemp = Path.Combine(snapshotDirectory, "kept.jcs.tmp-0123456789abcdef0123456789abcdef");
         Directory.CreateDirectory(nestedDirectory);
         Directory.CreateDirectory(snapshotDirectory);
         await File.WriteAllTextAsync(rootTemp, "root temp");
@@ -5311,7 +5335,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
 
     private static async Task WriteModelCatalogAsync(string directory, IModel model)
     {
-        var descriptor = JsonColdStoreModelDescriptor.Create(model);
+        var descriptor = JsonColdStoreTestModels.Descriptor(model);
         var snapshot = JsonColdStoreModelSnapshot.FromDescriptor(descriptor);
         var hashBytes = JsonSerializer.SerializeToUtf8Bytes(snapshot, ModelHashJsonOptions);
         var document = new JsonColdStoreModelDocument
@@ -5605,15 +5629,16 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
 
     private static Microsoft.EntityFrameworkCore.Metadata.IModel CreateWritableModel()
     {
-        var modelBuilder = new ModelBuilder(new Microsoft.EntityFrameworkCore.Metadata.Conventions.ConventionSet());
-        modelBuilder.Entity<WritableEntity>(entity =>
+        return JsonColdStoreTestModels.Build(modelBuilder =>
         {
-            entity.HasKey(value => value.Id);
-            entity.HasIndex(value => value.Value);
-            entity.HasIndex(value => value.Score);
-            entity.Property(value => value.AccessTokensInvalidatedAt);
+            modelBuilder.Entity<WritableEntity>(entity =>
+            {
+                entity.HasKey(value => value.Id);
+                entity.HasIndex(value => value.Value);
+                entity.HasIndex(value => value.Score);
+                entity.Property(value => value.AccessTokensInvalidatedAt);
+            });
         });
-        return modelBuilder.FinalizeModel();
     }
 
     private sealed class WritableDbContext(DbContextOptions<WritableDbContext> options) : DbContext(options)

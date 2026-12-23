@@ -3,20 +3,39 @@ using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Query;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Update;
 
 namespace JSONColdStore.Infrastructure;
 
 internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreEntityDescriptor> Entities)
 {
-    internal static JsonColdStoreModelDescriptor Create(IModel model)
+    // The entities are read the way EF reads them (constructor binding, private and init setters, backing
+    // fields): the instance comes from EF, the JSON only carries the property values. That is the one route.
+    internal static JsonColdStoreModelDescriptor Create(DbContext context) =>
+        Create(context, context.Model);
+
+    // The model is the context's own; a test may give a model made by hand, which has no provider conventions.
+    internal static JsonColdStoreModelDescriptor Create(DbContext context, IModel model)
     {
+        ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(model);
 
+        // Every save, query and library call builds this first. A refused model is refused here each time.
+        JsonColdStoreConverterCheck.CheckOnce(model);
+
+        var materializer = context.GetService<IStructuralTypeMaterializerSource>();
         var entities = model.GetEntityTypes()
             .OrderBy(entityType => entityType.Name, StringComparer.Ordinal)
-            .Select(CreateEntityDescriptor)
+            .Select(entityType => CreateEntityDescriptor(entityType) with
+            {
+                EntityType = entityType,
+                Materializer = materializer,
+                Context = context,
+            })
             .ToArray();
 
         return new JsonColdStoreModelDescriptor(entities);
@@ -29,6 +48,27 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
         return Entities.FirstOrDefault(entity => !entity.IsSharedType && entity.ClrType == clrType)
             ?? throw new InvalidOperationException(
                 $"The entity type '{clrType.FullName ?? clrType.Name}' is not part of the JSONColdStore model.");
+    }
+
+    // The one place that lists the types a read of this type looks into: the type itself and every type
+    // derived from it, each read from its own folder as its own type.
+    internal IReadOnlyList<JsonColdStoreEntityDescriptor> TypesToRead(JsonColdStoreEntityDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (descriptor.DerivedEntityNames.Count == 0)
+            return [descriptor];
+
+        return [descriptor, .. descriptor.DerivedEntityNames.Select(FindEntity)];
+    }
+
+    // Every type of the hierarchy the type belongs to: the keys of all of them share one key space.
+    internal IReadOnlyList<JsonColdStoreEntityDescriptor> TypesOfHierarchy(JsonColdStoreEntityDescriptor descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (descriptor.HierarchyEntityNames.Count <= 1)
+            return [descriptor];
+
+        return descriptor.HierarchyEntityNames.Select(FindEntity).ToArray();
     }
 
     internal JsonColdStoreEntityDescriptor FindEntity(IEntityType entityType)
@@ -56,6 +96,8 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
 
     private static JsonColdStoreEntityDescriptor CreateEntityDescriptor(IEntityType entityType)
     {
+        JsonColdStoreComplexValues.ThrowIfUnsupported(entityType);
+
         var primaryKey = entityType.FindPrimaryKey()
             ?? throw new NotSupportedException(
                 $"JSONColdStore entity '{entityType.Name}' must define a primary key.");
@@ -80,7 +122,10 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
                 return new JsonColdStoreIndexDescriptor(
                     index.Properties.Select(property => property.Name).ToArray(),
                     properties,
-                    index.IsUnique);
+                    index.IsUnique)
+                {
+                    DeclaringEntityName = GetStorageEntityName(index.DeclaringEntityType),
+                };
             })
             .OrderBy(index => string.Join("|", index.PropertyNames), StringComparer.Ordinal)
             .ToArray();
@@ -115,8 +160,32 @@ internal sealed record JsonColdStoreModelDescriptor(IReadOnlyList<JsonColdStoreE
             indexes,
             referenceNavigations,
             collectionNavigations,
-            skipCollectionNavigations);
+            skipCollectionNavigations,
+            CreateOwnedNavigationDescriptors(entityType))
+        {
+            DerivedEntityNames = entityType.GetDerivedTypes().Select(GetStorageEntityName).ToArray(),
+            HierarchyEntityNames = entityType.GetRootType().GetDerivedTypesInclusive().Select(GetStorageEntityName).ToArray(),
+            HasOwnedNavigationsHereOrBelow = entityType.GetDerivedTypesInclusive()
+                .Any(type => CreateOwnedNavigationDescriptors(type).Length > 0),
+        };
     }
+
+    // The owner's side of an ownership: the reference of an OwnsOne or the collection of an OwnsMany.
+    private static JsonColdStoreOwnedNavigationDescriptor[] CreateOwnedNavigationDescriptors(IEntityType entityType) =>
+        entityType.GetNavigations()
+            .Where(navigation => !navigation.IsOnDependent
+                && navigation.ForeignKey.IsOwnership
+                && !navigation.IsShadowProperty())
+            .Select(navigation => new JsonColdStoreOwnedNavigationDescriptor(
+                navigation.Name,
+                GetStorageEntityName(navigation.TargetEntityType),
+                navigation.TargetEntityType.ClrType,
+                navigation,
+                navigation.IsCollection,
+                navigation.ForeignKey.Properties.Select(property => property.Name).ToArray(),
+                navigation.ForeignKey.PrincipalKey.Properties.Select(property => property.Name).ToArray()))
+            .OrderBy(navigation => navigation.Name, StringComparer.Ordinal)
+            .ToArray();
 
     private static JsonColdStorePropertyDescriptor CreatePropertyDescriptor(
         IEntityType entityType,
@@ -214,8 +283,36 @@ internal sealed record JsonColdStoreEntityDescriptor(
     IReadOnlyList<JsonColdStoreIndexDescriptor> Indexes,
     IReadOnlyList<JsonColdStoreReferenceNavigationDescriptor> ReferenceNavigations,
     IReadOnlyList<JsonColdStoreCollectionNavigationDescriptor> CollectionNavigations,
-    IReadOnlyList<JsonColdStoreSkipCollectionNavigationDescriptor> SkipCollectionNavigations)
+    IReadOnlyList<JsonColdStoreSkipCollectionNavigationDescriptor> SkipCollectionNavigations,
+    IReadOnlyList<JsonColdStoreOwnedNavigationDescriptor>? OwnedNavigationList = null)
 {
+    internal IReadOnlyList<JsonColdStoreOwnedNavigationDescriptor> OwnedNavigations =>
+        OwnedNavigationList ?? [];
+
+    // Whether this type or a type derived from it has owned navigations: an instance read as this type may be of
+    // a derived type.
+    internal bool HasOwnedNavigationsHereOrBelow { get; init; }
+
+    internal JsonColdStoreOwnedNavigationDescriptor? FindOwnedNavigation(string navigationName) =>
+        OwnedNavigations.FirstOrDefault(navigation =>
+            string.Equals(navigation.Name, navigationName, StringComparison.Ordinal));
+
+    // The storage names of the entity types derived from this one, and of every type of its hierarchy
+    // (the root, and all types derived from the root). A record is stored under the name of its own type.
+    internal IReadOnlyList<string> DerivedEntityNames { get; init; } = [];
+
+    internal IReadOnlyList<string> HierarchyEntityNames { get; init; } = [];
+
+    internal IEntityType? EntityType { get; init; }
+
+    // Join rows and dictionary types have no class of their own to fill. An owned class that is owned more than once
+    // is a shared type to EF too, but its records are objects of that class.
+    internal bool IsReadAsDictionary => IsSharedType && EntityType?.IsOwned() != true;
+
+    internal IStructuralTypeMaterializerSource? Materializer { get; init; }
+
+    internal DbContext? Context { get; init; }
+
     internal string CreateRecordId(object? keyValue) => Key.CreateRecordId(keyValue);
 
     internal string CreateRecordIdFromEntity(object entity, IUpdateEntry? updateEntry = null)
@@ -241,10 +338,16 @@ internal sealed record JsonColdStoreEntityDescriptor(
                 $"The entity instance is not assignable to '{ClrType.FullName ?? ClrType.Name}'.");
         }
 
-        return Properties.ToDictionary(
+        var payload = Properties.ToDictionary(
             property => property.Name,
             property => property.GetValue(entity, updateEntry),
             StringComparer.Ordinal);
+        if (EntityType is not null)
+            JsonColdStoreComplexValues.AddTo(EntityType, entity, payload);
+
+        JsonColdStoreHalfCharacters.ThrowIfAny(this, payload, updateEntry);
+
+        return payload;
     }
 
     internal JsonColdStoreIndexDescriptor FindSinglePropertyIndex(string propertyName)
@@ -419,16 +522,169 @@ internal sealed record JsonColdStoreKeyDescriptor(IReadOnlyList<JsonColdStorePro
             return CreateRecordIdPart(Properties[0].Name, keyValue);
 
         if (keyValue is IEnumerable<object?> keyValues)
-            return CreateRecordId(keyValues.ToArray());
+            return CreateRecordIdCore(keyValues.ToArray());
 
         throw new InvalidOperationException(
             "Composite JSONColdStore primary keys require one key value per key property.");
     }
 
     internal string CreateRecordIdFromEntity(object entity, IUpdateEntry? updateEntry = null) =>
-        CreateRecordId(Properties.Select(property => property.GetValue(entity, updateEntry)).ToArray());
+        CreateRecordIdFromValues(GetKeyValues(entity, updateEntry));
 
-    private string CreateRecordId(IReadOnlyList<object?> keyValues)
+    // Key types whose text (Convert.ToString, invariant) is exact: different values give different text.
+    // Every test for an entry is in JsonColdStoreKeyTextTests. Any other type is checked against the
+    // stored record's own key (JsonColdStoreKeyCheck).
+    private static readonly HashSet<Type> ExactTextTypes =
+    [
+        typeof(byte), typeof(sbyte), typeof(short), typeof(ushort), typeof(int), typeof(uint),
+        typeof(long), typeof(ulong), typeof(Guid), typeof(string), typeof(bool), typeof(char),
+        typeof(DateOnly),
+    ];
+
+    // Types whose value is read back from a record as it was written. A key type of one's own is not
+    // always: a struct with a constructor and no setters comes back as its default value.
+    private static readonly HashSet<Type> ReadBackTypes =
+    [
+        typeof(float), typeof(double), typeof(decimal), typeof(DateTime), typeof(DateTimeOffset),
+        typeof(TimeOnly), typeof(TimeSpan), typeof(byte[]),
+    ];
+
+    internal static bool ReadsBackExactly(Type clrType)
+    {
+        var type = Nullable.GetUnderlyingType(clrType) ?? clrType;
+        return HasExactText(type) || ReadBackTypes.Contains(type);
+    }
+
+    internal bool ReadsBackExactly() => Properties.All(property => ReadsBackExactly(property.ClrType));
+
+    // A key of one integer or Guid always has a readable record name (digits, hyphen, lowercase hex).
+    internal bool NeverEncodedName =>
+        Properties.Count == 1
+        && (Nullable.GetUnderlyingType(Properties[0].ClrType) ?? Properties[0].ClrType) is var type
+        && (type == typeof(Guid) || type == typeof(byte) || type == typeof(sbyte) || type == typeof(short)
+            || type == typeof(ushort) || type == typeof(int) || type == typeof(uint) || type == typeof(long)
+            || type == typeof(ulong));
+
+    private bool? _allPartsExact;
+    private bool? _hasTextPart;
+
+    internal static bool HasExactText(Type clrType)
+    {
+        var type = Nullable.GetUnderlyingType(clrType) ?? clrType;
+        return type.IsEnum || ExactTextTypes.Contains(type);
+    }
+
+    // False for a key that can never need the check, so that its saves cost nothing extra.
+    internal bool CanNeedCheck =>
+        !(_allPartsExact ??= Properties.All(property => HasExactText(property.ClrType)))
+        || (Properties.Count > 1
+            && (_hasTextPart ??= Properties.Any(property =>
+                (Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType) == typeof(string)
+                || property.ClrType == typeof(char))));
+
+    // Whether the record name of these values may be shared with another key. A key with another
+    // type than the allow-list does, and so does a composite key with a text part holding the
+    // separator U+001F ("a\u001Fb","c" and "a","b\u001Fc" have one name).
+    internal bool NeedsCheck(IReadOnlyList<object?> keyValues)
+    {
+        if (!(_allPartsExact ??= Properties.All(property => HasExactText(property.ClrType))))
+            return true;
+
+        if (Properties.Count == 1)
+            return false;
+
+        foreach (var value in keyValues)
+        {
+            if (value is string text ? text.Contains('\u001F') : value is char character && character == '\u001F')
+                return true;
+        }
+
+        return false;
+    }
+
+    internal object?[] GetKeyValues(object entity, IUpdateEntry? updateEntry = null) =>
+        Properties.Select(property => property.GetValue(entity, updateEntry)).ToArray();
+
+    internal IReadOnlyList<object?> ToKeyValues(object? keyValue)
+    {
+        if (Properties.Count == 1)
+            return [keyValue];
+
+        return keyValue is IEnumerable<object?> keyValues
+            ? keyValues.ToArray()
+            : throw new InvalidOperationException(
+                "Composite JSONColdStore primary keys require one key value per key property.");
+    }
+
+    internal string CreateRecordIdFromValues(IReadOnlyList<object?> keyValues) => CreateRecordIdCore(keyValues);
+
+    // The record name starts with these key parts: the text of the first values of the key.
+    internal string CreateRecordIdPrefix(IReadOnlyList<object?> firstKeyValues) =>
+        string.Join(
+            "\u001F",
+            firstKeyValues.Select((value, index) => CreateRecordIdPart(Properties[index].Name, value)));
+
+    // The same key means what EF Core's key comparer says, not equal text.
+    internal bool KeysEqual(IReadOnlyList<object?> left, IReadOnlyList<object?> right)
+    {
+        if (left.Count != Properties.Count || right.Count != Properties.Count)
+            return false;
+
+        for (var index = 0; index < Properties.Count; index++)
+        {
+            var property = Properties[index];
+            var comparer = property.Metadata?.GetKeyValueComparer();
+            var a = left[index];
+            var b = right[index];
+            var equal = comparer is not null
+                && property.ClrType.IsInstanceOfType(a)
+                && property.ClrType.IsInstanceOfType(b)
+                    ? comparer.Equals(a, b)
+                    : System.Collections.StructuralComparisons.StructuralEqualityComparer.Equals(a, b);
+            if (!equal)
+                return false;
+        }
+
+        return true;
+    }
+
+    // Used where records are matched by name in a dictionary: the name of an exact-text key, and for a
+    // checked key the name and the exact text, so that two keys with one name stay apart.
+    internal string CreateLookupKey(object? keyValue)
+    {
+        var keyValues = ToKeyValues(keyValue);
+        var recordId = CreateRecordIdFromValues(keyValues);
+        return NeedsCheck(keyValues) ? recordId + "\u0000" + DescribeKey(keyValues) : recordId;
+    }
+
+    // The exact text of a key for messages: fractions of a second, every byte, U+001F visible.
+    // A key with a value converter is shown by its converted value (a type of its own has no text of
+    // its own: every value reads as the type name).
+    internal string DescribeKey(IReadOnlyList<object?> keyValues)
+    {
+        var parts = keyValues.Select((value, index) =>
+        {
+            var converter = index < Properties.Count ? Properties[index].Metadata?.GetValueConverter() : null;
+            return DescribePart(value is not null && converter is not null ? converter.ConvertToProvider(value) : value);
+        }).ToArray();
+        return parts.Length == 1 ? parts[0] : "(" + string.Join(", ", parts) + ")";
+    }
+
+    private static string DescribePart(object? value) => value switch
+    {
+        null => "null",
+        string text => "\"" + text.Replace("\u001F", "\\u001F", StringComparison.Ordinal) + "\"",
+        DateTime dateTime => dateTime.ToString("O", CultureInfo.InvariantCulture),
+        DateTimeOffset dateTimeOffset => dateTimeOffset.ToString("O", CultureInfo.InvariantCulture),
+        TimeOnly timeOnly => timeOnly.ToString("O", CultureInfo.InvariantCulture),
+        TimeSpan timeSpan => timeSpan.ToString("c", CultureInfo.InvariantCulture),
+        byte[] bytes => Convert.ToHexString(bytes),
+        double number => number.ToString("R", CultureInfo.InvariantCulture),
+        float number => number.ToString("R", CultureInfo.InvariantCulture),
+        _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? value.ToString() ?? "",
+    };
+
+    private string CreateRecordIdCore(IReadOnlyList<object?> keyValues)
     {
         if (keyValues.Count != Properties.Count)
         {
@@ -463,6 +719,9 @@ internal sealed record JsonColdStoreIndexDescriptor(
 {
     internal string StorageName => string.Join("__", PropertyNames);
 
+    // The entity type that declares the index: a unique index holds over that type and every type derived from it.
+    internal string DeclaringEntityName { get; init; } = string.Empty;
+
     internal string CreateIndexKeyFromEntity(object entity, IUpdateEntry? updateEntry = null)
     {
         ArgumentNullException.ThrowIfNull(entity);
@@ -494,10 +753,13 @@ internal sealed record JsonColdStoreReferenceNavigationDescriptor(
     IReadOnlyList<JsonColdStorePropertyDescriptor> ForeignKeyProperties,
     IReadOnlyList<string> PrincipalKeyPropertyNames)
 {
-    internal object? CreateTargetKeyValue(object entity)
+    internal object? CreateTargetKeyValue(object entity) =>
+        CreateTargetKeyValueFrom(property => property.GetValue(entity));
+
+    internal object? CreateTargetKeyValueFrom(Func<JsonColdStorePropertyDescriptor, object?> read)
     {
         var keyValues = ForeignKeyProperties
-            .Select(property => property.GetValue(entity))
+            .Select(read)
             .ToArray();
         return keyValues.Any(value => value is null)
             ? null
@@ -522,10 +784,14 @@ internal sealed record JsonColdStoreCollectionNavigationDescriptor(
 {
     internal object? CreateSourceKeyValue(
         JsonColdStoreEntityDescriptor targetDescriptor,
-        object targetEntity)
+        object targetEntity) =>
+        CreateSourceKeyValueFrom(
+            propertyName => targetDescriptor.FindProperty(propertyName).GetValue(targetEntity));
+
+    internal object? CreateSourceKeyValueFrom(Func<string, object?> read)
     {
         var keyValues = ForeignKeyPropertyNames
-            .Select(propertyName => targetDescriptor.FindProperty(propertyName).GetValue(targetEntity))
+            .Select(read)
             .ToArray();
         return keyValues.Any(value => value is null)
             ? null
@@ -630,7 +896,12 @@ internal static class JsonColdStoreCollectionAccessor
             propertyInfo.SetValue(entity, collection);
         }
 
-        if (collection is IList list)
+        Fill(collection, name, targetClrType, values);
+    }
+
+    internal static void Fill(object collection, string name, Type targetClrType, IReadOnlyList<object> values)
+    {
+        if (collection is IList list && !list.IsReadOnly && !list.IsFixedSize)
         {
             list.Clear();
             foreach (var value in values)
@@ -660,6 +931,11 @@ internal static class JsonColdStoreValueComparer
 
         if (left is null || right is null)
             return false;
+
+        // Two values of a built-in type are equal or not by their value. Their text can be the same for
+        // different values (a DateTime's text ends at the second), so it is only for other types.
+        if (left.GetType() == right.GetType() && JsonColdStoreKeyDescriptor.ReadsBackExactly(left.GetType()))
+            return StructuralComparisons.StructuralEqualityComparer.Equals(left, right);
 
         return string.Equals(
             Convert.ToString(left, CultureInfo.InvariantCulture),

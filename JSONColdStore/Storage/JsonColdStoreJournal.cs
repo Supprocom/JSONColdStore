@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace JSONColdStore.Storage;
@@ -28,6 +29,17 @@ internal sealed class JsonColdStoreJournalBatch
         _files.Clear();
     }
 
+    /// <summary>A batch with the same changes, to stage a save into: kept only if the whole save succeeds.</summary>
+    internal JsonColdStoreJournalBatch Clone()
+    {
+        var clone = new JsonColdStoreJournalBatch();
+        foreach (var (key, position) in _positions)
+            clone._positions[key] = position;
+
+        clone._files.AddRange(_files);
+        return clone;
+    }
+
     /// <summary>
     /// Whether the batch holds a change for the path. <paramref name="content"/> is null when the
     /// change is a delete.
@@ -46,6 +58,15 @@ internal sealed class JsonColdStoreJournalBatch
 
     private void Set(string[] target, byte[]? content)
     {
+        // Every step of every save passes here before anything is written. A name the file system can't hold
+        // would be found only after the save counted, and the save could then never be finished.
+        if (!JsonColdStoreNameEncoder.FitsFileNames(target))
+        {
+            throw new InvalidOperationException(
+                $"The save would need a file or folder name longer than {JsonColdStoreNameEncoder.MaxFileNameLength} bytes "
+                + "(a key, or the name of an entity or index, is too long). Nothing was changed.");
+        }
+
         var key = Key(target);
         var file = new JsonColdStoreJournalPlannedFile(target, content);
         if (_positions.TryGetValue(key, out var position))
@@ -80,7 +101,24 @@ internal sealed record JsonColdStoreJournalManifest(
 internal sealed record JsonColdStoreJournalOperation(
     string Action,
     string[] Target,
-    string[]? Staged = null);
+    string[]? Staged = null,
+    string? Sha256 = null);
+
+/// <summary>
+/// A pending save whose content is gone: for a step, the staged file is missing or damaged and the target doesn't hold what
+/// the save meant to write. <see cref="InPlaceSteps"/> counts the steps that are already in place.
+/// </summary>
+internal sealed class JsonColdStoreJournalContentMissingException(string message, int inPlaceSteps)
+    : Exception(message)
+{
+    internal int InPlaceSteps { get; } = inPlaceSteps;
+
+    internal IReadOnlyList<string> Done { get; init; } = [];
+
+    internal IReadOnlyList<string> Missing { get; init; } = [];
+
+    internal IReadOnlyList<string> NotApplied { get; init; } = [];
+}
 
 /// <summary>
 /// Applies a batch of file changes as one unit. The new files are written to
@@ -103,6 +141,7 @@ internal sealed class JsonColdStoreJournal
     private readonly JsonColdStoreOptions _options;
     private readonly bool _protectManifests;
     private readonly JsonColdStoreEventLog _eventLog;
+    private Exception? _unfinished;
 
     internal JsonColdStoreJournal(JsonColdStoreOptions options, bool protectManifests)
     {
@@ -111,7 +150,27 @@ internal sealed class JsonColdStoreJournal
         _eventLog = new JsonColdStoreEventLog(options, protectManifests);
     }
 
-    /// <summary>Stages, commits and publishes the batch, then empties it.</summary>
+    /// <summary>
+    /// Why the last save of this session counted but isn't in place yet, or null. Its manifest stays in
+    /// <c>pending/</c>; the next access to the store finishes it.
+    /// </summary>
+    internal Exception? Unfinished => _unfinished;
+
+    /// <summary>
+    /// For an operation that is not a user's save (a conversion, a rebuild, a repair): its result would claim
+    /// something that isn't so while a commit is not in place, so it throws the reason instead of going on.
+    /// </summary>
+    internal void ThrowIfUnfinished()
+    {
+        if (_unfinished is { } unfinished)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(unfinished).Throw();
+    }
+
+    /// <summary>
+    /// Stages, commits and publishes the batch, then empties it. Once the manifest is written the save
+    /// counted: a failure to put its files in place is kept in <see cref="Unfinished"/>, not thrown, and
+    /// the token is no longer looked at.
+    /// </summary>
     internal async Task CommitAsync(
         JsonColdStoreJournalBatch batch,
         CancellationToken cancellationToken = default)
@@ -120,9 +179,29 @@ internal sealed class JsonColdStoreJournal
         if (batch.IsEmpty)
             return;
 
+        if (_unfinished is not null)
+        {
+            throw new IOException(
+                "An earlier save in this session counted but isn't finished yet: "
+                + _unfinished.Message
+                + " This save was not made. The next access to the store finishes the earlier one.",
+                _unfinished);
+        }
+
         var entry = await StageAsync(batch, cancellationToken).ConfigureAwait(false);
         batch.Clear();
-        await PublishAsync(entry, cancellationToken).ConfigureAwait(false);
+
+        // The manifest is the commit point: the save is decided, so a cancellation after it must not
+        // stop the publish and report a failure for a save that counts. A failure of the publish itself
+        // is kept in _unfinished and reported by the next write.
+        try
+        {
+            await PublishAsync(entry, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            _unfinished = exception;
+        }
     }
 
     /// <summary>
@@ -143,6 +222,7 @@ internal sealed class JsonColdStoreJournal
             foreach (var file in batch.Files)
             {
                 _ = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. file.Target]);
+                JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, file.Target);
                 if (file.Content is null)
                 {
                     operations.Add(new JsonColdStoreJournalOperation(DeleteAction, file.Target));
@@ -155,7 +235,11 @@ internal sealed class JsonColdStoreJournal
                     stagedPath,
                     file.Content,
                     cancellationToken).ConfigureAwait(false);
-                operations.Add(new JsonColdStoreJournalOperation(PublishAction, file.Target, stagedPath));
+                operations.Add(new JsonColdStoreJournalOperation(
+                    PublishAction,
+                    file.Target,
+                    stagedPath,
+                    Convert.ToHexStringLower(SHA256.HashData(file.Content))));
             }
 
             var manifest = new JsonColdStoreJournalManifest(journalId, DateTimeOffset.UtcNow, [.. operations]);
@@ -197,6 +281,7 @@ internal sealed class JsonColdStoreJournal
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(manifest);
+        ThrowIfLinkInFolders(manifest);
 
         foreach (var operation in manifest.Operations)
         {
@@ -249,6 +334,204 @@ internal sealed class JsonColdStoreJournal
         index.ToString(CultureInfo.InvariantCulture) + ".json",
     ];
 
+    /// <summary>
+    /// Recovery only: looks at the whole manifest before the first step is applied. If the content of a step is gone, nothing
+    /// more is applied: the exception names the files that were done, those whose content is missing, and those that were
+    /// not applied, and says whether the save is partly in place.
+    /// A manifest with sha256 (0.2.1): each publish step needs its staged file with that content, or a target that already
+    /// holds it. A manifest of 0.2.0 has no sha256; what can be told without it: the steps run in order, so a missing staged
+    /// file while an EARLIER step still has its own was never applied (lost); the staged folder is only deleted after the
+    /// manifest, but a missing folder alone proves nothing (a copy that leaves out empty folders lacks it too); and a leading run
+    /// of missing staged files is the normal picture after a crash, where each record step is checked against its hash in the
+    /// save's hashes.json. Not detectable: the staged files of the steps that have no hash of their own (hashes.json, index files)
+    /// gone while the rest was applied.
+    /// </summary>
+    internal void CheckBeforeReplay(JsonColdStoreJournalManifest manifest)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+        ThrowIfLinkInFolders(manifest);
+
+        var publishes = manifest.Operations
+            .Select((operation, index) => (operation, index))
+            .Where(item => item.operation.Action == PublishAction && item.operation.Staged is not null)
+            .Select(item => new PublishLook(item.operation, item.index))
+            .ToList();
+        if (publishes.Count == 0)
+            return;
+
+        foreach (var look in publishes)
+        {
+            look.StagedPath = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. look.Operation.Staged!]);
+            look.TargetPath = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. look.Operation.Target]);
+            JsonColdStoreFileGuard.ThrowIfReparsePoint(look.StagedPath, "The staged payload cannot be a reparse point.");
+            JsonColdStoreFileGuard.ThrowIfReparsePoint(look.TargetPath, "The target record cannot be a reparse point.");
+            look.Name = string.Join('/', look.Operation.Target);
+            look.StagedExists = JsonColdStoreFileSystem.FileExists(look.StagedPath);
+        }
+
+        var withSha = publishes.All(look => look.Operation.Sha256 is not null);
+        if (withSha)
+            CheckWithSha(publishes);
+        else
+            CheckWithoutSha(manifest, publishes);
+
+        var missing = publishes.Where(look => look.State == PublishState.Missing).ToList();
+        if (missing.Count == 0)
+            return;
+
+        var done = publishes.Where(look => look.State == PublishState.Done).Select(look => look.Name).ToList();
+        var notApplied = publishes.Where(look => look.State == PublishState.NotApplied).Select(look => look.Name).ToList();
+        var state = done.Count == 0
+            ? "Nothing of this save is in place, so the store holds the state before it."
+            : "This save is only partly in place: some records are new and some are old, and what was replaced can't be restored. "
+              + "Verify says so and names it, and Repair rebuilds the hashes and indexes over what is there.";
+        throw new JsonColdStoreJournalContentMissingException(
+            $"The save {manifest.JournalId:N} counted, but its content is gone for: {string.Join(", ", missing.Select(look => look.Name + look.Why))}. "
+            + $"Done: {(done.Count == 0 ? "none" : string.Join(", ", done))}. "
+            + $"Not applied: {(notApplied.Count == 0 ? "none" : string.Join(", ", notApplied))}. {state}",
+            done.Count)
+        {
+            Done = done,
+            Missing = [.. missing.Select(look => look.Name)],
+            NotApplied = notApplied,
+        };
+    }
+
+    // Every path of every step, before the first step is applied: nothing is read, moved, written or deleted through a link.
+    private void ThrowIfLinkInFolders(JsonColdStoreJournalManifest manifest)
+    {
+        foreach (var operation in manifest.Operations)
+        {
+            JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, operation.Target);
+            if (operation.Staged is not null)
+                JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(_options.DatabaseDirectory, operation.Staged);
+        }
+    }
+
+    private void CheckWithSha(List<PublishLook> publishes)
+    {
+        foreach (var look in publishes)
+        {
+            if (look.StagedExists)
+            {
+                if (string.Equals(Sha256Of(look.StagedPath), look.Operation.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    look.State = PublishState.NotApplied;
+                }
+                else
+                {
+                    look.State = PublishState.Missing;
+                    look.Why = " (its staged file is cut or damaged)";
+                }
+
+                continue;
+            }
+
+            look.State = JsonColdStoreFileSystem.FileExists(look.TargetPath)
+                && string.Equals(Sha256Of(look.TargetPath), look.Operation.Sha256, StringComparison.OrdinalIgnoreCase)
+                    ? PublishState.Done
+                    : PublishState.Missing;
+        }
+    }
+
+    private void CheckWithoutSha(JsonColdStoreJournalManifest manifest, List<PublishLook> publishes)
+    {
+        // A missing staged FOLDER tells nothing exact: the folder is deleted after the manifest, but a store copied by a tool that
+        // leaves out empty folders also lacks it after every step was applied. Then all staged files are missing, which is the
+        // leading run below, and the records are checked against the save's hashes.json.
+        var firstWithStaged = publishes.FindIndex(look => look.StagedExists);
+        for (var i = 0; i < publishes.Count; i++)
+        {
+            var look = publishes[i];
+            if (look.StagedExists)
+            {
+                look.State = PublishState.NotApplied;
+                continue;
+            }
+
+            if (firstWithStaged >= 0 && i > firstWithStaged)
+            {
+                // Steps run in order: an earlier step still has its staged file, so this one was never applied.
+                look.State = PublishState.Missing;
+                look.Why = " (its staged file is gone while an earlier step's is still there)";
+                continue;
+            }
+
+            // The leading run: the normal picture after a crash, these steps were applied.
+            look.State = PublishState.Done;
+        }
+
+        // A record step in the leading run must hold what the save's hashes.json says. Without a hashes.json step in
+        // the manifest, or for steps that have no hash of their own (hashes.json, indexes), nothing more can be told.
+        foreach (var look in publishes.Where(look => look.State == PublishState.Done && IsRecordStep(look.Operation.Target)))
+        {
+            var hashesTarget = look.Operation.Target[..^2].Append("hashes.json").ToArray();
+            var hashesLook = publishes.FirstOrDefault(other => other.Operation.Target.SequenceEqual(hashesTarget));
+            var hashesPath = hashesLook?.StagedExists == true ? hashesLook.StagedPath : JsonColdStorePathValidator.GetSafeChildPath(
+                _options.DatabaseDirectory,
+                [.. hashesTarget]);
+            if (hashesLook is null || !JsonColdStoreFileSystem.FileExists(hashesPath))
+                continue;
+
+            string? expected;
+            try
+            {
+                var bytes = JsonColdStoreFileReader.ReadAllBytesShared(hashesPath);
+                // A hashes.json step that is gone leaves the old file, which a conversion under way may still have plain.
+                if (hashesLook.State != PublishState.Missing)
+                    JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "hash", hashesPath);
+                var json = JsonColdStorePayloadCodec.IsEnvelope(bytes) ? JsonColdStorePayloadCodec.Decode(bytes, _options) : bytes;
+                var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
+                var recordId = JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(look.TargetPath));
+                expected = hashes is not null && hashes.TryGetValue(recordId, out var found) ? found : null;
+            }
+            catch (Exception exception) when (exception is JsonException or InvalidDataException or CryptographicException)
+            {
+                continue;
+            }
+
+            if (expected is null
+                || !JsonColdStoreFileSystem.FileExists(look.TargetPath)
+                || !string.Equals(Sha256Of(look.TargetPath), expected, StringComparison.OrdinalIgnoreCase))
+            {
+                look.State = PublishState.Missing;
+                look.Why = " (its record isn't what the save's hashes.json says)";
+            }
+        }
+    }
+
+    private static bool IsRecordStep(string[] target) =>
+        target.Length == 4 && target[0] == "entities" && target[2] == "records";
+
+    private sealed class PublishLook(JsonColdStoreJournalOperation operation, int index)
+    {
+        internal JsonColdStoreJournalOperation Operation { get; } = operation;
+
+        internal int Index { get; } = index;
+
+        internal string StagedPath { get; set; } = "";
+
+        internal string TargetPath { get; set; } = "";
+
+        internal string Name { get; set; } = "";
+
+        internal bool StagedExists { get; set; }
+
+        internal PublishState State { get; set; }
+
+        internal string Why { get; set; } = "";
+    }
+
+    private enum PublishState
+    {
+        Done,
+        NotApplied,
+        Missing,
+    }
+
+    private static string Sha256Of(string path) =>
+        Convert.ToHexStringLower(SHA256.HashData(JsonColdStoreFileReader.ReadAllBytesShared(path)));
+
     private void ApplyOperation(JsonColdStoreJournalOperation operation)
     {
         switch (operation.Action)
@@ -270,9 +553,28 @@ internal sealed class JsonColdStoreJournal
                     targetPath,
                     "The target record cannot be a reparse point.");
 
-                // A missing staged file means an earlier replay already moved it.
-                if (!File.Exists(stagedPath))
+                // A staged file that is really missing was already moved by an earlier replay, which is only so when
+                // the target holds what the save meant to write (the manifest's sha256; a manifest of 0.2.0 has none,
+                // and then a target that is there counts). With the content gone the save is not in place: the manifest
+                // is damaged and recovery sets it aside. A staged file that can't be looked at throws here instead,
+                // and the manifest stays for the next access.
+                if (!JsonColdStoreFileSystem.FileExists(stagedPath))
+                {
+                    if (!JsonColdStoreFileSystem.FileExists(targetPath))
+                    {
+                        throw new InvalidDataException(
+                            $"The staged file '{stagedPath}' and its target '{targetPath}' are both missing: the content of the save is gone.");
+                    }
+
+                    if (operation.Sha256 is not null
+                        && !string.Equals(Sha256Of(targetPath), operation.Sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidDataException(
+                            $"The staged file '{stagedPath}' is missing and its target '{targetPath}' doesn't hold the content the save meant to write.");
+                    }
+
                     return;
+                }
 
                 _ = JsonColdStoreDirectoryGuard.CreateDirectory(
                     _options.DatabaseDirectory,
@@ -295,7 +597,7 @@ internal sealed class JsonColdStoreJournal
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             path,
             "The JSONColdStore delete target cannot be a reparse point.");
-        if (File.Exists(path))
+        if (JsonColdStoreFileSystem.FileExists(path))
             File.Delete(path);
     }
 
@@ -308,7 +610,10 @@ internal sealed class JsonColdStoreJournal
                 "_transactions",
                 "staged",
                 journalId.ToString("N"));
-            if (Directory.Exists(directory) && !JsonColdStoreDirectoryWalker.IsReparsePoint(directory))
+            JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(
+                _options.DatabaseDirectory,
+                ["_transactions", "staged", journalId.ToString("N")]);
+            if (JsonColdStoreFileSystem.DirectoryExists(directory) && !JsonColdStoreFileSystem.IsReparsePoint(directory))
                 Directory.Delete(directory, recursive: true);
         }
         catch (IOException)

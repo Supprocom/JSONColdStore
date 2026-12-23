@@ -10,7 +10,7 @@ public sealed class JsonColdStoreTemporaryFileCleanerTests
         var parent = NewTempDirectory();
         var root = Path.Combine(parent, "linked-root");
         var outside = NewTempDirectory();
-        var outsideTemp = Path.Combine(outside, "outside.tmp-escape");
+        var outsideTemp = Path.Combine(outside, "outside.tmp-0123456789abcdef0123456789abcdef");
         await File.WriteAllTextAsync(outsideTemp, "outside");
 
         JsonColdStoreReparsePointTestHelper.CreateRequiredDirectoryLink(
@@ -32,7 +32,7 @@ public sealed class JsonColdStoreTemporaryFileCleanerTests
     {
         var root = NewTempDirectory();
         var outside = NewTempDirectory();
-        var outsideTemp = Path.Combine(outside, "outside.tmp-escape");
+        var outsideTemp = Path.Combine(outside, "outside.tmp-0123456789abcdef0123456789abcdef");
         await File.WriteAllTextAsync(outsideTemp, "outside");
 
         JsonColdStoreReparsePointTestHelper.CreateRequiredDirectoryLink(
@@ -52,8 +52,8 @@ public sealed class JsonColdStoreTemporaryFileCleanerTests
         var root = NewTempDirectory();
         var nested = Path.Combine(root, "records");
         Directory.CreateDirectory(nested);
-        var rootTemp = Path.Combine(root, "root.tmp-abc");
-        var nestedTemp = Path.Combine(nested, "nested.tmp-def");
+        var rootTemp = Path.Combine(root, "root.tmp-0123456789abcdef0123456789abcdef");
+        var nestedTemp = Path.Combine(nested, "nested.tmp-0123456789abcdef0123456789abcdef");
         var normalFile = Path.Combine(nested, "record.jcs");
         await File.WriteAllTextAsync(rootTemp, "root temp");
         await File.WriteAllTextAsync(nestedTemp, "nested temp");

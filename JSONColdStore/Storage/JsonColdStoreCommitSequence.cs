@@ -28,18 +28,23 @@ internal static class JsonColdStoreCommitSequence
             options.DatabaseDirectory,
             "_transactions",
             "commits.json");
+        var stopwatch = Stopwatch.StartNew();
         while (true)
         {
+            // The counter is replaced by rename at every commit, and on Windows a look during the swap can fail with
+            // "access denied" or a sharing violation. The look, the link check and the read are repeated together, for as
+            // long as a writer may be waited for; then the error is thrown with its path. It is never read as "no commits yet".
+            // A real link is thrown at once.
             try
             {
-                if (!File.Exists(path))
+                if (!JsonColdStoreFileSystem.FileExists(path))
                     return 0;
 
                 JsonColdStoreFileGuard.ThrowIfReparsePoint(
                     path,
                     "The JSONColdStore commit counter cannot be a reparse point.");
                 var counter = JsonSerializer.Deserialize<JsonColdStoreCommitCounter>(
-                    File.ReadAllBytes(path),
+                    JsonColdStoreFileReader.ReadAllBytesShared(path),
                     CounterJsonOptions);
                 return counter?.Commits ?? 0;
             }
@@ -47,10 +52,14 @@ internal static class JsonColdStoreCommitSequence
             {
                 return 0;
             }
-            catch (IOException)
+            catch (JsonColdStoreUnsafePathException exception) when (exception.InnerException is null)
             {
-                // The counter is replaced by rename; a read that lands in the swap is repeated.
-                Thread.Sleep(1);
+                throw;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                && stopwatch.Elapsed < options.WriterLockTimeout)
+            {
+                Thread.Sleep(5);
             }
         }
     }
@@ -61,7 +70,7 @@ internal static class JsonColdStoreCommitSequence
             options.DatabaseDirectory,
             "_transactions",
             "pending");
-        return Directory.Exists(directory)
+        return JsonColdStoreFileSystem.DirectoryExists(directory)
             && Directory.EnumerateFiles(directory, "*.json").Any();
     }
 
@@ -82,9 +91,20 @@ internal static class JsonColdStoreCommitSequence
     /// while a save is being applied and repeats the whole read when one was applied during it,
     /// for up to the writer lock timeout.
     /// </summary>
+    internal static Task<TResult> ReadConsistentAsync<TResult>(
+        JsonColdStoreOptions options,
+        Func<CancellationToken, Task<TResult>> read,
+        CancellationToken cancellationToken) =>
+        ReadConsistentAsync(options, read, atStep: null, cancellationToken);
+
+    /// <summary>
+    /// The same read, with <paramref name="atStep"/> called between its steps so a test can let a save
+    /// happen at each of them.
+    /// </summary>
     internal static async Task<TResult> ReadConsistentAsync<TResult>(
         JsonColdStoreOptions options,
         Func<CancellationToken, Task<TResult>> read,
+        Action<JsonColdStoreReadStep>? atStep,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -92,15 +112,33 @@ internal static class JsonColdStoreCommitSequence
 
         var stopwatch = Stopwatch.StartNew();
         var delay = InitialRetryDelay;
+        Exception? cannotWrite = null;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             var before = ReadCount(options);
-            if (HasPendingManifest(options))
+            atStep?.Invoke(JsonColdStoreReadStep.AfterFirstCount);
+            var pendingBefore = HasPendingManifest(options);
+            atStep?.Invoke(JsonColdStoreReadStep.AfterFirstPendingLook);
+            if (pendingBefore)
             {
+                // A save whose writer is gone is finished here, and the read starts again with a fresh count.
+                var (finished, noPermission) = await JsonColdStoreDatabaseSession
+                    .TryFinishPendingSaveAsync(options, cancellationToken).ConfigureAwait(false);
+                if (finished)
+                    continue;
+
+                // Without write access the lock can't be taken, so a writer at work looks the same: wait for it.
+                cannotWrite = noPermission ?? cannotWrite;
                 if (stopwatch.Elapsed >= options.WriterLockTimeout)
-                    throw new InvalidOperationException("The JSONColdStore store is still being written.");
+                {
+                    throw cannotWrite is null
+                        ? new InvalidOperationException("The JSONColdStore store is still being written.")
+                        : JsonColdStoreDatabaseSession.CannotFinish(
+                            cannotWrite,
+                            " This process may not write to the folder, so it can't finish the save itself.");
+                }
             }
             else
             {
@@ -116,7 +154,13 @@ internal static class JsonColdStoreCommitSequence
                     failure = ex;
                 }
 
-                if (ReadCount(options) == before && !HasPendingManifest(options))
+                // Pending first, then the count: a save increments the counter before it removes its
+                // manifest, so a manifest seen gone means the count is already higher. The other order
+                // can read the old count, lose the manifest to the end of the save, and accept a mixed read.
+                atStep?.Invoke(JsonColdStoreReadStep.AfterRead);
+                var pendingAfter = HasPendingManifest(options);
+                atStep?.Invoke(JsonColdStoreReadStep.BetweenFinalLooks);
+                if (!pendingAfter && ReadCount(options) == before)
                 {
                     if (failure is not null)
                         ExceptionDispatchInfo.Capture(failure).Throw();
@@ -128,6 +172,7 @@ internal static class JsonColdStoreCommitSequence
                     throw new InvalidOperationException("The JSONColdStore store changed during the read.");
             }
 
+            atStep?.Invoke(JsonColdStoreReadStep.Waiting);
             var remaining = options.WriterLockTimeout - stopwatch.Elapsed;
             if (remaining > TimeSpan.Zero)
                 await Task.Delay(delay < remaining ? delay : remaining, cancellationToken).ConfigureAwait(false);
@@ -138,3 +183,13 @@ internal static class JsonColdStoreCommitSequence
 }
 
 internal sealed record JsonColdStoreCommitCounter(long Commits);
+
+/// <summary>The places in a consistent read where a test lets a save happen.</summary>
+internal enum JsonColdStoreReadStep
+{
+    AfterFirstCount,
+    AfterFirstPendingLook,
+    AfterRead,
+    BetweenFinalLooks,
+    Waiting,
+}

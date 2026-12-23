@@ -30,9 +30,10 @@ internal sealed class JsonColdStoreEventLog
         string? recordId = null,
         Guid? manifestId = null,
         string? detail = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool evenIfDisabled = false)
     {
-        if (!_options.EventLog.Enabled)
+        if (!_options.EventLog.Enabled && !evenIfDisabled)
             return;
 
         try
@@ -94,6 +95,36 @@ internal sealed class JsonColdStoreEventLog
         PruneExpiredLogs(eventsDirectory);
     }
 
+    /// <summary>
+    /// Turns a line that was written without protection into a protected one. A line that is
+    /// already protected is returned as it is, and a line that is not an event is protected whole.
+    /// </summary>
+    internal string ProtectExistingLine(string line)
+    {
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<JsonColdStoreEventLogLine>(line, EventJsonOptions);
+            if (parsed is { Protected: true })
+                return line;
+
+            if (parsed?.Event is { } entry)
+                return CreateLine(entry);
+        }
+        catch (JsonException)
+        {
+        }
+
+        return JsonSerializer.Serialize(
+            new JsonColdStoreEventLogLine
+            {
+                FormatVersion = FormatVersion,
+                Protected = true,
+                Payload = Convert.ToBase64String(
+                    JsonColdStorePayloadCodec.Encode(Encoding.UTF8.GetBytes(line), _options)),
+            },
+            EventJsonOptions);
+    }
+
     private string CreateLine(JsonColdStoreEventLogEntry entry)
     {
         if (!_protectEvents)
@@ -130,7 +161,7 @@ internal sealed class JsonColdStoreEventLog
         {
             try
             {
-                if (JsonColdStoreDirectoryWalker.IsReparsePoint(file))
+                if (JsonColdStoreFileSystem.IsReparsePoint(file))
                     continue;
 
                 if (File.GetLastWriteTimeUtc(file) < cutoff)

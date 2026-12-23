@@ -7,23 +7,15 @@ internal static class JsonColdStoreFileGuard
         FileAttributes attributes;
         try
         {
-            attributes = File.GetAttributes(path);
+            var found = JsonColdStoreFileSystem.TryGetAttributes(path);
+            if (found is null)
+                return;
+
+            attributes = found.Value;
         }
-        catch (FileNotFoundException)
+        catch (IOException exception)
         {
-            return;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return;
-        }
-        catch (IOException)
-        {
-            throw new JsonColdStoreUnsafePathException(message);
-        }
-        catch (UnauthorizedAccessException)
-        {
-            throw new JsonColdStoreUnsafePathException(message);
+            throw new JsonColdStoreUnsafePathException($"{message} {exception.Message}", exception);
         }
 
         if ((attributes & FileAttributes.ReparsePoint) != 0)

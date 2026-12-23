@@ -1,6 +1,8 @@
 using System.Data;
 using System.Data.Common;
 using JSONColdStore.Storage;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -12,13 +14,22 @@ internal sealed class JsonColdStoreTransactionManager :
     IRelationalTransactionManager
 {
     private readonly JsonColdStoreOptions _options;
+    private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
     private JsonColdStoreTransaction? _currentTransaction;
 
-    public JsonColdStoreTransactionManager(IDbContextOptions contextOptions)
+    public JsonColdStoreTransactionManager(
+        IDbContextOptions contextOptions,
+        ICurrentDbContext currentDbContext,
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
     {
         ArgumentNullException.ThrowIfNull(contextOptions);
+        ArgumentNullException.ThrowIfNull(currentDbContext);
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
+
+        // BeginTransaction never reads the model, so the model's checks run here, at first use.
+        JsonColdStoreConverterCheck.CheckOnce(currentDbContext.Context.Model);
     }
 
     public IDbContextTransaction? CurrentTransaction => _currentTransaction;
@@ -50,7 +61,8 @@ internal sealed class JsonColdStoreTransactionManager :
                 this,
                 _options,
                 writerLock,
-                isolationLevel);
+                isolationLevel,
+                _logger);
             _currentTransaction = transaction;
             return transaction;
         }
@@ -110,12 +122,6 @@ internal sealed class JsonColdStoreTransactionManager :
             Unsupported("External DbTransaction instances are not supported by JSONColdStore."));
     }
 
-    internal void EnqueueSaveBatch(JsonColdStoreTransactionalSaveBatch batch)
-    {
-        ArgumentNullException.ThrowIfNull(batch);
-        RequireCurrentTransaction().Enqueue(batch);
-    }
-
     internal void Clear(JsonColdStoreTransaction transaction)
     {
         if (ReferenceEquals(_currentTransaction, transaction))
@@ -148,7 +154,9 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
     private readonly JsonColdStoreTransactionManager _manager;
     private readonly JsonColdStoreOptions _options;
     private readonly JsonColdStoreDatabaseLock _writerLock;
-    private readonly List<JsonColdStoreTransactionalSaveBatch> _batches = [];
+    private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
+    private readonly List<JsonColdStoreKeyedOperation> _keyedOperations = [];
+    private JsonColdStoreDatabaseSession? _session;
     private JsonColdStoreModelDescriptor? _modelDescriptor;
     private IModel? _model;
     private bool _completed;
@@ -158,8 +166,10 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         JsonColdStoreTransactionManager manager,
         JsonColdStoreOptions options,
         JsonColdStoreDatabaseLock writerLock,
-        IsolationLevel isolationLevel)
+        IsolationLevel isolationLevel,
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger)
     {
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _manager = manager ?? throw new ArgumentNullException(nameof(manager));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _writerLock = writerLock ?? throw new ArgumentNullException(nameof(writerLock));
@@ -173,26 +183,68 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
 
     internal IsolationLevel IsolationLevel { get; }
 
-    internal void Enqueue(JsonColdStoreTransactionalSaveBatch batch)
+    /// <summary>
+    /// What the saves of this transaction have changed, staged as one journal batch that Commit writes. A save
+    /// stages into a copy and <see cref="Publish"/>es it only when the whole save is accepted.
+    /// </summary>
+    internal JsonColdStoreJournalBatch Batch { get; private set; } = new();
+
+    /// <summary>The session of the transaction, or null while nothing was saved in it.</summary>
+    internal JsonColdStoreDatabaseSession? Session => _session;
+
+    /// <summary>
+    /// The one session of the transaction, opened with its writer lock at the first use and closed at its end.
+    /// Its record store reads through <see cref="Batch"/>, so every read of this context sees its own saves.
+    /// </summary>
+    internal async Task<JsonColdStoreDatabaseSession> GetSessionAsync(
+        IModel model,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        CancellationToken cancellationToken)
     {
         ThrowIfCompleted();
-        if (batch.Operations.Count == 0)
-            return;
-
-        // A descriptor is built per save, so the EF model itself is what must stay the same.
-        if (_modelDescriptor is null)
-        {
-            _modelDescriptor = batch.ModelDescriptor;
-            _model = batch.Model;
-        }
-        else if (!ReferenceEquals(_model, batch.Model))
+        if (_model is not null && !ReferenceEquals(_model, model))
         {
             throw new InvalidOperationException(
                 "JSONColdStore transactions cannot mix multiple EF models.");
         }
 
-        _batches.Add(batch);
+        if (_session is null)
+        {
+            _session = await OpenSessionAsync(modelDescriptor, cancellationToken).ConfigureAwait(false);
+            JsonColdStoreWriterOpenLog.Report(_session, _logger);
+            _session.Records.Overlay = Batch;
+            _session.LegacyRecords.Overlay = Batch;
+            _modelDescriptor = modelDescriptor;
+            _model = model;
+        }
+
+        return _session;
     }
+
+    /// <summary>The keys that may share a record name that earlier saves of this transaction wrote or deleted.</summary>
+    internal IReadOnlyList<JsonColdStoreKeyedOperation> KeyedOperations => _keyedOperations;
+
+    internal void Publish(JsonColdStoreJournalBatch batch, IEnumerable<JsonColdStoreKeyedOperation> keyed)
+    {
+        ThrowIfCompleted();
+        _keyedOperations.AddRange(keyed);
+        Batch = batch;
+        if (_session is not null)
+        {
+            _session.Records.Overlay = batch;
+            _session.LegacyRecords.Overlay = batch;
+        }
+    }
+
+    private Task<JsonColdStoreDatabaseSession> OpenSessionAsync(
+        JsonColdStoreModelDescriptor modelDescriptor,
+        CancellationToken cancellationToken) =>
+        JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(
+            _options,
+            _writerLock,
+            cancellationToken,
+            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor),
+            onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger));
 
     public void Commit() => CommitAsync().GetAwaiter().GetResult();
 
@@ -203,25 +255,18 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
 
         try
         {
-            if (_modelDescriptor is not null)
+            if (_session is not null && !Batch.IsEmpty)
             {
-                var operations = BuildFinalOperations();
-                await using var session = await JsonColdStoreDatabaseSession
-                    .OpenWithExistingWriterLockAsync(_options, _writerLock, cancellationToken)
-                    .ConfigureAwait(false);
-                var entityStore = new JsonColdStoreEntityRecordStore(
-                    session,
-                    _modelDescriptor,
-                    new JsonColdStoreJournalBatch());
-                await CommitOperationsAsync(entityStore, operations, cancellationToken)
-                    .ConfigureAwait(false);
+                var entityStore = new JsonColdStoreEntityRecordStore(_session, _modelDescriptor!, Batch);
+                await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
+                JsonColdStoreRecoveryLog.ReportUnfinished(_session, _logger);
             }
 
-            Complete();
+            await CompleteAsync().ConfigureAwait(false);
         }
         catch
         {
-            Complete();
+            await CompleteAsync().ConfigureAwait(false);
             throw;
         }
     }
@@ -231,8 +276,7 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         if (_completed)
             return;
 
-        _batches.Clear();
-        Complete();
+        CompleteAsync().GetAwaiter().GetResult();
     }
 
     public Task RollbackAsync(CancellationToken cancellationToken = default)
@@ -285,130 +329,25 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
         await ValueTask.CompletedTask;
     }
 
-    private IReadOnlyList<JsonColdStoreTransactionalOperation> BuildFinalOperations()
+    // Ends the transaction: the session is closed first, then the writer lock is released.
+    private async Task CompleteAsync()
     {
-        var operationsByRecord = new Dictionary<string, JsonColdStoreTransactionalOperation>(
-            StringComparer.Ordinal);
-        // A record whose first operation in this transaction is an insert must not exist in the store at
-        // commit, whatever later saves in the transaction do to it. A record the transaction first deletes
-        // may be added back.
-        var insertedFirst = new HashSet<string>(StringComparer.Ordinal);
+        if (_completed)
+            return;
 
-        foreach (var batch in _batches)
-        {
-            foreach (var operation in batch.Operations)
-            {
-                var key = operation.Descriptor.EntityName + "\u001F" + operation.RecordId;
-                if (!operationsByRecord.ContainsKey(key)
-                    && operation is JsonColdStoreTransactionalWrite { IsInsert: true })
-                {
-                    insertedFirst.Add(key);
-                }
-
-                operationsByRecord[key] = operation;
-            }
-        }
-
-        foreach (var key in operationsByRecord.Keys.ToArray())
-        {
-            if (operationsByRecord[key] is JsonColdStoreTransactionalWrite write)
-                operationsByRecord[key] = write with { IsInsert = insertedFirst.Contains(key) };
-        }
-
-        return operationsByRecord.Values
-            .OrderBy(operation => operation.Descriptor.EntityName, StringComparer.Ordinal)
-            .ThenBy(operation => operation.RecordId, StringComparer.Ordinal)
-            .ToArray();
-    }
-
-    private static async Task CommitOperationsAsync(
-        JsonColdStoreEntityRecordStore entityStore,
-        IReadOnlyList<JsonColdStoreTransactionalOperation> operations,
-        CancellationToken cancellationToken)
-    {
-        var writes = operations.OfType<JsonColdStoreTransactionalWrite>().ToArray();
-        var deletedRecordIdsByEntity = operations
-            .OfType<JsonColdStoreTransactionalDelete>()
-            .GroupBy(operation => operation.Descriptor.EntityName, StringComparer.Ordinal)
-            .ToDictionary(
-                group => group.Key,
-                group => group.Select(operation => operation.RecordId).ToHashSet(StringComparer.Ordinal),
-                StringComparer.Ordinal);
-
-        EnsureNoDuplicateUniqueIndexValues(writes);
-
-        foreach (var write in writes)
-        {
-            if (write.IsInsert && entityStore.RecordExists(write.Descriptor, write.RecordId))
-                throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, entry: null);
-        }
-
-        foreach (var write in writes)
-        {
-            deletedRecordIdsByEntity.TryGetValue(
-                write.Descriptor.EntityName,
-                out var ignoredRecordIds);
-            await entityStore.ValidateUniqueIndexesAsync(
-                write,
-                ignoredRecordIds,
-                cancellationToken).ConfigureAwait(false);
-        }
-
-        foreach (var delete in operations.OfType<JsonColdStoreTransactionalDelete>())
-        {
-            await entityStore.DeleteEntityAsync(delete, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        foreach (var write in writes)
-        {
-            deletedRecordIdsByEntity.TryGetValue(
-                write.Descriptor.EntityName,
-                out var ignoredRecordIds);
-            await entityStore.WriteEntityAsync(
-                write,
-                ignoredRecordIds,
-                cancellationToken).ConfigureAwait(false);
-        }
-
-        await entityStore.CommitAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private static void EnsureNoDuplicateUniqueIndexValues(
-        IReadOnlyList<JsonColdStoreTransactionalWrite> writes)
-    {
-        var pendingUniqueKeys = new Dictionary<string, string>(StringComparer.Ordinal);
-
-        foreach (var write in writes)
-        {
-            foreach (var indexValue in write.IndexValues.Where(value => value.Index.IsUnique))
-            {
-                var pendingKey = string.Join(
-                    '\u001F',
-                    write.Descriptor.EntityName,
-                    indexValue.Index.StorageName,
-                    indexValue.IndexKey);
-
-                if (pendingUniqueKeys.TryGetValue(pendingKey, out var existingRecordId)
-                    && !string.Equals(existingRecordId, write.RecordId, StringComparison.Ordinal))
-                {
-                    throw new InvalidOperationException(
-                        $"The JSONColdStore unique index '{indexValue.Index.StorageName}' for entity "
-                        + $"'{write.Descriptor.EntityName}' contains a duplicate value "
-                        + "inside the current transaction.");
-                }
-
-                pendingUniqueKeys[pendingKey] = write.RecordId;
-            }
-        }
-    }
-
-    private void Complete()
-    {
         _completed = true;
-        _batches.Clear();
+        Batch = new JsonColdStoreJournalBatch();
         _manager.Clear(this);
-        _writerLock.Dispose();
+        try
+        {
+            if (_session is not null)
+                await _session.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _session = null;
+            _writerLock.Dispose();
+        }
     }
 
     private void ThrowIfCompleted()
@@ -421,30 +360,3 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
     private static NotSupportedException UnsupportedSavepoints() =>
         new("JSONColdStore EF provider support is incomplete: Savepoints are not implemented yet.");
 }
-
-internal sealed record JsonColdStoreTransactionalSaveBatch(
-    IModel Model,
-    JsonColdStoreModelDescriptor ModelDescriptor,
-    IReadOnlyList<JsonColdStoreTransactionalOperation> Operations);
-
-internal abstract record JsonColdStoreTransactionalOperation(
-    JsonColdStoreEntityDescriptor Descriptor,
-    string RecordId);
-
-internal sealed record JsonColdStoreTransactionalWrite(
-    JsonColdStoreEntityDescriptor Descriptor,
-    string RecordId,
-    byte[] Payload,
-    IReadOnlyList<JsonColdStoreTransactionalIndexValue> IndexValues,
-    bool IsInsert)
-    : JsonColdStoreTransactionalOperation(Descriptor, RecordId);
-
-internal sealed record JsonColdStoreTransactionalDelete(
-    JsonColdStoreEntityDescriptor Descriptor,
-    string RecordId)
-    : JsonColdStoreTransactionalOperation(Descriptor, RecordId);
-
-internal sealed record JsonColdStoreTransactionalIndexValue(
-    JsonColdStoreIndexDescriptor Index,
-    string IndexKey,
-    IReadOnlyList<object?> Values);

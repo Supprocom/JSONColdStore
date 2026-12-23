@@ -181,6 +181,61 @@ public sealed class JsonColdStoreDatabaseLockTests
         Assert.True(File.Exists(LockPath(root)));
     }
 
+    // Several writers ask for the lock again and again while its holder releases it: one gets it, and it stays the only
+    // one, with its own lock file, once the release is over.
+    [Fact]
+    public async Task TheNextHolderOfAReleasedLockIsTheOnlyOne()
+    {
+        var root = NewTempDirectory();
+        var options = new JsonColdStoreOptionsBuilder(root)
+            .UseFsyncOnWrite(false)
+            .Build() with
+        {
+            WriterLockTimeout = TimeSpan.Zero,
+        };
+
+        for (var round = 0; round < 50; round++)
+        {
+            var released = await JsonColdStoreDatabaseLock.AcquireAsync(options);
+            var taken = false;
+            var writers = Enumerable.Range(0, 4)
+                .Select(_ => Task.Run(async () =>
+                {
+                    while (!Volatile.Read(ref taken))
+                    {
+                        try
+                        {
+                            var next = await JsonColdStoreDatabaseLock.AcquireAsync(options);
+                            Volatile.Write(ref taken, true);
+                            return next;
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // Held: ask again.
+                        }
+                    }
+
+                    return null;
+                }))
+                .ToArray();
+            await Task.Delay(1);
+            released.Dispose();
+            var holders = (await Task.WhenAll(writers)).OfType<JsonColdStoreDatabaseLock>().ToArray();
+            try
+            {
+                Assert.Single(holders);
+                var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                    () => JsonColdStoreDatabaseLock.AcquireAsync(options));
+                Assert.Contains(Environment.ProcessId.ToString(), exception.Message);
+            }
+            finally
+            {
+                foreach (var holder in holders)
+                    holder.Dispose();
+            }
+        }
+    }
+
     [Fact]
     public async Task HeldLockAllowsRecursiveStoreDeletion()
     {

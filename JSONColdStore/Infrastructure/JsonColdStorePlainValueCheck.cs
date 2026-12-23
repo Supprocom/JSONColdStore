@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace JSONColdStore.Infrastructure;
 
@@ -11,6 +12,8 @@ namespace JSONColdStore.Infrastructure;
 internal static class JsonColdStorePlainValueCheck
 {
     private const int RawValueLimit = 60;
+
+    private static readonly JsonSerializerOptions EnumNameOptions = new() { Converters = { new JsonStringEnumConverter() } };
 
     /// <summary>Returns <see langword="null"/> when the value fits, otherwise the reason it does not.</summary>
     internal static string? Check(JsonElement value, Type propertyType)
@@ -43,7 +46,7 @@ internal static class JsonColdStorePlainValueCheck
 
         if (type == typeof(DateTime))
         {
-            return value.ValueKind == JsonValueKind.String && value.TryGetDateTime(out _)
+            return JsonColdStoreDateTimeText.TryGetDateTime(value, out _)
                 ? null
                 : "an ISO 8601 date and time string is expected";
         }
@@ -96,11 +99,25 @@ internal static class JsonColdStorePlainValueCheck
     private static string? Number(bool fits) =>
         fits ? null : "a finite number that fits the type is expected";
 
+    private static bool SerializerReads(JsonElement value, Type enumType)
+    {
+        try
+        {
+            _ = value.Deserialize(enumType, EnumNameOptions);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
     private static string? CheckEnum(JsonElement value, Type enumType)
     {
         if (value.ValueKind == JsonValueKind.String)
         {
-            return Enum.TryParse(enumType, value.GetString(), ignoreCase: true, out _)
+            // The serializer also knows names given by [JsonStringEnumMemberName], which Enum does not.
+            return Enum.TryParse(enumType, value.GetString(), ignoreCase: true, out _) || SerializerReads(value, enumType)
                 ? null
                 : "the text is not a member name of the enum";
         }

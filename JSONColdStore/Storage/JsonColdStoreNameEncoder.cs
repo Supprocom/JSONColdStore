@@ -6,9 +6,18 @@ internal static class JsonColdStoreNameEncoder
 {
     private const int MaxReadableLength = 100;
 
+    // The longest file name the file systems take: NAME_MAX on Linux and macOS, one path component on Windows.
+    internal const int MaxFileNameLength = 255;
+
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(
         encoderShouldEmitUTF8Identifier: false,
         throwOnInvalidBytes: true);
+
+    internal static int GetRecordFileNameLength(string recordId) => EncodePathSegment(recordId).Length + ".jcs".Length;
+
+    /// <summary>Whether every part of a path can be the name of a file or folder.</summary>
+    internal static bool FitsFileNames(IEnumerable<string> pathSegments) =>
+        pathSegments.All(segment => Encoding.UTF8.GetByteCount(segment) <= MaxFileNameLength);
 
     internal static string EncodePathSegment(string value)
     {
@@ -70,7 +79,7 @@ internal static class JsonColdStoreNameEncoder
         return stem;
     }
 
-    private static bool IsReservedDeviceName(string value)
+    internal static bool IsReservedDeviceName(string value)
     {
         if (value.Length == 3)
         {

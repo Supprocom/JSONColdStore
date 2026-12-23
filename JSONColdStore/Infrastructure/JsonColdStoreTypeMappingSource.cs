@@ -1,7 +1,10 @@
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Storage;
 
 namespace JSONColdStore.Infrastructure;
 
+// A mapping for every CLR type. A list, array, set or dictionary of built-in values has a comparer, so that a change
+// inside it is saved. Every other type is left to EF Core's default, which compares a reference type by reference.
 internal sealed class JsonColdStoreTypeMappingSource(TypeMappingSourceDependencies dependencies)
     : TypeMappingSource(dependencies)
 {
@@ -12,6 +15,11 @@ internal sealed class JsonColdStoreTypeMappingSource(TypeMappingSourceDependenci
             return null;
 
         var jsonValueReaderWriter = Dependencies.JsonValueReaderWriterSource.FindReaderWriter(clrType);
-        return new JsonColdStoreTypeMapping(clrType, jsonValueReaderWriter: jsonValueReaderWriter);
+        var comparer = JsonColdStoreCollections.FindComparer(clrType);
+        return new JsonColdStoreTypeMapping(
+            clrType,
+            comparer,
+            comparer is null ? null : ValueComparer.CreateDefault(clrType, favorStructuralComparisons: true),
+            jsonValueReaderWriter);
     }
 }

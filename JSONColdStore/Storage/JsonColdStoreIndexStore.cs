@@ -111,7 +111,7 @@ internal sealed class JsonColdStoreIndexStore
             return pending is not null;
 
         var path = GetIndexPath(entityName, indexName);
-        return IndexDocumentFileExists(path);
+        return IndexDocumentFileExists(entityName, indexName, path);
     }
 
     internal async Task<IReadOnlyList<string>> ReadAllRecordIdsAsync(
@@ -162,10 +162,18 @@ internal sealed class JsonColdStoreIndexStore
         else
         {
             var path = GetIndexPath(entityName, indexName);
-            if (!IndexDocumentFileExists(path))
+            if (!IndexDocumentFileExists(entityName, indexName, path))
                 return new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
 
             bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
+            // With RequireEncryptedStore a plain index file is not one the store wrote. Rebuild replaces it unread.
+            if (_options.Encryption?.RequireEncryptedStore == true
+                && !JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
+            {
+                throw new InvalidOperationException(
+                    $"The JSONColdStore index file '{path}' is not encrypted, and the store requires encrypted payloads. "
+                    + "It was not used. Rebuild the JSONColdStore indexes to replace it.");
+            }
         }
 
         var json = DecodeDocument(bytes);
@@ -202,8 +210,9 @@ internal sealed class JsonColdStoreIndexStore
             ? JsonColdStorePayloadCodec.Encode(json, _options)
             : json.ToArray();
 
+    /// <summary>The content decides: a store being encrypted holds plain and protected documents side by side.</summary>
     private byte[] DecodeDocument(ReadOnlySpan<byte> bytes) =>
-        _protectDocuments && JsonColdStorePayloadCodec.IsEnvelope(bytes)
+        JsonColdStorePayloadCodec.IsEnvelope(bytes)
             ? JsonColdStorePayloadCodec.Decode(bytes, _options)
             : bytes.ToArray();
 
@@ -238,12 +247,18 @@ internal sealed class JsonColdStoreIndexStore
             _options.DatabaseDirectory,
             [.. GetIndexPathSegments(entityName, indexName)]);
 
-    private static bool IndexDocumentFileExists(string path)
+    private bool IndexDocumentFileExists(string entityName, string indexName, string path)
     {
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             path,
             "The JSONColdStore index document cannot be a reparse point.");
-        return File.Exists(path);
+        if (!JsonColdStoreFileSystem.FileExists(path))
+            return false;
+
+        JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(
+            _options.DatabaseDirectory,
+            GetIndexPathSegments(entityName, indexName));
+        return true;
     }
 
     private static string[] GetIndexPathSegments(string entityName, string indexName) =>

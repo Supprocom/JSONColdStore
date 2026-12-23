@@ -63,6 +63,17 @@ internal sealed class JsonColdStoreHashStore
             await WriteDocumentAsync(entityName, hashes, cancellationToken).ConfigureAwait(false);
     }
 
+    internal Task<Dictionary<string, string>> ReadAllAsync(
+        string entityName,
+        CancellationToken cancellationToken = default) =>
+        ReadDocumentAsync(entityName, cancellationToken);
+
+    internal Task WriteAllAsync(
+        string entityName,
+        Dictionary<string, string> hashes,
+        CancellationToken cancellationToken = default) =>
+        WriteDocumentAsync(entityName, hashes, cancellationToken);
+
     private async Task<Dictionary<string, string>> ReadDocumentAsync(
         string entityName,
         CancellationToken cancellationToken)
@@ -82,14 +93,16 @@ internal sealed class JsonColdStoreHashStore
             JsonColdStoreFileGuard.ThrowIfReparsePoint(
                 path,
                 "The JSONColdStore hash document cannot be a reparse point.");
-            if (!File.Exists(path))
+            if (!JsonColdStoreFileSystem.FileExists(path))
                 return new Dictionary<string, string>(StringComparer.Ordinal);
 
             bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken)
                 .ConfigureAwait(false);
+            JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "hash", path);
         }
 
-        var json = _protectDocuments && JsonColdStorePayloadCodec.IsEnvelope(bytes)
+        // The content decides: a store being encrypted holds plain and protected documents side by side.
+        var json = JsonColdStorePayloadCodec.IsEnvelope(bytes)
             ? JsonColdStorePayloadCodec.Decode(bytes, _options)
             : bytes;
         var document = JsonSerializer.Deserialize<Dictionary<string, string>>(json, HashJsonOptions);

@@ -6,7 +6,8 @@ internal static class JsonColdStoreAtomicFileWriter
         JsonColdStoreOptions options,
         IEnumerable<string> pathSegments,
         ReadOnlyMemory<byte> data,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        DateTime? lastWriteTimeUtc = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -20,7 +21,8 @@ internal static class JsonColdStoreAtomicFileWriter
                 targetPath,
                 data,
                 options.FsyncOnWrite,
-                token),
+                token,
+                lastWriteTimeUtc),
             IsTransientWriteException,
             cancellationToken);
     }
@@ -49,14 +51,21 @@ internal static class JsonColdStoreAtomicFileWriter
         string targetPath,
         ReadOnlyMemory<byte> data,
         bool fsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DateTime? lastWriteTimeUtc = null)
     {
         CreateSafeTargetDirectory(databaseDirectory, pathSegments);
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             targetPath,
             "The target file cannot be a reparse point.");
 
-        var tempPath = targetPath + ".tmp-" + Guid.NewGuid().ToString("N");
+        // A record file name can already be close to the 255 characters a name may have, so the suffix
+        // does not always fit behind it. Both forms end in it, which the cleanup looks for.
+        var suffix = ".tmp-" + Guid.NewGuid().ToString("N");
+        var tempPath = System.Text.Encoding.UTF8.GetByteCount(Path.GetFileName(targetPath)) + suffix.Length
+            <= JsonColdStoreNameEncoder.MaxFileNameLength
+                ? targetPath + suffix
+                : Path.Combine(Path.GetDirectoryName(targetPath)!, suffix);
         try
         {
             await using (var stream = new FileStream(
@@ -71,6 +80,10 @@ internal static class JsonColdStoreAtomicFileWriter
                 if (fsync)
                     stream.Flush(flushToDisk: true);
             }
+
+            // Set before the rename, so the file never shows another time at its name.
+            if (lastWriteTimeUtc is not null)
+                File.SetLastWriteTimeUtc(tempPath, lastWriteTimeUtc.Value);
 
             File.Move(tempPath, targetPath, overwrite: true);
         }
@@ -90,7 +103,7 @@ internal static class JsonColdStoreAtomicFileWriter
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             targetPath,
             "The JSONColdStore file read target cannot be a reparse point.");
-        return await File.ReadAllBytesAsync(targetPath, cancellationToken);
+        return await JsonColdStoreFileReader.ReadAllBytesSharedAsync(targetPath, cancellationToken);
     }
 
     internal static async Task<byte[]> ReadAsync(
@@ -144,7 +157,7 @@ internal static class JsonColdStoreAtomicFileWriter
     {
         try
         {
-            if (File.Exists(tempPath))
+            if (JsonColdStoreFileSystem.FileExists(tempPath))
                 File.Delete(tempPath);
         }
         catch (IOException)

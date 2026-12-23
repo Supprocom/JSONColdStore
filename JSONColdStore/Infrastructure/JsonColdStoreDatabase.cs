@@ -2,6 +2,7 @@ using System.Linq.Expressions;
 using System.Text.Json;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
@@ -19,12 +20,18 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
     private readonly JsonColdStoreOptions _options;
     private readonly JsonColdStoreTransactionManager _transactionManager;
+    private readonly ICurrentDbContext _currentContext;
+    private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
 
     public JsonColdStoreDatabase(
         IDbContextOptions contextOptions,
-        IDbContextTransactionManager transactionManager)
+        IDbContextTransactionManager transactionManager,
+        IDiagnosticsLogger<DbLoggerCategory.Infrastructure> logger,
+        ICurrentDbContext currentContext)
     {
         ArgumentNullException.ThrowIfNull(contextOptions);
+        _currentContext = currentContext ?? throw new ArgumentNullException(nameof(currentContext));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _options = contextOptions.FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
         _transactionManager = transactionManager as JsonColdStoreTransactionManager
@@ -74,30 +81,80 @@ internal sealed class JsonColdStoreDatabase : IDatabase
     private static NotSupportedException Unsupported(string message) =>
         new("JSONColdStore EF provider support is incomplete: " + message);
 
+    /// <summary>
+    /// Saves the seed rows of the model in one journal entry that also removes the pending-seed marker,
+    /// so a kill leaves all of the rows and no marker, or none of the rows and the marker.
+    /// </summary>
+    internal Task<int> SaveSeedAsync(
+        IList<IUpdateEntry> entries,
+        IModel model,
+        string[] markerPath,
+        JsonColdStoreDatabaseLock writerLock,
+        CancellationToken cancellationToken) =>
+        SaveChangesInternalAsync(entries, cancellationToken, model, markerPath, writerLock);
+
     private async Task<int> SaveChangesInternalAsync(
         IList<IUpdateEntry> entries,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IModel? model = null,
+        string[]? deleteWithSave = null,
+        JsonColdStoreDatabaseLock? heldWriterLock = null)
     {
-        if (entries.Count == 0)
+        if (entries.Count == 0 && deleteWithSave is null)
             return 0;
 
-        var modelDescriptor = JsonColdStoreModelDescriptor.Create(entries[0].Context.Model);
-        if (_transactionManager.CurrentJsonColdStoreTransaction is not null)
+        var context = entries.Count > 0 ? entries[0].Context : _currentContext.Context;
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(context, model ?? context.Model);
+        // Inside a transaction a save does exactly what a save outside one does, into a copy of the transaction's
+        // batch; the copy becomes the batch only when the whole save is accepted, and nothing is committed.
+        var transaction = deleteWithSave is null ? _transactionManager.CurrentJsonColdStoreTransaction : null;
+        var legacyFolders = JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(modelDescriptor);
+        await using var ownedSession = transaction is not null
+            ? null
+            : heldWriterLock is null
+            ? await JsonColdStoreDatabaseSession.OpenAsync(
+                _options,
+                acquireWriterLock: true,
+                cancellationToken,
+                legacyFolders: legacyFolders,
+                onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger))
+            : await JsonColdStoreDatabaseSession.OpenWithExistingWriterLockAsync(
+                _options,
+                heldWriterLock,
+                cancellationToken,
+                legacyFolders: legacyFolders,
+                onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger));
+        var session = ownedSession
+            ?? await transaction!.GetSessionAsync(context.Model, modelDescriptor, cancellationToken);
+        if (ownedSession is not null)
+            JsonColdStoreWriterOpenLog.Report(session, _logger);
+
+        var journalBatch = transaction is not null ? transaction.Batch.Clone() : new JsonColdStoreJournalBatch();
+        var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor, journalBatch);
+        if (deleteWithSave is not null)
         {
-            var batch = CreateTransactionalSaveBatch(entries, entries[0].Context.Model, modelDescriptor);
-            _transactionManager.EnqueueSaveBatch(batch);
-            return batch.Operations.Count;
+            // A seed row whose key is already stored, under any type of its hierarchy (the app saved it itself
+            // after a stopped creation), stays as it is; only the missing rows are written.
+            entries = [.. entries.Where(entry =>
+            {
+                var descriptor = modelDescriptor.FindEntity(entry.EntityType);
+                return !entityStore.TypesHoldingRecord(
+                    descriptor,
+                    descriptor.CreateRecordIdFromEntity(entry.ToEntityEntry().Entity, entry)).Any();
+            })];
         }
 
-        await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
-            _options,
-            acquireWriterLock: true,
-            cancellationToken);
-        var entityStore = new JsonColdStoreEntityRecordStore(
-            session,
-            modelDescriptor,
-            new JsonColdStoreJournalBatch());
+        ThrowIfKeyTooLong(entries, modelDescriptor);
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
+        entityStore.PendingDeletedRecordIds = pendingChanges.DeletedRecordIdsByEntity;
+        await RemoveOwnedRecordsAsync(entries, modelDescriptor, entityStore, pendingChanges, cancellationToken);
+        // Keys that may share a record name: refused before anything is written.
+        var keyedOperations = JsonColdStoreKeyCheck.Collect(entries, modelDescriptor);
+        var checkedOperations = JsonColdStoreKeyCheck.Select(keyedOperations, () => entityStore.FolderIgnoresCase).ToList();
+        // Inside a transaction, keys of earlier saves count as well: they are named by key alone.
+        var earlierKeyed = transaction?.KeyedOperations ?? [];
+        JsonColdStoreKeyCheck.ThrowIfNameIsShared([.. earlierKeyed, .. checkedOperations], earlierKeyed.Count);
+        await JsonColdStoreKeyCheck.EnsureStoredKeysAsync(entityStore, checkedOperations, cancellationToken);
         EnsureInsertedKeysAreNew(pendingChanges, entityStore);
         await ValidatePendingUniqueIndexesAsync(
             pendingChanges,
@@ -133,7 +190,8 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                     await entityStore.DeleteEntityAsync(
                         deletedEntity,
                         deletedDescriptor,
-                        cancellationToken);
+                        cancellationToken,
+                        entry);
                     saved++;
                     break;
 
@@ -142,52 +200,87 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             }
         }
 
+        if (transaction is not null)
+        {
+            transaction.Publish(journalBatch, checkedOperations);
+            return saved;
+        }
+
+        if (deleteWithSave is not null)
+            journalBatch.Delete(deleteWithSave);
+
         await entityStore.CommitAsync(cancellationToken);
+        JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
         return saved;
     }
 
-    private static JsonColdStoreTransactionalSaveBatch CreateTransactionalSaveBatch(
-        IEnumerable<IUpdateEntry> entries,
-        IModel model,
-        JsonColdStoreModelDescriptor modelDescriptor)
+    // Refused before anything looks at the store for such a key, with the entry that has it.
+    private static void ThrowIfKeyTooLong(IEnumerable<IUpdateEntry> entries, JsonColdStoreModelDescriptor modelDescriptor)
     {
-        var operations = new List<JsonColdStoreTransactionalOperation>();
-
         foreach (var entry in entries)
         {
             if (entry.EntityState is not (EntityState.Added or EntityState.Modified or EntityState.Deleted))
                 continue;
 
-            var entity = entry.ToEntityEntry().Entity;
             var descriptor = modelDescriptor.FindEntity(entry.EntityType);
-            var recordId = descriptor.CreateRecordIdFromEntity(entity, entry);
-
-            if (entry.EntityState == EntityState.Deleted)
+            var recordId = descriptor.CreateRecordIdFromEntity(entry.ToEntityEntry().Entity, entry);
+            var length = JsonColdStoreNameEncoder.GetRecordFileNameLength(recordId);
+            if (length > JsonColdStoreNameEncoder.MaxFileNameLength)
             {
-                operations.Add(new JsonColdStoreTransactionalDelete(descriptor, recordId));
-                continue;
+                throw new DbUpdateException(
+                    $"The key of the JSONColdStore entity '{descriptor.EntityName}' is too long: the record's file name would "
+                    + $"have {length} characters, and at most {JsonColdStoreNameEncoder.MaxFileNameLength} are possible. "
+                    + "Nothing was saved.",
+                    [entry]);
             }
+        }
+    }
 
-            var payload = JsonSerializer.SerializeToUtf8Bytes(
-                descriptor.CreateRecordPayload(entity, entry),
-                EntityWriteJsonOptions);
-            var indexValues = descriptor.Indexes
-                .Select(index => new JsonColdStoreTransactionalIndexValue(
-                    index,
-                    index.CreateIndexKeyFromEntity(entity, entry),
-                    index.Properties.Select(property => property.GetValue(entity, entry)).ToArray()))
-                .ToArray();
+    // Stages the removal of the owned records of every owner this save removes or inserts, except those
+    // the save removes itself. Done before anything else is staged, so that an insert may take their place.
+    private static async Task RemoveOwnedRecordsAsync(
+        IEnumerable<IUpdateEntry> entries,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        JsonColdStoreEntityRecordStore entityStore,
+        JsonColdStorePendingChanges pendingChanges,
+        CancellationToken cancellationToken)
+    {
+        var owners = new Dictionary<JsonColdStoreEntityDescriptor, List<object?[]>>();
+        foreach (var entry in entries)
+        {
+            var descriptor = modelDescriptor.FindEntity(entry.EntityType);
+            if (!JsonColdStoreOwnedCleanup.NeedsCleanup(descriptor, entry))
+                continue;
 
-            operations.Add(new JsonColdStoreTransactionalWrite(
-                descriptor,
-                recordId,
-                payload,
-                indexValues,
-                IsInsert: entry.EntityState == EntityState.Added));
+            if (!owners.TryGetValue(descriptor, out var keys))
+                owners[descriptor] = keys = [];
+            keys.Add(descriptor.Key.GetKeyValues(entry.ToEntityEntry().Entity, entry));
         }
 
-        return new JsonColdStoreTransactionalSaveBatch(model, modelDescriptor, operations);
+        foreach (var (descriptor, keys) in owners)
+        {
+            var records = await JsonColdStoreOwnedCleanup.FindManyAsync(
+                entityStore, modelDescriptor, descriptor, keys, cancellationToken);
+            foreach (var record in records)
+            {
+                if (!pendingChanges.DeletedRecordIdsByEntity.TryGetValue(record.Descriptor.EntityName, out var deleted))
+                {
+                    deleted = new HashSet<string>(StringComparer.Ordinal);
+                    pendingChanges.DeletedRecordIdsByEntity[record.Descriptor.EntityName] = deleted;
+                }
+
+                if (!deleted.Add(record.RecordId))
+                    continue;
+
+                await entityStore.DeleteEntityAsync(record.Instance, record.Descriptor, cancellationToken);
+            }
+        }
     }
+
+    // An owned object replaced by another with the same key is an Added entry that shares its identity with
+    // the Deleted one, which EF does not hand to the provider: it is an update of the stored record.
+    internal static bool IsInsert(IUpdateEntry entry) =>
+        entry.EntityState == EntityState.Added && entry.SharedIdentityEntry is null;
 
     private static JsonColdStorePendingChanges CreatePendingChanges(
         IEnumerable<IUpdateEntry> entries,
@@ -236,17 +329,18 @@ internal sealed class JsonColdStoreDatabase : IDatabase
     {
         foreach (var write in pendingChanges.Writes)
         {
-            if (write.Entry.EntityState != EntityState.Added)
+            if (!IsInsert(write.Entry))
                 continue;
 
-            if (pendingChanges.DeletedRecordIdsByEntity.TryGetValue(write.Descriptor.EntityName, out var deleted)
-                && deleted.Contains(write.RecordId))
+            // The keys of all types of a hierarchy are one key space.
+            foreach (var type in entityStore.TypesHoldingRecord(write.Descriptor, write.RecordId))
             {
-                continue;
+                if (!pendingChanges.DeletedRecordIdsByEntity.TryGetValue(type.EntityName, out var deleted)
+                    || !deleted.Contains(write.RecordId))
+                {
+                    throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, write.Entry);
+                }
             }
-
-            if (entityStore.RecordExists(write.Descriptor, write.RecordId))
-                throw JsonColdStoreEntityRecordStore.DuplicateKey(write.Descriptor, write.Entry);
         }
     }
 
@@ -267,7 +361,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                 var indexKey = index.CreateIndexKeyFromEntity(write.Entity, write.Entry);
                 var pendingKey = string.Join(
                     '\u001F',
-                    write.Descriptor.EntityName,
+                    index.DeclaringEntityName,
                     index.StorageName,
                     indexKey);
 
@@ -300,7 +394,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
 
     private sealed record JsonColdStorePendingChanges(
         IReadOnlyList<JsonColdStorePendingWrite> Writes,
-        IReadOnlyDictionary<string, HashSet<string>> DeletedRecordIdsByEntity);
+        Dictionary<string, HashSet<string>> DeletedRecordIdsByEntity);
 
     private sealed record JsonColdStorePendingWrite(
         object Entity,

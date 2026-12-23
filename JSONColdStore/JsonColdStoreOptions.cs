@@ -29,7 +29,11 @@ public sealed record JsonColdStoreOptions
     /// <summary>Retry behavior for transient atomic write failures.</summary>
     public JsonColdStoreRetryOptions FlushRetry { get; init; } = JsonColdStoreRetryOptions.DefaultFlushRetry;
 
-    /// <summary>Retry behavior for replaying pending transaction manifests.</summary>
+    /// <summary>
+    /// Retry behavior for the steps after a save counted (its files are put in place), and for replaying pending saves.
+    /// The default waits about 2 seconds. If a file stays blocked, <c>SaveChanges</c> still returns, a warning is logged,
+    /// and the next access to the store finishes the save, or throws and says why.
+    /// </summary>
     public JsonColdStoreRetryOptions TransactionReplay { get; init; } = JsonColdStoreRetryOptions.DefaultTransactionReplay;
 
     /// <summary>Retry behavior for transient storage read failures.</summary>
@@ -66,7 +70,10 @@ public sealed record JsonColdStoreEncryptionOptions
     /// <summary>Optional key identifier recorded in encrypted envelopes.</summary>
     public string? KeyId { get; init; }
 
-    /// <summary>Whether an existing plaintext store should be rejected.</summary>
+    /// <summary>
+    /// Whether an existing plaintext store should be rejected. To use it with a plain store, open the store once
+    /// with the key and without this, which encrypts it, then set it.
+    /// </summary>
     public bool RequireEncryptedStore { get; init; }
 }
 
@@ -90,11 +97,14 @@ public sealed record JsonColdStoreRetryOptions
         BaseDelay = TimeSpan.FromMilliseconds(200),
     };
 
-    /// <summary>Default retry policy for transaction replay attempts.</summary>
+    /// <summary>
+    /// Default retry policy for the steps after a save counted: 40 retries 50 ms apart, about 2 seconds.
+    /// If a file is still blocked after that, the save stays counted and is finished by the next access to the store.
+    /// </summary>
     public static JsonColdStoreRetryOptions DefaultTransactionReplay { get; } = new()
     {
-        MaxRetries = 3,
-        BaseDelay = TimeSpan.Zero,
+        MaxRetries = 40,
+        BaseDelay = TimeSpan.FromMilliseconds(50),
     };
 
     /// <summary>Default retry policy for transient storage read failures.</summary>
@@ -130,8 +140,13 @@ public sealed record JsonColdStoreIntegrityOptions
 /// <summary>Retention behavior for quarantined corrupt files.</summary>
 public sealed record JsonColdStoreQuarantineOptions
 {
-    /// <summary>How long quarantined files should be retained.</summary>
-    public TimeSpan Retention { get; init; } = TimeSpan.FromDays(30);
+    /// <summary>
+    /// How long damaged record files that a repair moved to <c>_quarantine/records</c> (and those that 0.2.0 moved there) are kept
+    /// before they are deleted. The default is <see cref="Timeout.InfiniteTimeSpan"/>: the library never deletes by itself.
+    /// Files in <c>_quarantine/kept</c> (broken plain JSON, names that are not record names, records whose keyed checksum does
+    /// not match) are never deleted by the library.
+    /// </summary>
+    public TimeSpan Retention { get; init; } = Timeout.InfiniteTimeSpan;
 }
 
 /// <summary>Cold index maintenance behavior.</summary>

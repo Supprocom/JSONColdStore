@@ -78,12 +78,12 @@ public sealed class JsonColdStoreDatabaseSessionTests
     public async Task OpenAsyncDeletesOrphanedAtomicTempFilesAfterWriterLock()
     {
         var root = NewTempDirectory();
-        var outsideTemp = Path.Combine(Path.GetDirectoryName(root)!, "outside.jcs.tmp-orphan");
-        var rootTemp = Path.Combine(root, "_store.json.tmp-orphan");
+        var outsideTemp = Path.Combine(Path.GetDirectoryName(root)!, "outside.jcs.tmp-0123456789abcdef0123456789abcdef");
+        var rootTemp = Path.Combine(root, "_store.json.tmp-0123456789abcdef0123456789abcdef");
         var entityDirectory = Path.Combine(root, "entities", "Entity", "records");
-        var nestedTemp = Path.Combine(entityDirectory, "1.jcs.tmp-orphan");
+        var nestedTemp = Path.Combine(entityDirectory, "1.jcs.tmp-0123456789abcdef0123456789abcdef");
         var snapshotDirectory = Path.Combine(root, "_snapshots", "snapshot-1");
-        var snapshotTemp = Path.Combine(snapshotDirectory, "kept.jcs.tmp-orphan");
+        var snapshotTemp = Path.Combine(snapshotDirectory, "kept.jcs.tmp-0123456789abcdef0123456789abcdef");
         Directory.CreateDirectory(entityDirectory);
         Directory.CreateDirectory(snapshotDirectory);
         await File.WriteAllTextAsync(rootTemp, "root temp");
@@ -115,7 +115,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
     public async Task OpenAsyncWithoutWriterLockDoesNotDeleteOrphanedAtomicTempFiles()
     {
         var root = NewTempDirectory();
-        var rootTemp = Path.Combine(root, "_store.json.tmp-orphan");
+        var rootTemp = Path.Combine(root, "_store.json.tmp-0123456789abcdef0123456789abcdef");
         await File.WriteAllTextAsync(rootTemp, "root temp");
         var options = new JsonColdStoreOptionsBuilder(root)
             .UseFsyncOnWrite(false)
@@ -241,7 +241,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
     }
 
     [Fact]
-    public async Task OpenAsyncFullHydrationQuarantinesChecksumCorruptRecord()
+    public async Task OpenAsyncFullHydrationRejectsChecksumCorruptRecordAndMovesNothing()
     {
         var root = NewTempDirectory();
         var writeOptions = new JsonColdStoreOptionsBuilder(root)
@@ -262,8 +262,8 @@ public sealed class JsonColdStoreDatabaseSessionTests
         await Assert.ThrowsAsync<InvalidDataException>(
             () => JsonColdStoreDatabaseSession.OpenAsync(readOptions));
 
-        Assert.False(store.RecordExists("Entity", "1"));
-        Assert.Single(Directory.GetFiles(Path.Combine(root, "_quarantine", "records"), "*.jcs"));
+        Assert.True(store.RecordExists("Entity", "1"));
+        Assert.False(Directory.Exists(Path.Combine(root, "_quarantine")));
     }
 
     [Fact]
@@ -295,7 +295,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
     }
 
     [Fact]
-    public async Task OpenAsyncUsesPlaintextRecordWritesWhenExistingStorePolicyIsPlaintext()
+    public async Task OpenAsyncWithAKeyEncryptsAnExistingPlaintextStoreAndWritesEncryptedRecords()
     {
         var root = NewTempDirectory();
         var plainOptions = new JsonColdStoreOptionsBuilder(root)
@@ -312,25 +312,27 @@ public sealed class JsonColdStoreDatabaseSessionTests
 
         await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(encryptedOptions))
         {
-            Assert.False(session.Metadata.Policy.EncryptionEnabled);
+            Assert.True(session.Metadata.Policy.EncryptionEnabled);
+            Assert.False(session.Metadata.EncryptionPending);
             await session.Records.WriteRecordAsync(
                 "Entity",
                 "1",
-                """{"value":"policy-plain"}"""u8.ToArray());
+                """{"value":"policy-encrypted"}"""u8.ToArray());
         }
 
         var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
             root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1", envelope: false)]);
-        var recordText = Encoding.UTF8.GetString(await File.ReadAllBytesAsync(recordPath));
+            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1", envelope: true)]);
+        var recordBytes = await File.ReadAllBytesAsync(recordPath);
         await using var readSession = await JsonColdStoreDatabaseSession.OpenAsync(
-            plainOptions,
+            encryptedOptions,
             acquireWriterLock: false);
         var read = await readSession.Records.ReadRecordAsync("Entity", "1");
 
-        Assert.Contains("policy-plain", recordText);
+        Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(recordBytes));
+        Assert.DoesNotContain("policy-encrypted", Encoding.UTF8.GetString(recordBytes));
         using var document = System.Text.Json.JsonDocument.Parse(read);
-        Assert.Equal("policy-plain", document.RootElement.GetProperty("value").GetString());
+        Assert.Equal("policy-encrypted", document.RootElement.GetProperty("value").GetString());
     }
 
     [Fact]

@@ -124,7 +124,10 @@ public sealed class JsonColdStoreModelChangeTests
         using (var context = Open<IndexedContext>(root))
         {
             Assert.Single(context.Widgets.Where(w => w.Name == "a").ToList());
-            Assert.Single(context.Widgets.ToList());
+
+            // No filter uses an index, so this needs an explicit scan whether or not an index is built yet.
+            var exception = Assert.Throws<NotSupportedException>(() => context.Widgets.ToList());
+            Assert.Contains("full scan", exception.Message);
         }
 
         Assert.Equal(before, Snapshot(root));
@@ -181,7 +184,7 @@ public sealed class JsonColdStoreModelChangeTests
     private static string EntityDirectory(string root)
     {
         using var context = Open<BaseContext>(NewDirectory());
-        var name = JsonColdStoreModelDescriptor.Create(context.Model).FindEntity(typeof(Widget)).EntityName;
+        var name = JsonColdStoreModelDescriptor.Create(context).FindEntity(typeof(Widget)).EntityName;
         return Path.Combine(root, "entities", JsonColdStoreNameEncoder.EncodePathSegment(name));
     }
 
