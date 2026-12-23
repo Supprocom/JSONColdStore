@@ -256,13 +256,25 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
         Assert.Empty(await context.Set<Pair>().Where(pair => pair.B == "z" && pair.A == 1).ToListAsync());
     }
 
-    // Meant: a reader does not build indexes, so until a save has built it the records answer.
+    // A reader does not build indexes: until EnsureCreated or a save has built it, a filter on it would read
+    // every record.
     [Fact]
-    public async Task ANewIndexIsAnsweredFromTheRecordsBeforeTheFirstSave()
+    public async Task ANewIndexNeedsAnAllowedScanUntilItIsBuilt()
     {
         await Save<PlainModel>(new Item { Id = 1, Name = "a" });
-        await using var context = Open<UniqueModel>(JsonColdStoreScanPolicy.FailUnlessExplicit);
-        Assert.Single(await context.Set<Item>().Where(item => item.Name == "a").ToListAsync());
+        await using (var context = Open<UniqueModel>(JsonColdStoreScanPolicy.FailUnlessExplicit))
+        {
+            var error = await Assert.ThrowsAsync<NotSupportedException>(
+                () => context.Set<Item>().Where(item => item.Name == "a").ToListAsync());
+            Assert.Contains("isn't built yet", error.Message);
+        }
+
+        await using (var allowed = Open<UniqueModel>())
+            Assert.Single(await allowed.Set<Item>().Where(item => item.Name == "a").ToListAsync());
+
+        await using var built = Open<UniqueModel>(JsonColdStoreScanPolicy.FailUnlessExplicit);
+        await built.Database.EnsureCreatedAsync();
+        Assert.Single(await built.Set<Item>().Where(item => item.Name == "a").ToListAsync());
     }
 
     [Fact]
