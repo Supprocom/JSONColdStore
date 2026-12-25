@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -85,13 +86,33 @@ internal sealed class JsonColdStoreEncryptionConversion
         if (options.Encryption is null && options.Integrity.Key is null)
             return;
 
-        var metadata = await new JsonColdStoreCatalog(options)
-            .LoadIfExistsOrCreateTransientAsync(cancellationToken)
-            .ConfigureAwait(false);
+        var storeFile = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName);
+        JsonColdStoreStoreMetadata? metadata = null;
+        // A plain store file whose checksum the configured key doesn't match: the other files say whether the key is
+        // wrong or the store file is damaged.
+        ExceptionDispatchInfo? unreadStoreFile = null;
+        try
+        {
+            metadata = await new JsonColdStoreCatalog(options)
+                .LoadIfExistsOrCreateTransientAsync(cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (InvalidDataException exception) when (options.Encryption is not null
+            && options.Integrity.Key is not null
+            && JsonColdStorePayloadCodec.IsChecksumMismatch(exception, out var keyed)
+            && keyed)
+        {
+            var stored = await JsonColdStoreFileReader.ReadAllBytesAsync(options, storeFile, cancellationToken).ConfigureAwait(false);
+            if (!JsonColdStorePayloadCodec.IsPlainEnvelope(stored))
+                throw;
+
+            unreadStoreFile = ExceptionDispatchInfo.Capture(exception);
+        }
+
         // A store already bound has its key compared through the store file, unless the integrity key is being added.
         // Without a store file the key is compared with the files, also when they are bound.
-        if (JsonColdStoreCatalog.StoreFileExists(
-                JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName))
+        if (metadata is not null
+            && JsonColdStoreCatalog.StoreFileExists(storeFile)
             && metadata.FileFormat >= JsonColdStoreFileBinding.BoundFormat
             && (options.Integrity.Key is null || metadata.KeyedChecksums)
             && (options.Encryption is null || metadata.Policy.EncryptionEnabled))
@@ -140,7 +161,10 @@ internal sealed class JsonColdStoreEncryptionConversion
                 continue;
 
             if (matches)
+            {
+                unreadStoreFile?.Throw();
                 return;
+            }
 
             mismatch = true;
         }

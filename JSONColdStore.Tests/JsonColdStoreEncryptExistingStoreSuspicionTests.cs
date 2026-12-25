@@ -414,6 +414,28 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         Assert.Equal(13, (await reader.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
     }
 
+    // The records match the key, so the store file is what is wrong.
+    [Fact]
+    public async Task ADamagedStoreFileWithTheRightIntegrityKeyIsReportedAsDamagedAndNothingIsChanged()
+    {
+        var right = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var directory = await BuildKeyedStoreAsync(right);
+        var storeFile = Path.Combine(directory, "_store.json");
+        var bytes = await File.ReadAllBytesAsync(storeFile);
+        bytes[^1] ^= 1;
+        await File.WriteAllBytesAsync(storeFile, bytes);
+        using var key = T.NewKey();
+        var before = FolderBytes(directory);
+
+        await using (var context = new T.StoreContext(directory, Keyed(right, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            await Assert.ThrowsAsync<InvalidDataException>(() => context.SaveChangesAsync());
+        }
+
+        Assert.Equal(before, FolderBytes(directory));
+    }
+
     private const string MissingIntegrityKeyMessage =
         "This store was written with an integrity key, and none is configured. Nothing was changed. "
         + "Configure the store's integrity key, then add the encryption key.";
