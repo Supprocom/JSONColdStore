@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -68,13 +69,26 @@ internal sealed class JsonColdStoreEncryptionConversion
         if (options.Encryption is null && options.Integrity.Key is null)
             return;
 
-        var metadata = await new JsonColdStoreCatalog(options)
-            .LoadIfExistsOrCreateTransientAsync(cancellationToken)
-            .ConfigureAwait(false);
+        // A store file whose keyed checksum doesn't match is damaged or the key is wrong: the other files tell which.
+        JsonColdStoreStoreMetadata? metadata = null;
+        ExceptionDispatchInfo? damagedStoreFile = null;
+        try
+        {
+            metadata = await new JsonColdStoreCatalog(options)
+                .LoadIfExistsOrCreateTransientAsync(cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (InvalidDataException exception)
+            when (options.Integrity.Key is not null && JsonColdStorePayloadCodec.IsKeyedMismatch(exception))
+        {
+            damagedStoreFile = ExceptionDispatchInfo.Capture(exception);
+        }
+
         // A bound store file has compared the key already, unless the integrity key is being added. Without a store
         // file the other files are compared, so a wrong key doesn't write a new one.
         var storeFile = Path.Combine(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName);
-        if (JsonColdStoreCatalog.StoreFileExists(storeFile)
+        if (metadata is not null
+            && JsonColdStoreCatalog.StoreFileExists(storeFile)
             && metadata.FileFormat >= JsonColdStoreFileBinding.BoundFormat
             && (options.Integrity.Key is null || metadata.KeyedChecksums)
             && (options.Encryption is null || metadata.Policy.EncryptionEnabled))
@@ -116,7 +130,10 @@ internal sealed class JsonColdStoreEncryptionConversion
                 continue;
 
             if (matches)
+            {
+                damagedStoreFile?.Throw();
                 return;
+            }
 
             mismatch = true;
         }
@@ -127,6 +144,8 @@ internal sealed class JsonColdStoreEncryptionConversion
                 "The integrity key doesn't match the one this store was written with. Nothing was changed. "
                 + "Use the store's own integrity key, then add the encryption key.");
         }
+
+        damagedStoreFile?.Throw();
     }
 
     private static IEnumerable<string> EnumerateCheckedFiles(string root)

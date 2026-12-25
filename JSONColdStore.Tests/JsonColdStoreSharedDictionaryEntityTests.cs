@@ -29,7 +29,7 @@ public sealed class JsonColdStoreSharedDictionaryEntityTests
         protected override void OnModelCreating(ModelBuilder modelBuilder) =>
             modelBuilder.SharedTypeEntity<Dictionary<string, object>>("Bag", entity =>
             {
-                entity.IndexerProperty<int>("Id");
+                entity.IndexerProperty<int>("Id").ValueGeneratedNever();
                 entity.IndexerProperty<string>("Name");
                 entity.HasKey("Id");
             });

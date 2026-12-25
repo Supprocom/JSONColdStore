@@ -3436,6 +3436,7 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
                 storeOptions,
                 conversionSettings: new() { AfterStep = _ => throw new OperationCanceledException() });
         });
+        Assert.True((await new JsonColdStoreCatalog(storeOptions).LoadIfExistsOrCreateTransientAsync()).EncryptionPending);
         var plainIndexFiles = Directory
             .GetFiles(Path.GetDirectoryName(IndexPath(directory, nameof(WritableEntity.Value)))!, "*.json")
             .Length;
@@ -3450,7 +3451,6 @@ public sealed class JsonColdStoreDbContextOptionsBuilderExtensionsTests
         Assert.True(diagnostics.StoreMetadataReadable);
         Assert.True(diagnostics.StoreMetadataProtected);
         Assert.True(diagnostics.EncryptionEnabled);
-        Assert.True(diagnostics.EncryptionPending);
         Assert.InRange(plainIndexFiles, 1, 2);
         // _model.json and the indexes
         Assert.Equal(1 + plainIndexFiles, diagnostics.PlaintextProtectedDocumentCount);

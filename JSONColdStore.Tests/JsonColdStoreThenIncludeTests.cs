@@ -40,6 +40,11 @@ public sealed class JsonColdStoreThenIncludeTests
 
         protected override void OnModelCreating(ModelBuilder model)
         {
+            // This version has no generator for int keys; the test sets them itself.
+            model.Entity<Blog>().Property(e => e.Id).ValueGeneratedNever();
+            model.Entity<Post>().Property(e => e.Id).ValueGeneratedNever();
+            model.Entity<Comment>().Property(e => e.Id).ValueGeneratedNever();
+            model.Entity<Like>().Property(e => e.Id).ValueGeneratedNever();
             model.Entity<Blog>().HasMany(e => e.Posts).WithOne().HasForeignKey(e => e.BlogId);
             model.Entity<Post>().HasMany(e => e.Comments).WithOne().HasForeignKey(e => e.PostId);
             model.Entity<Post>().HasMany(e => e.Likes).WithOne().HasForeignKey(e => e.PostId);

@@ -137,6 +137,22 @@ public sealed class JsonColdStoreAddedKeyTests
     }
 
     [Fact]
+    public async Task ADamagedStoreFileIsReportedAsDamageUnderTheRightIntegrityKey()
+    {
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: true);
+        await BuildPlainStoreAsync(store);
+        var storeFile = Path.Combine(store.Directory, "_store.json");
+        var bytes = await File.ReadAllBytesAsync(storeFile);
+        bytes[^1] ^= 1;
+        await File.WriteAllBytesAsync(storeFile, bytes);
+        var before = ReadAllFiles(store);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => AddAsync(store, withKey: true, 4));
+
+        Assert.Equal(before, ReadAllFiles(store));
+    }
+
+    [Fact]
     public async Task AStoreWithKeyedChecksumsIsNotEncryptedWithoutItsIntegrityKey()
     {
         var store = NewStore(JsonColdStoreCompression.None, integrityKey: true);
@@ -311,7 +327,19 @@ public sealed class JsonColdStoreAddedKeyTests
         {
         }
 
-        Assert.Equal(records, Directory.GetFiles(Path.Combine(store.Directory, "entities"), "*.jcs", SearchOption.AllDirectories).Order());
+        var after = Directory.GetFiles(Path.Combine(store.Directory, "entities"), "*.jcs", SearchOption.AllDirectories)
+            .Order()
+            .ToArray();
+        // Finishing a pending conversion gives the record files their sealed names.
+        if (conversionPending)
+        {
+            Assert.Equal(records.Length, after.Length);
+            Assert.Empty(after.Intersect(records));
+        }
+        else
+        {
+            Assert.Equal(records, after);
+        }
         // A pending conversion rewrites the records, so then their content is compared, not their bytes.
         if (conversionPending)
             Assert.Equal(["MARKER-1", "MARKER-2"], await ReadNamesAsync(store, withKey: true));
@@ -520,7 +548,8 @@ public sealed class JsonColdStoreAddedKeyTests
             {
                 var bytes = File.ReadAllBytes(path);
                 if (JsonColdStorePayloadCodec.IsEnvelope(bytes) && !JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
-                    bytes = JsonColdStorePayloadCodec.Decode(bytes, plainOptions);
+                    bytes = JsonColdStorePayloadCodec.Decode(
+                        bytes, plainOptions, JsonColdStoreFilePath.In(store.Directory, path));
                 return Encoding.UTF8.GetString(bytes).Contains(Marker, StringComparison.Ordinal);
             })
             .Select(path => Path.GetRelativePath(store.Directory, path))
