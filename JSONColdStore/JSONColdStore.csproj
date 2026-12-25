@@ -23,6 +23,7 @@ New: keys that have the same text or are too long for a file name are stored.
 Changed: a query that would read every record of a type needs the scan to be allowed, also when an Include, an owned collection, a query filter or an index that isn't built yet leads to it. Declare the index the error names, query by primary key, or set UseFullScanPolicy.
 Changed: Update and Remove of a record that is not stored throw DbUpdateConcurrencyException.
 Changed: a save stops for a null in a required property and for a value that would not come back from its record.
+Changed: in an encrypted store, a query without OrderBy no longer returns records in the order of their keys.
 Changed: the value of a removed or renamed property stays in the record's file until the record is removed.
 Fixed: changes inside own classes were not saved, and their members without a public setter came back empty.
 Fixed: of two ThenIncludes under the same navigation, only the last one's records were loaded.
