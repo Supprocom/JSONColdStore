@@ -5,12 +5,14 @@ using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 
+using static JSONColdStore.Tests.JsonColdStoreAddedKeyTests;
+
 namespace JSONColdStore.Tests;
 
 /// <summary>A key added to a store that was written without one encrypts the whole store at the first write.</summary>
 public sealed class JsonColdStoreAddedKeyTests
 {
-    private const string Marker = "MARKER";
+    internal const string Marker = "MARKER";
 
     [Theory]
     [InlineData(JsonColdStoreCompression.None, false)]
@@ -55,48 +57,6 @@ public sealed class JsonColdStoreAddedKeyTests
         Assert.Equal(
             ["Other", "_snapshots/one/Other"],
             (await context.Database.GetJsonColdStoreDiagnosticsAsync()).NotEncryptedFolders);
-    }
-
-    [Fact]
-    public async Task AConversionStoppedAfterAnyStepIsFinishedByTheNextWrite()
-    {
-        var steps = 0;
-        for (var stopAt = 1; ; stopAt++)
-        {
-            var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
-            await BuildPlainStoreAsync(store);
-            var seen = 0;
-            var settings = new JsonColdStoreEncryptionConversionSettings
-            {
-                AfterStep = _ =>
-                {
-                    if (++seen == stopAt)
-                        throw new OperationCanceledException("stop");
-                },
-            };
-
-            try
-            {
-                await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
-                    store.Options(withKey: true),
-                    legacyFolders: [nameof(Person)],
-                    conversionSettings: settings);
-                if (seen < stopAt)
-                    break;
-            }
-            catch (OperationCanceledException)
-            {
-            }
-
-            steps++;
-            // Half done, the store is still a valid store.
-            Assert.Equal(["MARKER-1", "MARKER-2", "MARKER-3"], await ReadNamesAsync(store, withKey: true));
-            await AddAsync(store, withKey: true, 4);
-            Assert.Empty(FilesHoldingTheMarker(store));
-            Assert.Equal(["MARKER-1", "MARKER-2", "MARKER-3", "MARKER-4"], await ReadNamesAsync(store, withKey: true));
-        }
-
-        Assert.True(steps > 10, $"only {steps} points to stop at");
     }
 
     [Fact]
@@ -233,35 +193,6 @@ public sealed class JsonColdStoreAddedKeyTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => withoutKey);
         Assert.Equal(["MARKER-1", "MARKER-2", "MARKER-3", "MARKER-4"], await ReadNamesAsync(store, withKey: true));
         Assert.Empty(FilesHoldingTheMarker(store));
-    }
-
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task ParallelWritersGetNoError(bool withKey, bool keyIsNew)
-    {
-        // On Windows a second writer is refused at once, as before.
-        if (OperatingSystem.IsWindows())
-            return;
-
-        const int writers = 8;
-        const int saves = 200;
-        // Eight writers take turns 1600 times; a loaded machine needs longer for that than a writer waits by default.
-        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false) with { LockWait = TimeSpan.FromHours(1) };
-        await AddAsync(store, withKey && !keyIsNew, 1);
-
-        await Task.WhenAll(Enumerable.Range(1, writers).Select(writer => Task.Run(async () =>
-        {
-            for (var save = 0; save < saves; save++)
-                await AddAsync(store, withKey, (writer * 1000) + save);
-        })));
-
-        await using var context = store.Context(withKey);
-        var people = await context.Database.ScanJsonColdStoreAsync<Person>();
-        Assert.Equal(1 + (writers * saves), people.Count);
-        if (withKey)
-            Assert.Empty(FilesHoldingTheMarker(store));
     }
 
     [Fact]
@@ -404,49 +335,6 @@ public sealed class JsonColdStoreAddedKeyTests
         Assert.False(File.Exists(Path.Combine(store.Directory, "_store.json")));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AnInterruptedConversionIsFinishedWithAndWithoutRequireEncryptedStore(bool requireEncryptedStore)
-    {
-        var steps = 0;
-        for (var stopAt = 1; ; stopAt++)
-        {
-            var store = NewStore(JsonColdStoreCompression.None, integrityKey: false);
-            await BuildPlainStoreAsync(store);
-            var seen = 0;
-            var settings = new JsonColdStoreEncryptionConversionSettings
-            {
-                AfterStep = _ =>
-                {
-                    if (++seen == stopAt)
-                        throw new OperationCanceledException("stop");
-                },
-            };
-
-            try
-            {
-                await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
-                    store.Options(withKey: true),
-                    legacyFolders: [nameof(Person)],
-                    conversionSettings: settings);
-                if (seen < stopAt)
-                    break;
-            }
-            catch (OperationCanceledException)
-            {
-            }
-
-            steps++;
-            var finishing = store with { RequireEncryptedStore = requireEncryptedStore };
-            await AddAsync(finishing, withKey: true, 4);
-            Assert.Empty(FilesHoldingTheMarker(finishing));
-            Assert.Equal(["MARKER-1", "MARKER-2", "MARKER-3", "MARKER-4"], await ReadNamesAsync(finishing, withKey: true));
-        }
-
-        Assert.True(steps > 10, $"only {steps} points to stop at");
-    }
-
     /// <summary>Copies the record of person 1 from a plain store, the source, into the store.</summary>
     private static async Task<(Store Source, string Added)> AddPlainRecordAsync(Store store)
     {
@@ -500,7 +388,7 @@ public sealed class JsonColdStoreAddedKeyTests
         Assert.Equal(4, ids.Count);
     }
 
-    private static async Task BuildPlainStoreAsync(Store store)
+    internal static async Task BuildPlainStoreAsync(Store store)
     {
         await AddAsync(store, withKey: false, 1, 2, 3);
         await using (var context = store.Context(withKey: false))
@@ -515,6 +403,63 @@ public sealed class JsonColdStoreAddedKeyTests
         File.AppendAllText(Path.Combine(store.Directory, "_events", "20991231.jsonl"), "MARKER-torn-line\n");
     }
 
+    // A plain store built once, with the steps of its conversion as one run without a stop shows them.
+    private static readonly Lazy<Task<(Store Built, string[] Steps)>> Plain = new(async () =>
+    {
+        var built = NewStore(JsonColdStoreCompression.None, integrityKey: false);
+        await BuildPlainStoreAsync(built);
+        var steps = await ConvertAsync(Copy(built), stopAt: 0);
+        return (built, steps);
+    });
+
+    private static Store Copy(Store built)
+    {
+        var copy = NewStore(built.Compression, integrityKey: false) with { Integrity = built.Integrity };
+        JsonColdStoreStoreCopies.Copy(built.Directory, copy.Directory);
+        return copy;
+    }
+
+    // Converts the store, stopped after the given step (0: not stopped); the steps it took.
+    private static async Task<string[]> ConvertAsync(Store store, int stopAt)
+    {
+        var steps = new List<string>();
+        var settings = new JsonColdStoreEncryptionConversionSettings
+        {
+            AfterStep = step =>
+            {
+                steps.Add(step);
+                if (steps.Count == stopAt)
+                    throw new OperationCanceledException("stop");
+            },
+        };
+
+        try
+        {
+            await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
+                store.Options(withKey: true),
+                legacyFolders: [nameof(Person)],
+                conversionSettings: settings);
+        }
+        catch (OperationCanceledException) when (stopAt > 0)
+        {
+        }
+
+        return [.. steps];
+    }
+
+    // Every step of the conversion, the last one too, is a point to stop at.
+    internal static async Task AtEveryStoppingPointAsync(Func<Store, Task> afterStop)
+    {
+        var (built, steps) = await Plain.Value;
+        Assert.True(steps.Length > 10, $"only {steps.Length} points to stop at");
+        await JsonColdStoreStoreCopies.AtPointsAsync(1, steps.Length, async stopAt =>
+        {
+            var store = Copy(built);
+            Assert.Equal(steps.Take(stopAt), await ConvertAsync(store, stopAt));
+            await afterStop(store);
+        });
+    }
+
     private static void Write(Store store, string relativePath, string text)
     {
         var path = Path.Combine(store.Directory, relativePath);
@@ -522,7 +467,7 @@ public sealed class JsonColdStoreAddedKeyTests
         File.WriteAllText(path, text);
     }
 
-    private static async Task AddAsync(Store store, bool withKey, params int[] ids)
+    internal static async Task AddAsync(Store store, bool withKey, params int[] ids)
     {
         await using var context = store.Context(withKey);
         foreach (var id in ids)
@@ -530,7 +475,7 @@ public sealed class JsonColdStoreAddedKeyTests
         await context.SaveChangesAsync();
     }
 
-    private static async Task<string[]> ReadNamesAsync(Store store, bool withKey)
+    internal static async Task<string[]> ReadNamesAsync(Store store, bool withKey)
     {
         await using var context = store.Context(withKey);
         var people = await context.Database.ScanJsonColdStoreAsync<Person>();
@@ -539,7 +484,7 @@ public sealed class JsonColdStoreAddedKeyTests
     }
 
     /// <summary>Files whose bytes hold the marker, plain or in an envelope that needs no key to open.</summary>
-    private static string[] FilesHoldingTheMarker(Store store)
+    internal static string[] FilesHoldingTheMarker(Store store)
     {
         var plainOptions = new JsonColdStoreOptionsBuilder(store.Directory).Build();
         plainOptions = plainOptions with { Integrity = plainOptions.Integrity with { VerifyOnRead = false } };
@@ -562,7 +507,7 @@ public sealed class JsonColdStoreAddedKeyTests
             .Select(path => Path.GetRelativePath(store.Directory, path) + ":" + Convert.ToBase64String(File.ReadAllBytes(path)))
             .ToArray();
 
-    private static Store NewStore(JsonColdStoreCompression compression, bool integrityKey)
+    internal static Store NewStore(JsonColdStoreCompression compression, bool integrityKey)
     {
         var directory = Path.Combine(Path.GetTempPath(), "jsoncoldstore-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -572,7 +517,7 @@ public sealed class JsonColdStoreAddedKeyTests
             integrityKey ? JsonColdStoreIntegrityKey.FromBytes(Enumerable.Repeat((byte)7, 32).ToArray()) : null);
     }
 
-    private sealed record Store(string Directory, JsonColdStoreCompression Compression, JsonColdStoreIntegrityKey? Integrity)
+    internal sealed record Store(string Directory, JsonColdStoreCompression Compression, JsonColdStoreIntegrityKey? Integrity)
     {
         public bool RequireEncryptedStore { get; init; }
 
@@ -616,7 +561,7 @@ public sealed class JsonColdStoreAddedKeyTests
         }
     }
 
-    private sealed class PeopleContext(DbContextOptions<PeopleContext> options) : DbContext(options)
+    internal sealed class PeopleContext(DbContextOptions<PeopleContext> options) : DbContext(options)
     {
         public DbSet<Person> People => Set<Person>();
 
@@ -627,10 +572,71 @@ public sealed class JsonColdStoreAddedKeyTests
         }
     }
 
-    private sealed class Person
+    internal sealed class Person
     {
         public int Id { get; set; }
 
         public string Name { get; set; } = "";
+    }
+}
+
+public sealed class JsonColdStoreAddedKeyStoppedConversionTests
+{
+    [Fact]
+    public async Task AConversionStoppedAfterAnyStepIsFinishedByTheNextWrite() =>
+        await AtEveryStoppingPointAsync(async store =>
+        {
+            // Half done, the store is still a valid store.
+            Assert.Equal(["MARKER-1", "MARKER-2", "MARKER-3"], await ReadNamesAsync(store, withKey: true));
+            await AddAsync(store, withKey: true, 4);
+            Assert.Empty(FilesHoldingTheMarker(store));
+            Assert.Equal(["MARKER-1", "MARKER-2", "MARKER-3", "MARKER-4"], await ReadNamesAsync(store, withKey: true));
+        });
+}
+
+public sealed class JsonColdStoreAddedKeyInterruptedConversionTests
+{
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnInterruptedConversionIsFinishedWithAndWithoutRequireEncryptedStore(bool requireEncryptedStore) =>
+        await AtEveryStoppingPointAsync(async store =>
+        {
+            var finishing = store with { RequireEncryptedStore = requireEncryptedStore };
+            await AddAsync(finishing, withKey: true, 4);
+            Assert.Empty(FilesHoldingTheMarker(finishing));
+            Assert.Equal(["MARKER-1", "MARKER-2", "MARKER-3", "MARKER-4"], await ReadNamesAsync(finishing, withKey: true));
+        });
+}
+
+public sealed class JsonColdStoreAddedKeyParallelWriterTests
+{
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ParallelWritersGetNoError(bool withKey, bool keyIsNew)
+    {
+        // On Windows a second writer is refused at once, as before.
+        if (OperatingSystem.IsWindows())
+            return;
+
+        const int writers = 8;
+        const int saves = 200;
+        // Eight writers take turns 1600 times; a loaded machine needs longer for that than a writer waits by default.
+        var store = NewStore(JsonColdStoreCompression.None, integrityKey: false) with { LockWait = TimeSpan.FromHours(1) };
+        await AddAsync(store, withKey && !keyIsNew, 1);
+
+        await Task.WhenAll(Enumerable.Range(1, writers).Select(writer => Task.Run(async () =>
+        {
+            for (var save = 0; save < saves; save++)
+                await AddAsync(store, withKey, (writer * 1000) + save);
+        })));
+
+        await using var context = store.Context(withKey);
+        var people = await context.Database.ScanJsonColdStoreAsync<Person>();
+        Assert.Equal(1 + (writers * saves), people.Count);
+        if (withKey)
+            Assert.Empty(FilesHoldingTheMarker(store));
     }
 }

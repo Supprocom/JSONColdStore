@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using JSONColdStore.Infrastructure;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
@@ -5,6 +6,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Logging;
 using Keys = JSONColdStore.Tests.JsonColdStoreSavedFilesTests.Keys;
+using static JSONColdStore.Tests.JsonColdStoreKeyedJournalTests;
 
 namespace JSONColdStore.Tests;
 
@@ -15,45 +17,6 @@ namespace JSONColdStore.Tests;
 /// </summary>
 public sealed class JsonColdStoreKeyedJournalTests
 {
-    private const int Records = 200;
-
-    [Theory]
-    [InlineData(Keys.Encryption, false)]
-    [InlineData(Keys.Integrity, false)]
-    [InlineData(Keys.Encryption, true)]
-    [InlineData(Keys.Integrity, true)]
-    public async Task ASaveCancelledOnceItsManifestExistsCommitsAndKeepsTheData(Keys keys, bool inTransaction)
-    {
-        var root = await SeedAsync(keys);
-        var pending = Path.Combine(root, "_transactions", "pending");
-        Directory.CreateDirectory(pending);
-        using var cancellation = new CancellationTokenSource();
-        using var watcher = new FileSystemWatcher(pending, "*.json");
-        watcher.Created += (_, _) => cancellation.Cancel();
-        watcher.Renamed += (_, _) => cancellation.Cancel();
-        watcher.EnableRaisingEvents = true;
-
-        await using (var context = new KeyedContext(root, keys))
-        {
-            context.Items.AddRange(Enumerable.Range(10, Records).Select(id => new Item { Id = id, Name = "n" + id }));
-            if (inTransaction)
-            {
-                await using var transaction = await context.Database.BeginTransactionAsync();
-                await context.SaveChangesAsync();
-                await transaction.CommitAsync(cancellation.Token);
-            }
-            else
-            {
-                Assert.Equal(Records, await context.SaveChangesAsync(cancellation.Token));
-            }
-        }
-
-        Assert.True(cancellation.IsCancellationRequested, "the token was never cancelled, so the test proves nothing");
-        Assert.Empty(PendingManifests(root));
-        await using var verify = new KeyedContext(root, keys);
-        Assert.Equal(Records + 2, await verify.Items.CountAsync());
-    }
-
     [Theory]
     [InlineData(Keys.Encryption)]
     [InlineData(Keys.Integrity)]
@@ -332,7 +295,18 @@ public sealed class JsonColdStoreKeyedJournalTests
         Assert.True(File.Exists(staged));
     }
 
-    private static async Task<string> SeedAsync(Keys keys)
+    // One seeded store for each kind of key, built once; every test gets a copy.
+    private static readonly ConcurrentDictionary<Keys, Lazy<Task<string>>> Seeds = new();
+
+    internal static async Task<string> SeedAsync(Keys keys)
+    {
+        var built = await Seeds.GetOrAdd(keys, kind => new Lazy<Task<string>>(() => BuildSeedAsync(kind))).Value;
+        var root = NewDirectory();
+        JsonColdStoreStoreCopies.Copy(built, root);
+        return root;
+    }
+
+    private static async Task<string> BuildSeedAsync(Keys keys)
     {
         var root = NewDirectory();
         await using var context = new KeyedContext(root, keys);
@@ -366,7 +340,7 @@ public sealed class JsonColdStoreKeyedJournalTests
     private static long Commits(string root) =>
         JsonColdStoreCommitSequence.ReadCount(new JsonColdStoreOptionsBuilder(root).Build());
 
-    private static string[] PendingManifests(string root)
+    internal static string[] PendingManifests(string root)
     {
         var pending = Path.Combine(root, "_transactions", "pending");
         return Directory.Exists(pending) ? Directory.GetFiles(pending, "*.json") : [];
@@ -451,7 +425,7 @@ public sealed class JsonColdStoreKeyedJournalTests
         }
     }
 
-    private sealed class KeyedContext(string directory, Keys keys, Action<EventData>? log = null) : DbContext
+    internal sealed class KeyedContext(string directory, Keys keys, Action<EventData>? log = null) : DbContext
     {
         public DbSet<Item> Items => Set<Item>();
 
@@ -484,17 +458,59 @@ public sealed class JsonColdStoreKeyedJournalTests
         }
     }
 
-    private sealed class Item
+    internal sealed class Item
     {
         public int Id { get; set; }
 
         public string Name { get; set; } = "";
     }
 
-    private sealed class Other
+    internal sealed class Other
     {
         public int Id { get; set; }
 
         public string Text { get; set; } = "";
+    }
+}
+
+public sealed class JsonColdStoreKeyedJournalCancellationTests
+{
+    private const int Records = 200;
+
+    [Theory]
+    [InlineData(Keys.Encryption, false)]
+    [InlineData(Keys.Integrity, false)]
+    [InlineData(Keys.Encryption, true)]
+    [InlineData(Keys.Integrity, true)]
+    public async Task ASaveCancelledOnceItsManifestExistsCommitsAndKeepsTheData(Keys keys, bool inTransaction)
+    {
+        var root = await SeedAsync(keys);
+        var pending = Path.Combine(root, "_transactions", "pending");
+        Directory.CreateDirectory(pending);
+        using var cancellation = new CancellationTokenSource();
+        using var watcher = new FileSystemWatcher(pending, "*.json");
+        watcher.Created += (_, _) => cancellation.Cancel();
+        watcher.Renamed += (_, _) => cancellation.Cancel();
+        watcher.EnableRaisingEvents = true;
+
+        await using (var context = new KeyedContext(root, keys))
+        {
+            context.Items.AddRange(Enumerable.Range(10, Records).Select(id => new Item { Id = id, Name = "n" + id }));
+            if (inTransaction)
+            {
+                await using var transaction = await context.Database.BeginTransactionAsync();
+                await context.SaveChangesAsync();
+                await transaction.CommitAsync(cancellation.Token);
+            }
+            else
+            {
+                Assert.Equal(Records, await context.SaveChangesAsync(cancellation.Token));
+            }
+        }
+
+        Assert.True(cancellation.IsCancellationRequested, "the token was never cancelled, so the test proves nothing");
+        Assert.Empty(PendingManifests(root));
+        await using var verify = new KeyedContext(root, keys);
+        Assert.Equal(Records + 2, await verify.Items.CountAsync());
     }
 }

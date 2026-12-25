@@ -204,29 +204,43 @@ public sealed class JsonColdStoreDatabaseLockTests
         {
             var released = await JsonColdStoreDatabaseLock.AcquireAsync(options);
             var taken = false;
+            // Released once every writer was refused, so each of them is asking while the release runs. The writers
+            // have threads of their own: asking again and again would leave none for the rest of the test.
+            using var refused = new CountdownEvent(4);
             var writers = Enumerable.Range(0, 4)
-                .Select(_ => Task.Run(async () =>
-                {
-                    while (!Volatile.Read(ref taken))
+                .Select(_ => Task.Factory.StartNew(
+                    () =>
                     {
-                        try
+                        var counted = false;
+                        while (!Volatile.Read(ref taken))
                         {
-                            var next = await JsonColdStoreDatabaseLock.AcquireAsync(options);
-                            Volatile.Write(ref taken, true);
-                            return next;
+                            try
+                            {
+                                var next = JsonColdStoreDatabaseLock.AcquireAsync(options).GetAwaiter().GetResult();
+                                Volatile.Write(ref taken, true);
+                                return next;
+                            }
+                            catch (InvalidOperationException)
+                            {
+                                // Held: ask again.
+                                if (!counted)
+                                {
+                                    counted = true;
+                                    refused.Signal();
+                                }
+                            }
                         }
-                        catch (InvalidOperationException)
-                        {
-                            // Held: ask again.
-                        }
-                    }
 
-                    return null;
-                }))
+                        return null;
+                    },
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default))
                 .ToArray();
-            await Task.Delay(1);
+            var everyWriterAsked = refused.Wait(TimeSpan.FromMinutes(1));
             released.Dispose();
             var holders = (await Task.WhenAll(writers)).OfType<JsonColdStoreDatabaseLock>().ToArray();
+            Assert.True(everyWriterAsked, "not every writer asked for the held lock");
             try
             {
                 Assert.Single(holders);

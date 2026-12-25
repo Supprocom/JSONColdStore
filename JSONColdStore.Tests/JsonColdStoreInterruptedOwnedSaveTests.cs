@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using static JSONColdStore.Tests.JsonColdStoreInterruptedOwnedSaveTests;
 
 namespace JSONColdStore.Tests;
 
@@ -15,9 +17,7 @@ public sealed class JsonColdStoreInterruptedOwnedSaveTests
     [InlineData(true)]
     public async Task TheNextWriterFinishesASaveWithAClassOwnedTwice(bool encrypted)
     {
-        var directory = NewDirectory();
-        await Save(directory, encrypted: false, 1);
-        await Stop(directory, 2);
+        var (directory, _) = await StoppedAsync();
         WrapFor(directory, encrypted);
 
         await Save(directory, encrypted, 3);
@@ -35,9 +35,7 @@ public sealed class JsonColdStoreInterruptedOwnedSaveTests
     [InlineData(true)]
     public async Task ASaveWithARecordThatNoLongerFitsItsClassIsSetAsideAndTheStoreOpens(bool encrypted)
     {
-        var directory = NewDirectory();
-        await Save(directory, encrypted: false, 1);
-        var records = await Stop(directory, 2);
+        var (directory, records) = await StoppedAsync();
         var order = Assert.Single(records, path => path.Contains(Encoded("Order"), StringComparison.Ordinal));
         var changed = JsonColdStorePayloadCodec.Encode(
             """{"Id":2,"Other":7}"""u8.ToArray(),
@@ -59,9 +57,7 @@ public sealed class JsonColdStoreInterruptedOwnedSaveTests
     [InlineData(true)]
     public async Task ASaveWhoseClassThrowsWhileIndexedIsSetAsideWithTheRecordNamed(bool encrypted)
     {
-        var directory = NewDirectory();
-        await Save(directory, encrypted: false, 1);
-        await Stop(directory, 2);
+        var (directory, _) = await StoppedAsync();
         WrapFor(directory, encrypted);
 
         // The next writer opens with a class whose indexed getter refuses the value that is stored.
@@ -88,34 +84,24 @@ public sealed class JsonColdStoreInterruptedOwnedSaveTests
         await context.Database.RebuildJsonColdStoreIndexesAsync<Order>();
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RebuildingPutsBackTheIndexOfAClassOwnedTwice(bool encrypted)
+    // One store with a stopped save, built once; every test gets a copy. The records are those of the stopped save.
+    private static readonly Lazy<Task<(string Directory, string[] Records)>> Stopped = new(async () =>
     {
         var directory = NewDirectory();
-        await Save(directory, encrypted, 1);
-        await Save(directory, encrypted, 2);
+        await Save(directory, encrypted: false, 1);
+        var records = await Stop(directory, 2);
+        return (directory, records.Select(path => Path.GetRelativePath(directory, path)).ToArray());
+    });
 
-        // Without a key the index on the owned class is taken away, so that only the rebuild can bring it back.
-        if (!encrypted)
-            DeleteOwnedIndex(directory);
-        await using (var context = new OwnedContext(directory, encrypted))
-        {
-            Assert.Equal(4, await context.Database.RebuildJsonColdStoreIndexesAsync<Address>());
-            Assert.Equal(2, (await context.Database.VerifyJsonColdStoreAsync()).VerifiedIndexes);
-        }
-
-        if (!encrypted)
-            DeleteOwnedIndex(directory);
-        await using (var context = new OwnedContext(directory, encrypted))
-        {
-            Assert.Equal(6, await context.Database.RebuildJsonColdStoreIndexesAsync());
-            Assert.Equal(2, (await context.Database.VerifyJsonColdStoreAsync()).VerifiedIndexes);
-        }
+    private static async Task<(string Directory, string[] Records)> StoppedAsync()
+    {
+        var (built, records) = await Stopped.Value;
+        var directory = NewDirectory();
+        JsonColdStoreStoreCopies.Copy(built, directory);
+        return (directory, records.Select(record => Path.Combine(directory, record)).ToArray());
     }
 
-    private static void DeleteOwnedIndex(string directory) =>
+    internal static void DeleteOwnedIndex(string directory) =>
         File.Delete(Assert.Single(
             FilesUnder(directory, "entities"),
             path => Path.GetFileName(Path.GetDirectoryName(path)) == "indexes"
@@ -129,7 +115,7 @@ public sealed class JsonColdStoreInterruptedOwnedSaveTests
     private static string Encoded(string entity) =>
         JsonColdStoreRecordStore.GetRecordPathSegments("JSONColdStore.Tests.JsonColdStoreInterruptedOwnedSaveTests+" + entity, "1")[1];
 
-    private static async Task Save(string directory, bool encrypted, int id)
+    internal static async Task Save(string directory, bool encrypted, int id)
     {
         await using var context = new OwnedContext(directory, encrypted);
         context.Orders.Add(new Order
@@ -173,13 +159,13 @@ public sealed class JsonColdStoreInterruptedOwnedSaveTests
 
     private static bool IsRecord(string path) => path.EndsWith(".jcs", StringComparison.Ordinal);
 
-    private static string[] FilesUnder(string directory, params string[] segments)
+    internal static string[] FilesUnder(string directory, params string[] segments)
     {
         var folder = Path.Combine([directory, .. segments]);
         return Directory.Exists(folder) ? Directory.GetFiles(folder, "*", SearchOption.AllDirectories) : [];
     }
 
-    private static string NewDirectory() =>
+    internal static string NewDirectory() =>
         Path.Combine(Path.GetTempPath(), "jsoncoldstore-interrupted-owned-tests", Guid.NewGuid().ToString("N"));
 
     private static void Configure(JsonColdStoreOptionsBuilder store, bool encrypted)
@@ -213,7 +199,7 @@ public sealed class JsonColdStoreInterruptedOwnedSaveTests
         public Address Bill { get; set; } = new();
     }
 
-    private sealed class OwnedContext(string directory, bool encrypted) : DbContext
+    internal sealed class OwnedContext(string directory, bool encrypted) : DbContext
     {
         public DbSet<Order> Orders => Set<Order>();
 
@@ -228,5 +214,50 @@ public sealed class JsonColdStoreInterruptedOwnedSaveTests
                 order.OwnsOne(o => o.Ship, ship => ship.HasIndex(a => a.City));
                 order.OwnsOne(o => o.Bill);
             });
+    }
+}
+
+public sealed class JsonColdStoreInterruptedOwnedSaveRebuildTests
+{
+    // Two saves, made once with a key and once without; every test gets a copy.
+    private static readonly ConcurrentDictionary<bool, Lazy<Task<string>>> TwoSaves = new();
+
+    private static async Task<string> TwoSavesAsync(bool encrypted)
+    {
+        var built = await TwoSaves.GetOrAdd(encrypted, key => new Lazy<Task<string>>(async () =>
+        {
+            var first = NewDirectory();
+            await Save(first, key, 1);
+            await Save(first, key, 2);
+            return first;
+        })).Value;
+        var directory = NewDirectory();
+        JsonColdStoreStoreCopies.Copy(built, directory);
+        return directory;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RebuildingPutsBackTheIndexOfAClassOwnedTwice(bool encrypted)
+    {
+        var directory = await TwoSavesAsync(encrypted);
+
+        // Without a key the index on the owned class is taken away, so that only the rebuild can bring it back.
+        if (!encrypted)
+            DeleteOwnedIndex(directory);
+        await using (var context = new OwnedContext(directory, encrypted))
+        {
+            Assert.Equal(4, await context.Database.RebuildJsonColdStoreIndexesAsync<Address>());
+            Assert.Equal(2, (await context.Database.VerifyJsonColdStoreAsync()).VerifiedIndexes);
+        }
+
+        if (!encrypted)
+            DeleteOwnedIndex(directory);
+        await using (var context = new OwnedContext(directory, encrypted))
+        {
+            Assert.Equal(6, await context.Database.RebuildJsonColdStoreIndexesAsync());
+            Assert.Equal(2, (await context.Database.VerifyJsonColdStoreAsync()).VerifiedIndexes);
+        }
     }
 }

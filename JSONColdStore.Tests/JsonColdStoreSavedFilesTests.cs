@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using JSONColdStore.Infrastructure;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using static JSONColdStore.Tests.JsonColdStoreSavedFilesTests;
 
 namespace JSONColdStore.Tests;
 
@@ -28,8 +30,7 @@ public sealed class JsonColdStoreSavedFilesTests
     [InlineData(Keys.Integrity, "hashes.json")]
     public async Task AFilePutBackFromBeforeIsRefused(Keys keys, string kind)
     {
-        var directory = NewDirectory();
-        await AddAsync(directory, keys, "a");
+        var directory = await SeedAsync(keys);
         var file = FileOf(directory, kind);
         var earlier = File.ReadAllBytes(file);
         if (kind == "_model.json")
@@ -63,8 +64,7 @@ public sealed class JsonColdStoreSavedFilesTests
     [InlineData(Keys.Integrity)]
     public async Task ARepairAskedToTakeTheFilesTakesARecordPutBack(Keys keys)
     {
-        var directory = NewDirectory();
-        await AddAsync(directory, keys, "a");
+        var directory = await SeedAsync(keys);
         var file = FileOf(directory, "records");
         var earlier = File.ReadAllBytes(file);
         await ChangeAsync(directory, keys, "a", "later");
@@ -79,44 +79,12 @@ public sealed class JsonColdStoreSavedFilesTests
         Assert.Single(await ReadByTextAsync(directory, keys, "first"));
     }
 
-    // The save of "b" is stopped after its manifest is written and after each number of its steps.
-    [Theory]
-    [InlineData(Keys.Encryption)]
-    [InlineData(Keys.Integrity)]
-    public async Task ASaveStoppedAfterAnyStepIsFinishedByTheNextAccess(Keys keys)
-    {
-        var steps = int.MaxValue;
-        for (var applied = 0; applied <= steps; applied++)
-        {
-            var directory = NewDirectory();
-            await AddAsync(directory, keys, "a");
-            var entry = await StageAsync(directory, keys, "b");
-            steps = entry.Manifest.Operations.Length;
-            foreach (var operation in entry.Manifest.Operations.Take(applied))
-            {
-                var target = Path.Combine([directory, .. operation.Target]);
-                if (operation.Staged is null)
-                {
-                    File.Delete(target);
-                    continue;
-                }
-
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.Move(Path.Combine([directory, .. operation.Staged]), target, overwrite: true);
-            }
-
-            Assert.Equal(["a:first", "b:first"], await ReadAsync(directory, keys));
-            Assert.Equal(2, (await ReadByTextAsync(directory, keys, "first")).Length);
-        }
-    }
-
     [Theory]
     [InlineData(Keys.Encryption)]
     [InlineData(Keys.Integrity)]
     public async Task ASaveStoppedBeforeItsManifestIsNotMade(Keys keys)
     {
-        var directory = NewDirectory();
-        await AddAsync(directory, keys, "a");
+        var directory = await SeedAsync(keys);
         var entry = await StageAsync(directory, keys, "b");
         File.Delete(Path.Combine([directory, .. JsonColdStoreJournal.GetManifestPathSegments(entry.JournalId)]));
 
@@ -130,8 +98,7 @@ public sealed class JsonColdStoreSavedFilesTests
     [InlineData(Keys.Integrity)]
     public async Task AReaderBesideAWriterIsNeverRefused(Keys keys)
     {
-        var directory = NewDirectory();
-        await AddAsync(directory, keys, "a");
+        var directory = await SeedAsync(keys);
 
         var writer = Task.Run(async () =>
         {
@@ -144,8 +111,24 @@ public sealed class JsonColdStoreSavedFilesTests
         await writer;
     }
 
+    // One store with the note "a" for each kind of key, built once; every test gets a copy.
+    private static readonly ConcurrentDictionary<Keys, Lazy<Task<string>>> Seeds = new();
+
+    internal static async Task<string> SeedAsync(Keys keys)
+    {
+        var built = await Seeds.GetOrAdd(keys, kind => new Lazy<Task<string>>(async () =>
+        {
+            var first = NewDirectory();
+            await AddAsync(first, kind, "a");
+            return first;
+        })).Value;
+        var directory = NewDirectory();
+        JsonColdStoreStoreCopies.Copy(built, directory);
+        return directory;
+    }
+
     // Stages the save of one added note up to its commit point and applies none of it.
-    private static async Task<JsonColdStoreJournalEntry> StageAsync(string directory, Keys keys, string id)
+    internal static async Task<JsonColdStoreJournalEntry> StageAsync(string directory, Keys keys, string id)
     {
         await using var context = new SavedContext(directory, keys);
         var options = context.GetService<IDbContextOptions>().FindExtension<JsonColdStoreOptionsExtension>()!.Options;
@@ -186,7 +169,7 @@ public sealed class JsonColdStoreSavedFilesTests
         await context.SaveChangesAsync();
     }
 
-    private static async Task<string[]> ReadAsync(string directory, Keys keys)
+    internal static async Task<string[]> ReadAsync(string directory, Keys keys)
     {
         await using var context = new SavedContext(directory, keys);
         return (await context.Notes.AsNoTracking().ToListAsync())
@@ -196,7 +179,7 @@ public sealed class JsonColdStoreSavedFilesTests
     }
 
     // Through the index on Text.
-    private static async Task<SavedNote[]> ReadByTextAsync(string directory, Keys keys, string text)
+    internal static async Task<SavedNote[]> ReadByTextAsync(string directory, Keys keys, string text)
     {
         await using var context = new SavedContext(directory, keys);
         return await context.Notes.AsNoTracking().Where(note => note.Text == text).ToArrayAsync();
@@ -225,12 +208,46 @@ public sealed class JsonColdStoreSavedFilesTests
         }
     }
 
-    private sealed class SavedNote
+    internal sealed class SavedNote
     {
         public string Id { get; set; } = "";
 
         public string Text { get; set; } = "";
 
         public ulong Version { get; set; }
+    }
+}
+
+public sealed class JsonColdStoreSavedFilesStoppedSaveTests
+{
+    // The save of "b" is stopped after its manifest is written and after each number of its steps.
+    [Theory]
+    [InlineData(Keys.Encryption)]
+    [InlineData(Keys.Integrity)]
+    public async Task ASaveStoppedAfterAnyStepIsFinishedByTheNextAccess(Keys keys)
+    {
+        var steps = (await StageAsync(await SeedAsync(keys), keys, "b")).Manifest.Operations.Length;
+        // From none of the steps applied to all of them.
+        await JsonColdStoreStoreCopies.AtPointsAsync(0, steps, async applied =>
+        {
+            var directory = await SeedAsync(keys);
+            var entry = await StageAsync(directory, keys, "b");
+            Assert.Equal(steps, entry.Manifest.Operations.Length);
+            foreach (var operation in entry.Manifest.Operations.Take(applied))
+            {
+                var target = Path.Combine([directory, .. operation.Target]);
+                if (operation.Staged is null)
+                {
+                    File.Delete(target);
+                    continue;
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Move(Path.Combine([directory, .. operation.Staged]), target, overwrite: true);
+            }
+
+            Assert.Equal(["a:first", "b:first"], await ReadAsync(directory, keys));
+            Assert.Equal(2, (await ReadByTextAsync(directory, keys, "first")).Length);
+        });
     }
 }
