@@ -615,7 +615,21 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         CancellationToken cancellationToken)
     {
         await EnsureModelCatalogAsync(createIfMissing: false, cancellationToken);
-        return (await FindRecordIdAsync(descriptor, keyValues, cancellationToken).ConfigureAwait(false)).RecordId is not null;
+        return (await FindRecordIdAsync(descriptor, keyValues, cancellationToken).ConfigureAwait(false)).RecordId is not null
+            || await OldSharedRowAsync(descriptor, keyValues, cancellationToken).ConfigureAwait(false) is not null;
+    }
+
+    // The row of this key in the rows document that the old layout keeps for a shared type, or null.
+    private async Task<byte[]?> OldSharedRowAsync(
+        JsonColdStoreEntityDescriptor descriptor,
+        IReadOnlyList<object?> keyValues,
+        CancellationToken cancellationToken)
+    {
+        if (!descriptor.IsSharedType || !_session.LegacyRecords.SharedRowsDocumentExists(descriptor))
+            return null;
+
+        var rows = await SharedRowsAsync(descriptor, cancellationToken).ConfigureAwait(false);
+        return rows.GetValueOrDefault(descriptor.Key.CreateRecordIdFromValues(keyValues));
     }
 
     // For the message about a key that is not stored: the other key that the file of its name holds, or nothing.
@@ -659,7 +673,11 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         var keyValues = descriptor.Key.ToKeyValues(keyValue);
         var (recordId, compared) = await FindRecordIdAsync(descriptor, keyValues, cancellationToken).ConfigureAwait(false);
         if (recordId is null)
-            return null;
+        {
+            return await OldSharedRowAsync(descriptor, keyValues, cancellationToken).ConfigureAwait(false) is { } row
+                ? DeserializeEntity(row, descriptor)
+                : null;
+        }
 
         if (_session.Records.RecordExists(descriptor.EntityName, recordId))
         {
