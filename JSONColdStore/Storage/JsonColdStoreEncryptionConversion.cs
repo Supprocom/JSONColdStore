@@ -88,8 +88,8 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         var storeFile = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, JsonColdStoreCatalog.StoreFileName);
         JsonColdStoreStoreMetadata? metadata = null;
-        // A plain store file whose checksum the configured key doesn't match: the other files say whether the key is
-        // wrong or the store file is damaged.
+        // A store file whose checksum the configured key doesn't match: the other files say whether the key is wrong or
+        // the store file is damaged.
         ExceptionDispatchInfo? unreadStoreFile = null;
         try
         {
@@ -97,15 +97,10 @@ internal sealed class JsonColdStoreEncryptionConversion
                 .LoadIfExistsOrCreateTransientAsync(cancellationToken)
                 .ConfigureAwait(false);
         }
-        catch (InvalidDataException exception) when (options.Encryption is not null
-            && options.Integrity.Key is not null
+        catch (InvalidDataException exception) when (options.Integrity.Key is not null
             && JsonColdStorePayloadCodec.IsChecksumMismatch(exception, out var keyed)
             && keyed)
         {
-            var stored = await JsonColdStoreFileReader.ReadAllBytesAsync(options, storeFile, cancellationToken).ConfigureAwait(false);
-            if (!JsonColdStorePayloadCodec.IsPlainEnvelope(stored))
-                throw;
-
             unreadStoreFile = ExceptionDispatchInfo.Capture(exception);
         }
 
@@ -171,9 +166,12 @@ internal sealed class JsonColdStoreEncryptionConversion
 
         if (mismatch)
         {
+            var addingEncryption = options.Encryption is not null && metadata is not { Policy.EncryptionEnabled: true };
             throw new InvalidOperationException(
                 "The integrity key doesn't match the one this store was written with. Nothing was changed. "
-                + "Use the store's own integrity key, then add the encryption key.");
+                + (addingEncryption
+                    ? "Use the store's own integrity key, then add the encryption key."
+                    : "Use the store's own integrity key."));
         }
     }
 
