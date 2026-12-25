@@ -4,7 +4,9 @@ using JSONColdStore.CrashApp;
 using Microsoft.EntityFrameworkCore;
 
 // Saves in a loop for the crash tests.
-//   loop <folder> [set] [pause]  saves forever, waits pause ms after each save (default 0), and prints "returned <number>" after every save
+//   loop <folder> [set] [pause] [warm-up folder]  saves forever, waits pause ms after each save (default 0), and prints
+//       "returned <number>" after every save. With a warm-up folder it first saves to a store there, prints "warm"
+//       and waits for a line on stdin before it touches the store, so that a test can start it ahead of time.
 //   accounts-seed and accounts-change: see AccountsAndNotes.cs
 // The tests check a store in their own process: see StoreChecks.cs
 // A set is ten counter rows that always carry the same number, plus one added row named for that number.
@@ -40,13 +42,22 @@ if (args.Length < 2)
     return Fail("usage: loop <folder> [set] | accounts-seed|accounts-change <folder> ..");
 
 var folder = args[1];
-int[] Numbers() => args.Skip(2).Select(int.Parse).ToArray();
 
 switch (args[0])
 {
     case "loop":
-        var values = Numbers();
-        return await LoopAsync(folder, values.Length > 0 ? values[0] : 0, values.Length > 1 ? values[1] : 0);
+        var set = args.Length > 2 ? int.Parse(args[2]) : 0;
+        var pause = args.Length > 3 ? int.Parse(args[3]) : 0;
+        if (args.Length > 4)
+        {
+            await LoopAsync(args[4], set, 0, saves: 3, TextWriter.Null);
+            Console.WriteLine("warm");
+            Console.Out.Flush();
+            if (Console.ReadLine() is null)
+                return 1;
+        }
+
+        return await LoopAsync(folder, set, pause, saves: int.MaxValue, Console.Out);
     case "accounts-seed":
         return await AccountsAndNotes.SeedAsync(folder);
     case "accounts-change" when args.Length == 4:
@@ -82,7 +93,7 @@ static int Fail(string message)
     return 1;
 }
 
-static async Task<int> LoopAsync(string folder, int set, int pause)
+static async Task<int> LoopAsync(string folder, int set, int pause, int saves, TextWriter output)
 {
     await using var db = new CrashDb(folder);
     await db.Database.EnsureCreatedAsync();
@@ -105,9 +116,9 @@ static async Task<int> LoopAsync(string folder, int set, int pause)
 
     var counters = await LoadAsync();
     var number = counters.Max(r => r.Number);
-    Console.WriteLine("ready");
-    Console.Out.Flush();
-    while (true)
+    output.WriteLine("ready");
+    output.Flush();
+    for (var save = 0; save < saves; save++)
     {
         number++;
         foreach (var counter in counters)
@@ -115,11 +126,13 @@ static async Task<int> LoopAsync(string folder, int set, int pause)
         db.Rows.Add(new Row { Id = Sets.AddedId(set, number), Number = number, Kind = "added" });
         db.Rows.Remove(await db.Rows.FindAsync(Sets.AddedId(set, number - 1)) ?? throw new InvalidOperationException("the previous added row is missing"));
         await db.SaveChangesAsync();
-        Console.WriteLine("returned " + number);
-        Console.Out.Flush();
+        output.WriteLine("returned " + number);
+        output.Flush();
         if (pause > 0)
             await Task.Delay(pause);
     }
+
+    return 0;
 }
 
 internal sealed class Row

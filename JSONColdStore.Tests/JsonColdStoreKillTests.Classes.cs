@@ -38,42 +38,54 @@ public sealed class JsonColdStoreKillAtRandomMomentsTests : JsonColdStoreKillTes
     {
     }
 
-    private const int DefaultRandomKills = 40;
+    private const int DefaultRandomKills = 200;
 
     [Fact]
     public void KillsAtRandomMomentsNeverLeaveAHalfSave()
     {
         var rounds = ReadCount("JSONCOLDSTORE_KILL_ROUNDS", DefaultRandomKills);
-        var store = Path.Combine(_root, "random");
-        var random = new Random(Seed);
         var clock = Stopwatch.StartNew();
+        _output.WriteLine($"{rounds} kills over {Stores} stores, 0 to 400 ms after the saving process is ready");
+        var hits = Beside(index => Kill(index, Share(rounds, index))).Sum();
+        _output.WriteLine($"{rounds} kills, {hits} provably hit a save, {clock.Elapsed.TotalSeconds:F0} s");
+        Assert.True(hits > 0, "no kill hit a save, so the run shows nothing");
+    }
+
+    // The kills of one store, one after another. Returns how many of them hit a save.
+    private int Kill(int index, int rounds)
+    {
+        var seed = Seed + index;
+        var store = Path.Combine(_root, "random" + index);
+        var random = new Random(seed);
         var floor = 0;
         var hits = 0;
-        _output.WriteLine($"seed {Seed}, {rounds} kills, 0 to 400 ms after the saving process is ready");
+        using var savers = new Savers(store, 0, 0, _root);
 
         for (var round = 1; round <= rounds; round++)
         {
             var delay = random.Next(0, 401);
-            using var loop = Loop.Start(store, 0);
+            using var loop = savers.Go();
             loop.WaitForReady(StartTimeout);
             Thread.Sleep(delay);
             loop.Kill();
 
             var hit = SaveWasHit(store);
             var returned = Math.Max(floor, loop.LastReturned(0));
+            if (round < rounds)
+                savers.Prepare();
             var check = RunCheck(store, [0]);
-            Assert.True(check.ExitCode == 0, $"round {round}: check failed after kill at {delay} ms\n{check.Output}");
+            Assert.True(check.ExitCode == 0, $"store {index}, round {round}: check failed after kill at {delay} ms\n{check.Output}");
 
             var number = check.NumberOf(0);
-            Assert.True(number >= returned, $"round {round}: store holds {number}, the last returned was {returned}");
+            Assert.True(number >= returned, $"store {index}, round {round}: store holds {number}, the last returned was {returned}");
             if (hit)
                 hits++;
             floor = number;
-            _output.WriteLine($"round {round}: killed after {delay} ms, last returned {returned}, store {number}, save hit {hit}");
+            _output.WriteLine($"store {index}, round {round}: killed after {delay} ms, last returned {returned}, store {number}, save hit {hit}");
         }
 
-        _output.WriteLine($"seed {Seed}: {rounds} kills, {hits} provably hit a save, final number {floor}, {clock.Elapsed.TotalSeconds:F0} s");
-        Assert.True(hits > 0, "no kill hit a save, so the run shows nothing");
+        _output.WriteLine($"store {index}, seed {seed}: {rounds} kills, {hits} provably hit a save, final number {floor}");
+        return hits;
     }
 }
 
@@ -89,41 +101,53 @@ public sealed class JsonColdStoreKillSavingProcessTests : JsonColdStoreKillTestB
     {
         var wanted = ReadCount("JSONCOLDSTORE_KILL_HITS", DefaultHits);
         var limit = ReadLimit();
-        var store = Path.Combine(_root, "single");
-        var random = new Random(Seed);
+        var clock = Stopwatch.StartNew();
+        _output.WriteLine($"wanted hits {wanted} over {Stores} stores, limit {limit.TotalMinutes:F0} min, kill after 0 to 150 ms");
+        var runs = Beside(index => Kill(index, Share(wanted, index), limit));
+        _output.WriteLine($"rounds {runs.Sum(run => run.Rounds)}, killed with a save in flight {runs.Sum(run => run.Hits)}, committed but not yet reported {runs.Sum(run => run.Ahead)}, {clock.Elapsed.TotalSeconds:F0} s");
+    }
+
+    // The kills of one store, one after another, until the wanted number of them hit a save.
+    private (int Rounds, int Hits, int Ahead) Kill(int index, int wanted, TimeSpan limit)
+    {
+        var store = Path.Combine(_root, "single" + index);
+        var random = new Random(Seed + index);
         var clock = Stopwatch.StartNew();
         var floor = 0;
         var hits = 0;
         var ahead = 0;
         var round = 0;
-        _output.WriteLine($"seed {Seed}, wanted hits {wanted}, limit {limit.TotalMinutes:F0} min, kill after 0 to 150 ms");
+        using var savers = new Savers(store, 0, 0, _root);
+        _output.WriteLine($"store {index}: seed {Seed + index}, wanted hits {wanted}");
 
         while (hits < wanted)
         {
-            Assert.True(clock.Elapsed < limit, $"only {hits} of {wanted} kills hit a save in {round} rounds within {limit.TotalMinutes:F0} min");
+            Assert.True(clock.Elapsed < limit, $"store {index}: only {hits} of {wanted} kills hit a save in {round} rounds within {limit.TotalMinutes:F0} min");
             round++;
             var delay = random.Next(0, 151);
-            using var loop = Loop.Start(store, 0);
+            using var loop = savers.Go();
             loop.WaitForReturned(StartTimeout);
             Thread.Sleep(delay);
             loop.Kill();
 
             var hit = SaveWasHit(store);
             var returned = Math.Max(floor, loop.LastReturned(0));
+            savers.Prepare();
             var check = RunCheck(store, [0]);
-            Assert.True(check.ExitCode == 0, $"round {round}: check failed after kill at {delay} ms\n{check.Output}");
+            Assert.True(check.ExitCode == 0, $"store {index}, round {round}: check failed after kill at {delay} ms\n{check.Output}");
 
             var number = check.NumberOf(0);
-            Assert.True(number >= returned, $"round {round}: store holds {number}, the last returned was {returned}");
+            Assert.True(number >= returned, $"store {index}, round {round}: store holds {number}, the last returned was {returned}");
             if (number > returned)
                 ahead++;
             if (hit)
                 hits++;
             floor = number;
-            _output.WriteLine($"round {round}: killed after {delay} ms, last returned {returned}, store {number}, save hit {hit}");
+            _output.WriteLine($"store {index}, round {round}: killed after {delay} ms, last returned {returned}, store {number}, save hit {hit}");
         }
 
-        _output.WriteLine($"rounds {round}, killed with a save in flight {hits}, committed but not yet reported {ahead}, final number {floor}, {clock.Elapsed.TotalSeconds:F0} s");
+        _output.WriteLine($"store {index}: rounds {round}, hits {hits}, final number {floor}");
+        return (round, hits, ahead);
     }
 }
 
@@ -145,6 +169,10 @@ public sealed class JsonColdStoreKillOneOfTwoProcessesTests : JsonColdStoreKillT
         int[] floors = [0, 0];
         var hits = 0;
         var round = 0;
+        using var saversOfFirst = new Savers(store, 0, TwoProcessPauseMs, _root);
+        using var saversOfSecond = new Savers(store, 1, TwoProcessPauseMs, _root);
+        saversOfFirst.Prepare();
+        saversOfSecond.Prepare();
         _output.WriteLine($"seed {Seed}, wanted hits {wanted}, limit {limit.TotalMinutes:F0} min, two processes on one store, each waits {TwoProcessPauseMs} ms between saves, kill after 0 to 150 ms");
 
         while (hits < wanted)
@@ -154,8 +182,8 @@ public sealed class JsonColdStoreKillOneOfTwoProcessesTests : JsonColdStoreKillT
             var delay = random.Next(0, 151);
             var victim = round % 2;
             var survivor = 1 - victim;
-            using var first = Loop.Start(store, 0, TwoProcessPauseMs);
-            using var second = Loop.Start(store, 1, TwoProcessPauseMs);
+            using var first = saversOfFirst.Go();
+            using var second = saversOfSecond.Go();
             Loop[] loops = [first, second];
             first.WaitForReturned(StartTimeout);
             second.WaitForReturned(StartTimeout);
@@ -174,6 +202,8 @@ public sealed class JsonColdStoreKillOneOfTwoProcessesTests : JsonColdStoreKillT
             loops[survivor].Kill();
             Assert.True(advanced, $"round {round}: set {survivor} did not save again within {SurvivorTimeout.TotalSeconds:F0} s after set {victim} was killed");
 
+            saversOfFirst.Prepare();
+            saversOfSecond.Prepare();
             var check = RunCheck(store, [0, 1]);
             Assert.True(check.ExitCode == 0, $"round {round}: check failed after kill at {delay} ms\n{check.Output}");
             for (var set = 0; set < 2; set++)

@@ -14,7 +14,7 @@ public abstract partial class JsonColdStoreKillTestBase : IDisposable
 {
     protected const int Seed = 20261221;
     protected const int SetSpan = 100_000;
-    protected const int DefaultHits = 10;
+    protected const int DefaultHits = 20;
     protected const int DefaultTwoProcessHits = 5;
     protected const int DefaultLimitMinutes = 5;
     protected const int TwoProcessPauseMs = 100;
@@ -51,6 +51,16 @@ public abstract partial class JsonColdStoreKillTestBase : IDisposable
             }
         }
     }
+
+    /// <summary>The stores that the longer runs use beside each other, each with its own seed and processes.</summary>
+    protected const int Stores = 4;
+
+    protected static int Share(int total, int store) => total / Stores + (store < total % Stores ? 1 : 0);
+
+    protected static T[] Beside<T>(Func<int, T> run) =>
+        Task.WhenAll(Enumerable.Range(0, Stores).Select(store => Task.Factory.StartNew(
+            () => run(store), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)))
+            .GetAwaiter().GetResult();
 
     protected static string JoinLines(IEnumerable<string> lines) => string.Join("\n", lines);
 
@@ -245,9 +255,12 @@ public abstract partial class JsonColdStoreKillTestBase : IDisposable
             _process = process;
         }
 
-        public static Loop Start(string store, int set, int pause = 0)
+        // Starts a process that warms up and then waits: it touches the store only after Go.
+        public static Loop StartWaiting(string store, int set, int pause, string warmUp)
         {
-            var process = new Process { StartInfo = StartInfo("loop", store, set.ToString(CultureInfo.InvariantCulture), pause.ToString(CultureInfo.InvariantCulture)) };
+            var info = StartInfo("loop", store, set.ToString(CultureInfo.InvariantCulture), pause.ToString(CultureInfo.InvariantCulture), warmUp);
+            info.RedirectStandardInput = true;
+            var process = new Process { StartInfo = info };
             var loop = new Loop(process);
             process.OutputDataReceived += (_, e) =>
             {
@@ -278,15 +291,24 @@ public abstract partial class JsonColdStoreKillTestBase : IDisposable
             Assert.True(WaitForReturnedAfter(0, timeout), "The saving process printed no 'returned' line within " + timeout.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture) + " s." + "\n" + Output());
         }
 
-        public void WaitForReady(TimeSpan timeout)
+        public void Go()
+        {
+            WaitForLine("warm", StartTimeout);
+            _process.StandardInput.WriteLine("go");
+            _process.StandardInput.Flush();
+        }
+
+        public void WaitForReady(TimeSpan timeout) => WaitForLine("ready", timeout);
+
+        private void WaitForLine(string line, TimeSpan timeout)
         {
             var deadline = Stopwatch.StartNew();
             lock (_lines)
             {
-                while (!_lines.Contains("ready"))
+                while (!_lines.Contains(line))
                 {
                     var left = timeout - deadline.Elapsed;
-                    Assert.True(left > TimeSpan.Zero && !_process.HasExited, "The saving process did not get ready.\n" + JoinLines(_lines));
+                    Assert.True(left > TimeSpan.Zero && !_process.HasExited, "The saving process printed no '" + line + "'.\n" + JoinLines(_lines));
                     Monitor.Wait(_lines, left < TimeSpan.FromMilliseconds(200) ? left : TimeSpan.FromMilliseconds(200));
                 }
             }
@@ -353,6 +375,26 @@ public abstract partial class JsonColdStoreKillTestBase : IDisposable
 
             return last;
         }
+    }
+
+    /// <summary>The saving processes of one store and set. The next one is started ahead of the round that uses it.</summary>
+    protected sealed class Savers(string store, int set, int pause, string warmUpRoot) : IDisposable
+    {
+        private Loop? _next;
+
+        public void Prepare() =>
+            _next ??= Loop.StartWaiting(store, set, pause, Path.Combine(warmUpRoot, "warm-" + Guid.NewGuid().ToString("N")[..8]));
+
+        public Loop Go()
+        {
+            Prepare();
+            var loop = _next!;
+            _next = null;
+            loop.Go();
+            return loop;
+        }
+
+        public void Dispose() => _next?.Dispose();
     }
 
     [GeneratedRegex(@"^returned (\d+)$")]
