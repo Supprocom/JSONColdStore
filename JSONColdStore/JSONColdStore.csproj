@@ -42,8 +42,8 @@ Fixed: repair, EnsureDeleted and the conversion to a key are safer against lost 
 Known limit: a record file added by hand under another name than the library's is not found by its key.
 Known limit: changing part of a value whose type can't read it all back rewrites the whole value.
 Known limit: a whole store folder replaced with an older copy of itself isn't noticed.
-This version comes with version 4.0 of the Supprocom Commercial License.
-Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
+This version comes with version 4.1 of the Supprocom Commercial License.
+Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.1 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/Supprocom/JSONColdStore</RepositoryUrl>
     <PackageProjectUrl>https://github.com/Supprocom/JSONColdStore</PackageProjectUrl>
@@ -80,7 +80,7 @@ Security support until December 2031</PackageReleaseNotes>
       <_SupprocomPackageLicenseText>Commercial or AGPL-3.0
 
 This package is available under your choice of two licenses:
-- the Supprocom Commercial License 4.0, for businesses with a subscription (https://supprocom.mkn8rn.com/)%3B or
+- the Supprocom Commercial License 4.1, for businesses with a subscription (https://supprocom.mkn8rn.com/)%3B or
 - the GNU Affero General Public License, version 3 (AGPL-3.0).
 
 Both texts follow. For each version, the COMMERCIAL-LICENSE file in the project's GitHub repository at the commit this package was built from prevails over this copy.
