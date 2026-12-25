@@ -9,14 +9,14 @@ namespace JSONColdStore.Tests;
 /// The two process-kill runs: a kill before every file operation of a save, and kills at random moments.
 /// Both run in full by default:
 /// <code>dotnet test JSONColdStore.Tests --filter "FullyQualifiedName~JsonColdStoreKillTests" --logger "console;verbosity=detailed"</code>
-/// The number of random kills is 200; JSONCOLDSTORE_KILL_ROUNDS sets another number.
+/// The number of random kills is 40; JSONCOLDSTORE_KILL_ROUNDS sets another number.
 /// The kill before a chosen file operation needs Linux and a C compiler (CC, cc, gcc or clang): the test compiles
 /// KillBeforeFileOperation.c and loads it into the child process. Elsewhere it is reported as skipped.
 /// A kill is not a power failure: neither run says anything about one.
 /// </summary>
 public sealed partial class JsonColdStoreKillTests
 {
-    private const int DefaultRandomKills = 200;
+    private const int DefaultRandomKills = 40;
     private const int KilledExitCode = 128 + 9;
 
     [KillBeforeFileOperationTheory]

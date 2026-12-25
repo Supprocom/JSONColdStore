@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using JSONColdStore;
 using Microsoft.EntityFrameworkCore;
 
@@ -10,6 +11,15 @@ using Microsoft.EntityFrameworkCore;
 const int CounterCount = 10;
 const int SetSpan = 100_000;
 const int AddedBase = 1000;
+
+// The kill test loads a library that is told of every file operation. A call into "libc" looks its name up in
+// libc itself and passes that library by; the program's own handle finds the loaded library first.
+if (OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("LD_PRELOAD") is { Length: > 0 })
+{
+    NativeLibrary.SetDllImportResolver(
+        typeof(JsonColdStoreOptions).Assembly,
+        (name, _, _) => name == "libc" ? NativeLibrary.GetMainProgramHandle() : nint.Zero);
+}
 
 // token <folder> <id>  reads the note, prints "loaded", waits for a line on stdin, changes it and saves:
 // prints "saved" or "conflict" (the concurrency token tests run two processes this way)

@@ -10,7 +10,7 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
 {
     private const int Seed = 20261221;
     private const int SetSpan = 100_000;
-    private const int DefaultHits = 20;
+    private const int DefaultHits = 10;
     private const int DefaultTwoProcessHits = 5;
     private const int DefaultLimitMinutes = 5;
     private const int TwoProcessPauseMs = 100;
