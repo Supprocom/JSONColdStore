@@ -155,7 +155,7 @@ internal static class JsonColdStoreQueryGuard
                     whole);
             }
 
-            if (!IsAllowedKind(node.NodeType))
+            if (!IsAllowedKind(node.NodeType) && !IsBagProperty(node))
             {
                 throw Refuse(
                     what,
@@ -174,6 +174,19 @@ internal static class JsonColdStoreQueryGuard
 
             return base.Visit(node);
         }
+
+        // `bag["Name"]` of a shared type that is a dictionary: a mapped property of the record.
+        private bool IsBagProperty(Expression node) =>
+            node is IndexExpression
+            {
+                Object: { } target,
+                Arguments: [ConstantExpression { Value: string name }],
+            }
+            && Resolve(target) is { Type: IEntityType { IsPropertyBag: true } bag }
+            && bag.FindProperty(name) is not null;
+
+        protected override Expression VisitIndex(IndexExpression node) =>
+            IsBagProperty(node) ? node : base.VisitIndex(node);
 
         protected override Expression VisitParameter(ParameterExpression node)
         {
