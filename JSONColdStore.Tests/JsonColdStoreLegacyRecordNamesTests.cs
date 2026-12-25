@@ -21,7 +21,6 @@ public sealed class JsonColdStoreLegacyRecordNamesTests
     [InlineData("_metadata")]
     [InlineData("child/name")]
     [InlineData("child\\name")]
-    [InlineData("record?.json")]
     public void IsSafeRecordIdRejectsUnsafeFileNames(string recordId)
     {
         Assert.False(JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId));
@@ -43,12 +42,22 @@ public sealed class JsonColdStoreLegacyRecordNamesTests
     [InlineData("_index_Value.json")]
     [InlineData("_store.json")]
     [InlineData("../record.json")]
-    [InlineData("record?.json")]
     public void TryGetRecordIdFromFileNameRejectsUnsafeNames(string fileName)
     {
         var ok = JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName(fileName, out var recordId);
 
         Assert.False(ok);
         Assert.Equal(string.Empty, recordId);
+    }
+
+    // '?' is a legal file name character everywhere but on Windows.
+    [Fact]
+    public void AQuestionMarkIsRefusedOnlyWhereTheSystemForbidsIt()
+    {
+        var allowed = !OperatingSystem.IsWindows();
+
+        Assert.Equal(allowed, JsonColdStoreLegacyRecordNames.IsSafeRecordId("record?"));
+        Assert.Equal(allowed, JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName("record?.json", out var recordId));
+        Assert.Equal(allowed ? "record?" : string.Empty, recordId);
     }
 }

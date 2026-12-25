@@ -233,7 +233,7 @@ public sealed class JsonColdStoreDatabaseSessionTests
         var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
             () => JsonColdStoreDatabaseSession.OpenAsync(options));
 
-        Assert.Contains("current record directory", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("reparse-point child directories", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(recordsDirectory, exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(outside, exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal("outside full hydration", await File.ReadAllTextAsync(outsideFile));
@@ -318,9 +318,9 @@ public sealed class JsonColdStoreDatabaseSessionTests
                 """{"value":"policy-encrypted"}"""u8.ToArray());
         }
 
-        var recordPath = JsonColdStorePathValidator.GetSafeChildPath(
-            root,
-            [.. JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "1")]);
+        // With a key the record file has a sealed name, not the one spelled from the record's id.
+        var recordPath = Assert.Single(Directory.GetFiles(CurrentRecordsDirectory(root, "Entity"), "*.jcs"));
+        Assert.StartsWith("s_", Path.GetFileName(recordPath), StringComparison.Ordinal);
         var recordBytes = await File.ReadAllBytesAsync(recordPath);
         await using var readSession = await JsonColdStoreDatabaseSession.OpenAsync(
             encryptedOptions,
