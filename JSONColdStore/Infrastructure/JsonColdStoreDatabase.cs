@@ -126,6 +126,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
             transaction: null,
             cancellationToken);
         var pendingChanges = CreatePendingChanges(entries, modelDescriptor);
+        ThrowIfOldFileCannotBeOpened(pendingChanges, modelDescriptor, entityStore);
         EnsureInsertedKeysAreNew(pendingChanges, entityStore);
         await entityStore.CheckIndexDocumentsAsync(
             entries
@@ -279,6 +280,24 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         }
 
         return new JsonColdStorePendingChanges(writes, deletedRecordIdsByEntity);
+    }
+
+    // A save writes its records one by one, so an old file that this system can't open is looked for before the first.
+    private static void ThrowIfOldFileCannotBeOpened(
+        JsonColdStorePendingChanges pendingChanges,
+        JsonColdStoreModelDescriptor modelDescriptor,
+        JsonColdStoreEntityRecordStore entityStore)
+    {
+        foreach (var write in pendingChanges.Writes)
+            entityStore.ThrowIfOldFileCannotBeOpened(write.Descriptor, write.RecordId);
+
+        foreach (var (entityName, recordIds) in pendingChanges.DeletedRecordIdsByEntity)
+        {
+            var descriptor = modelDescriptor.Entities.First(
+                entity => string.Equals(entity.EntityName, entityName, StringComparison.Ordinal));
+            foreach (var recordId in recordIds)
+                entityStore.ThrowIfOldFileCannotBeOpened(descriptor, recordId);
+        }
     }
 
     // An Added entry is an insert: a record already stored under its key, or a second Added entry with that key,

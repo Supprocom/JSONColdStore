@@ -378,6 +378,10 @@ internal sealed class JsonColdStoreTransaction : IDbContextTransaction
                 group => group.Select(operation => operation.RecordId).ToHashSet(StringComparer.Ordinal),
                 StringComparer.Ordinal);
 
+        // Before the first write or delete of the commit: an old file that this system can't open stops it here.
+        foreach (var operation in operations)
+            entityStore.ThrowIfOldFileCannotBeOpened(operation.Descriptor, operation.RecordId);
+
         EnsureNoDuplicateUniqueIndexValues(writes);
 
         foreach (var write in writes)

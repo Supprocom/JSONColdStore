@@ -1625,6 +1625,9 @@ internal sealed class JsonColdStoreEntityRecordStore
     internal bool RecordExists(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
         _session.Records.RecordExists(descriptor.EntityName, recordId);
 
+    internal void ThrowIfOldFileCannotBeOpened(JsonColdStoreEntityDescriptor descriptor, string recordId) =>
+        _session.LegacyRecords.ThrowIfFileCannotBeOpened(descriptor, recordId);
+
     internal static DbUpdateException DuplicateKey(
         JsonColdStoreEntityDescriptor descriptor,
         IUpdateEntry? entry) =>

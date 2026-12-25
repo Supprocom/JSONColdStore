@@ -526,6 +526,13 @@ internal sealed class JsonColdStoreLegacyRecordStore
         return JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, folder, recordId + ".json");
     }
 
+    /// <summary>Throws when the record has an old file that this system can't open.</summary>
+    internal void ThrowIfFileCannotBeOpened(JsonColdStoreEntityDescriptor descriptor, string recordId)
+    {
+        if (JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
+            _ = IsDeviceWithoutFile(descriptor, recordId);
+    }
+
     // A key like "con" where this system takes it for a device, as some versions of Windows do: the record's old file
     // can't be opened there. Without such a file the record has none,
     // and a save goes on. With one, copied from another system, nothing may act as if the record were not there.
