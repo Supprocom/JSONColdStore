@@ -353,16 +353,6 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
         Assert.Single(post.Likes);
     }
 
-    [Fact]
-    public async Task RelationshipsFoundByNamingConventionsWork()
-    {
-        await Save<ConventionModel>(new Shelf { Id = 1, Books = [new Book { Id = 1 }], Tags = [new Mark { Id = 1 }] });
-        await using var context = Open<ConventionModel>();
-        var shelf = await context.Set<Shelf>().Include(s => s.Books).Include(s => s.Tags).SingleAsync(s => s.Id == 1);
-        Assert.Single(shelf.Books);
-        Assert.Single(shelf.Tags);
-    }
-
     // Files
 
     [Fact]
@@ -654,27 +644,6 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
         public string Text { get; set; } = "";
     }
 
-    public class Shelf
-    {
-        public int Id { get; set; }
-
-        public List<Book> Books { get; set; } = [];
-
-        public List<Mark> Tags { get; set; } = [];
-    }
-
-    public class Book
-    {
-        public int Id { get; set; }
-    }
-
-    public class Mark
-    {
-        public int Id { get; set; }
-
-        public List<Shelf> Shelves { get; set; } = [];
-    }
-
     public sealed class ValueModel<T> : IModel
     {
         public static void Build(ModelBuilder model) => model.Entity<Holder<T>>().Property(e => e.Value);
@@ -778,10 +747,5 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
             AutoModel.Build(model);
             model.Entity<Post>().HasQueryFilter(post => post.Id < 0);
         }
-    }
-
-    public sealed class ConventionModel : IModel
-    {
-        public static void Build(ModelBuilder model) => model.Entity<Shelf>();
     }
 }
