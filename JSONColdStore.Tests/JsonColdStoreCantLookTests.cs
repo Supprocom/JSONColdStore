@@ -24,12 +24,42 @@ public sealed class JsonColdStoreCantLookTests
     public static readonly string[] Operations =
         ["query", "find", "count", "any", "add", "update", "remove", "verify", "ensure", "canconnect"];
 
-    public static IEnumerable<object[]> Cells() =>
-        from scenario in Scenarios from operation in Operations select new object[] { scenario, operation };
+    // xunit runs the tests of one class one after another, so the scenarios are shared out among four classes.
+    public static IEnumerable<object[]> Cells(int part) =>
+        from scenario in Scenarios.Where((_, index) => index % 4 == part)
+        from operation in Operations
+        select new object[] { scenario, operation };
 
     [Theory]
-    [MemberData(nameof(Cells))]
-    public async Task AnOperationAnswersRightOrThrowsAndNeverAnswersNoWhenAPathCantBeLookedAt(string scenario, string operation)
+    [MemberData(nameof(Cells), 0)]
+    public Task AnOperationAnswersRightOrThrowsAndNeverAnswersNoWhenAPathCantBeLookedAt(string scenario, string operation) =>
+        CheckCell(scenario, operation);
+
+    public sealed class Part2
+    {
+        [Theory]
+        [MemberData(nameof(Cells), 1, MemberType = typeof(JsonColdStoreCantLookTests))]
+        public Task AnOperationAnswersRightOrThrowsAndNeverAnswersNoWhenAPathCantBeLookedAt(string scenario, string operation) =>
+            CheckCell(scenario, operation);
+    }
+
+    public sealed class Part3
+    {
+        [Theory]
+        [MemberData(nameof(Cells), 2, MemberType = typeof(JsonColdStoreCantLookTests))]
+        public Task AnOperationAnswersRightOrThrowsAndNeverAnswersNoWhenAPathCantBeLookedAt(string scenario, string operation) =>
+            CheckCell(scenario, operation);
+    }
+
+    public sealed class Part4
+    {
+        [Theory]
+        [MemberData(nameof(Cells), 3, MemberType = typeof(JsonColdStoreCantLookTests))]
+        public Task AnOperationAnswersRightOrThrowsAndNeverAnswersNoWhenAPathCantBeLookedAt(string scenario, string operation) =>
+            CheckCell(scenario, operation);
+    }
+
+    private static async Task CheckCell(string scenario, string operation)
     {
         if (!CanChmod())
             return;
@@ -562,6 +592,10 @@ public sealed class JsonColdStoreCantLookTests
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
             options.UseJsonColdStoreDatabase(
                 root,
-                store => store.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
+                // Nobody else holds the lock here: what can't be looked at is waited for only shortly.
+                store => store
+                    .UseFsyncOnWrite(false)
+                    .UseWriterLockTimeout(TimeSpan.FromSeconds(1))
+                    .UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
     }
 }
