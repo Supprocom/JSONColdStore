@@ -409,6 +409,10 @@ public sealed class JsonColdStoreOldIndexTests
     {
         using var key = encrypted ? NewKey() : null;
         var directory = await OldStoreAsync("0.1.3", key, dropIndexEntry: false);
+        var folder = JsonColdStoreNameEncoder.EncodePathSegment(EntityName(typeof(Item)));
+        var name = encrypted
+            ? JsonColdStoreEncryptExistingStoreTests.NamesOf(Options(directory, key), folder).Name("i4")
+            : "i4";
         // As an earlier version left it, where no list of the saved files leaves a file written past a save out.
         if (encrypted)
             await JsonColdStoreBoundFilesTests.RewriteInTheFirstFormatAsync(directory, Options(directory, key), storeFileEncrypted: true);
@@ -416,8 +420,6 @@ public sealed class JsonColdStoreOldIndexTests
         await new JsonColdStoreIndexStore(Options(directory, key), encrypted)
             .UpsertAsync(EntityName(typeof(Item)), "Tag", "x", "i4");
         // An encrypted store names its record files .jcs.
-        var folder = JsonColdStoreNameEncoder.EncodePathSegment(EntityName(typeof(Item)));
-        var name = JsonColdStoreRecordNames.For(Options(directory, key), folder).Name("i4");
         var record = Assert.Single(Directory.GetFiles(Path.Combine(directory, "entities", folder, "records"), name + ".*"));
         var bytes = await File.ReadAllBytesAsync(record);
         bytes[^1] ^= 0xFF;
