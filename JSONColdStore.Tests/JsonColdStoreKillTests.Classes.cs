@@ -128,6 +128,8 @@ public sealed class JsonColdStoreKillSavingProcessTests : JsonColdStoreKillTestB
             using var loop = savers.Go();
             loop.WaitForReturned(StartTimeout);
             Thread.Sleep(delay);
+            if (!OperatingSystem.IsWindows())
+                StopInASave(loop, () => SaveWasHit(store), random);
             loop.Kill();
 
             var hit = SaveWasHit(store);
@@ -190,8 +192,10 @@ public sealed class JsonColdStoreKillOneOfTwoProcessesTests : JsonColdStoreKillT
             Thread.Sleep(delay);
 
             // The victim's save is told from the survivor's by the rows it holds: a manifest lists its targets
-            // and a staged file holds its rows, and each set has its own ids. Kill shortly after the victim's traces are seen; only what is on disk after the kill counts.
-            if (WaitForTracesOf(store, victim, TraceWait))
+            // and a staged file holds its rows, and each set has its own ids. Kill shortly after the victim's traces are seen (see StopInASave); only what is on disk after the kill counts.
+            if (!OperatingSystem.IsWindows())
+                StopInASave(loops[victim], () => TracesOf(store, victim), random);
+            else if (WaitFor(() => TracesOf(store, victim), TraceWait))
                 Thread.Sleep(random.Next(0, 16));
 
             loops[victim].Kill();

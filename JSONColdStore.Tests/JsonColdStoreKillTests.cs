@@ -2,6 +2,7 @@ using System.Collections;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using JSONColdStore.CrashApp;
@@ -77,22 +78,51 @@ public abstract partial class JsonColdStoreKillTestBase : IDisposable
     {
         var pending = Path.Combine(store, "_transactions", "pending");
         var staged = Path.Combine(store, "_transactions", "staged");
-        return (Directory.Exists(pending) && Directory.GetFiles(pending).Length > 0)
-            || (Directory.Exists(staged) && Directory.GetDirectories(staged).Length > 0);
+        try
+        {
+            return (Directory.Exists(pending) && Directory.GetFiles(pending).Length > 0)
+                || (Directory.Exists(staged) && Directory.GetDirectories(staged).Length > 0);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // Removed between the two looks, by a process that still runs.
+            return false;
+        }
     }
 
-    protected static bool WaitForTracesOf(string store, int set, TimeSpan timeout)
+    protected static bool WaitFor(Func<bool> traces, TimeSpan timeout)
     {
         var clock = Stopwatch.StartNew();
         while (clock.Elapsed < timeout)
         {
-            if (TracesOf(store, set))
+            if (traces())
                 return true;
 
             Thread.Sleep(1);
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Leaves the saving process stopped in the middle of a save, for the caller to kill. A save can be over before
+    /// a kill that follows its traces arrives. So the process is stopped first and the disk looked at again: a
+    /// stopped process changes nothing, so what is there is what a kill at that moment leaves. Without a trace it
+    /// goes on until the next save. After <see cref="TraceWait"/> it is left as it is. Not on Windows, which has no
+    /// signal to stop a process.
+    /// </summary>
+    protected static void StopInASave(Loop loop, Func<bool> traces, Random random)
+    {
+        var clock = Stopwatch.StartNew();
+        while (WaitFor(traces, TraceWait - clock.Elapsed))
+        {
+            Thread.Sleep(random.Next(0, 16));
+            loop.Suspend();
+            if (traces())
+                return;
+
+            loop.Resume();
+        }
     }
 
     /// <summary>Whether a manifest or a staged folder of the given set's save is on disk.</summary>
@@ -337,6 +367,49 @@ public abstract partial class JsonColdStoreKillTestBase : IDisposable
                 return Math.Max(fallback, LastReturnedLocked());
         }
 
+        // Returns once no thread of the process runs any more: the signal alone only asks for that.
+        public void Suspend()
+        {
+            Send(OperatingSystem.IsMacOS() ? 17 : 19);
+            var clock = Stopwatch.StartNew();
+            while (!IsStopped())
+            {
+                Assert.True(clock.Elapsed < SurvivorTimeout, "The saving process did not stop.\n" + Output());
+                Thread.Sleep(1);
+            }
+        }
+
+        public void Resume() => Send(OperatingSystem.IsMacOS() ? 19 : 18);
+
+        private void Send(int signal) =>
+            Assert.True(SendSignal(_process.Id, signal) == 0, $"signal {signal} was not sent: error {Marshal.GetLastPInvokeError()}");
+
+        private bool IsStopped()
+        {
+            if (OperatingSystem.IsLinux())
+            {
+                try
+                {
+                    // The state follows the name, which stands in parentheses: T is stopped, Z and X have ended.
+                    return Directory.GetDirectories($"/proc/{_process.Id}/task")
+                        .Select(thread => File.ReadAllText(Path.Combine(thread, "stat")))
+                        .All(stat => "TtZX".Contains(stat[stat.LastIndexOf(')') + 2], StringComparison.Ordinal));
+                }
+                catch (IOException)
+                {
+                    return false;
+                }
+            }
+
+            var info = new ProcessStartInfo("ps") { RedirectStandardOutput = true, UseShellExecute = false };
+            foreach (var argument in new[] { "-o", "state=", "-p", _process.Id.ToString(CultureInfo.InvariantCulture) })
+                info.ArgumentList.Add(argument);
+            using var ps = Process.Start(info)!;
+            var state = ps.StandardOutput.ReadToEnd().TrimStart();
+            ps.WaitForExit();
+            return state.StartsWith('T') || state.StartsWith('Z');
+        }
+
         public void Kill()
         {
             if (!_process.HasExited)
@@ -396,6 +469,9 @@ public abstract partial class JsonColdStoreKillTestBase : IDisposable
 
         public void Dispose() => _next?.Dispose();
     }
+
+    [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+    private static extern int SendSignal(int process, int signal);
 
     [GeneratedRegex(@"^returned (\d+)$")]
     private static partial Regex ReturnedLine();
