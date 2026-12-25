@@ -167,6 +167,7 @@ internal class CabinetDb(DbContextOptions options) : DbContext(options)
         {
             entity.Property(cabinet => cabinet.Id).ValueGeneratedNever();
             entity.HasOne(cabinet => cabinet.Plate).WithOne().HasForeignKey<Plate>(plate => plate.CabinetId);
+            entity.HasMany(cabinet => cabinet.Drawers).WithOne().HasForeignKey(drawer => drawer.CabinetId);
         });
         modelBuilder.Entity<Drawer>().Property(drawer => drawer.Id).ValueGeneratedNever();
         modelBuilder.Entity<Plate>().Property(plate => plate.Id).ValueGeneratedNever();

@@ -85,6 +85,8 @@ public sealed class JsonColdStoreOwnedMemberFilterTests
         {
             modelBuilder.Entity<Region>().Property(region => region.Id).ValueGeneratedNever();
             modelBuilder.Entity<Bill>().Property(bill => bill.Id).ValueGeneratedNever();
+            modelBuilder.Entity<Region>().HasMany(region => region.Clients).WithOne();
+            modelBuilder.Entity<Bill>().HasOne(bill => bill.Client).WithMany();
             modelBuilder.Entity<Client>(entity =>
             {
                 entity.Property(client => client.Id).ValueGeneratedNever();

@@ -202,6 +202,9 @@ public sealed class JsonColdStoreScanGateTests
                     .HasForeignKey(half => new { half.PairA, half.PairB });
             });
             modelBuilder.Entity<Box>().Property(box => box.Id).ValueGeneratedNever();
+            modelBuilder.Entity<Box>().HasMany(box => box.Items).WithOne().HasForeignKey(item => item.BoxId);
+            modelBuilder.Entity<Post>().HasMany(post => post.Labels).WithMany(label => label.Posts);
+            modelBuilder.Entity<Shelf>().HasMany(shelf => shelf.Books).WithOne().HasForeignKey(book => book.ShelfId);
             modelBuilder.Entity<Item>().Property(item => item.Id).ValueGeneratedNever();
             modelBuilder.Entity<Post>().Property(post => post.Id).ValueGeneratedNever();
             modelBuilder.Entity<Label>().Property(label => label.Id).ValueGeneratedNever();
@@ -210,6 +213,7 @@ public sealed class JsonColdStoreScanGateTests
             modelBuilder.Entity<Book>(entity =>
             {
                 entity.Property(book => book.Id).ValueGeneratedNever();
+                entity.HasOne(book => book.Writer).WithMany().HasForeignKey(book => book.WriterId);
                 entity.HasQueryFilter(book => !book.Writer!.Hidden);
             });
             modelBuilder.Entity<Order>(entity =>
