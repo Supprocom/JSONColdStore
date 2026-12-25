@@ -37,16 +37,43 @@ public sealed class JsonColdStoreExchangedPathTests : IDisposable
             Directory.Delete(_directory, recursive: true);
     }
 
+    // xunit runs the tests of one class one after another, so the operations are shared out among four classes.
     [Theory]
     [InlineData(Operation.Read)]
-    [InlineData(Operation.Save)]
-    [InlineData(Operation.Remove)]
-    [InlineData(Operation.FinishASave)]
     [InlineData(Operation.Quarantine)]
-    [InlineData(Operation.Snapshot)]
     [InlineData(Operation.WriterLock)]
-    [InlineData(Operation.EnsureDeleted)]
-    public async Task ALinkPutInTheWayLeadsNowhere(Operation operation)
+    public Task ALinkPutInTheWayLeadsNowhere(Operation operation) => CheckAsync(operation);
+
+    public sealed class Part2
+    {
+        [Theory]
+        [InlineData(Operation.Save)]
+        public Task ALinkPutInTheWayLeadsNowhere(Operation operation) => CheckAloneAsync(operation);
+    }
+
+    public sealed class Part3
+    {
+        [Theory]
+        [InlineData(Operation.Remove)]
+        [InlineData(Operation.EnsureDeleted)]
+        public Task ALinkPutInTheWayLeadsNowhere(Operation operation) => CheckAloneAsync(operation);
+    }
+
+    public sealed class Part4
+    {
+        [Theory]
+        [InlineData(Operation.FinishASave)]
+        [InlineData(Operation.Snapshot)]
+        public Task ALinkPutInTheWayLeadsNowhere(Operation operation) => CheckAloneAsync(operation);
+    }
+
+    private static async Task CheckAloneAsync(Operation operation)
+    {
+        using var tests = new JsonColdStoreExchangedPathTests();
+        await tests.CheckAsync(operation);
+    }
+
+    private async Task CheckAsync(Operation operation)
     {
         var template = await PrepareAsync(operation);
 

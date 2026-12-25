@@ -26,7 +26,7 @@ public sealed class JsonColdStoreConverterMatrixTests
         typeof(PhysicalAddress),
     ];
 
-    public static IEnumerable<object[]> Pairs()
+    private static IEnumerable<object[]> Pairs()
     {
         var selector = new ValueConverterSelector(new ValueConverterSelectorDependencies());
         var seen = new HashSet<string>();
@@ -48,9 +48,35 @@ public sealed class JsonColdStoreConverterMatrixTests
         }
     }
 
+    // xunit runs the tests of one class one after another, so the pairs are shared out among four classes.
+    public static IEnumerable<object[]> PairsOf(int part) => Pairs().Where((_, index) => index % 4 == part);
+
     [Theory]
-    [MemberData(nameof(Pairs))]
-    public async Task ABuiltInConverterGivesWhatInMemoryGives(string pair)
+    [MemberData(nameof(PairsOf), 0)]
+    public Task ABuiltInConverterGivesWhatInMemoryGives(string pair) => CheckPair(pair);
+
+    public sealed class Part2
+    {
+        [Theory]
+        [MemberData(nameof(PairsOf), 1, MemberType = typeof(JsonColdStoreConverterMatrixTests))]
+        public Task ABuiltInConverterGivesWhatInMemoryGives(string pair) => CheckPair(pair);
+    }
+
+    public sealed class Part3
+    {
+        [Theory]
+        [MemberData(nameof(PairsOf), 2, MemberType = typeof(JsonColdStoreConverterMatrixTests))]
+        public Task ABuiltInConverterGivesWhatInMemoryGives(string pair) => CheckPair(pair);
+    }
+
+    public sealed class Part4
+    {
+        [Theory]
+        [MemberData(nameof(PairsOf), 3, MemberType = typeof(JsonColdStoreConverterMatrixTests))]
+        public Task ABuiltInConverterGivesWhatInMemoryGives(string pair) => CheckPair(pair);
+    }
+
+    private static async Task CheckPair(string pair)
     {
         var selector = new ValueConverterSelector(new ValueConverterSelectorDependencies());
         var (model, provider, _) = Find(selector, pair);
