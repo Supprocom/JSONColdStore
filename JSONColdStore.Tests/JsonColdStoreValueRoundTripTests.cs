@@ -295,7 +295,7 @@ public sealed class JsonColdStoreValueRoundTripTests
         var directory = Path.Combine(Path.GetTempPath(), "jcs-rt-" + Guid.NewGuid().ToString("N"));
         var options = new DbContextOptionsBuilder()
             .UseJsonColdStoreDatabase(directory, s => s.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
-            .ConfigureWarnings(warnings => warnings.Throw(new Microsoft.Extensions.Logging.EventId(63051)))
+            .ConfigureWarnings(warnings => warnings.Throw(new Microsoft.Extensions.Logging.EventId(63052)))
             .Options;
         await using (var context = new RtDb<RtHolder<RtHidden>>(options))
         {

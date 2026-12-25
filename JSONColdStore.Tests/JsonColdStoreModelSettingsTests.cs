@@ -240,8 +240,8 @@ public sealed class JsonColdStoreModelSettingsTests
 
         var refused = Assert.Throws<InvalidOperationException>(() =>
             JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(
-                BuildUnvalidatedModel(directory, modelBuilder => ConfigureSecret(modelBuilder, null))));
-        Assert.Contains("Secret.Value", refused.Message);
+                BuildUnvalidatedModel(directory, ComplexConverter)));
+        Assert.Contains("Holder.Where.Street", refused.Message);
 
         var elements = Assert.Throws<InvalidOperationException>(() =>
             JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(
@@ -256,8 +256,11 @@ public sealed class JsonColdStoreModelSettingsTests
     public async Task AConverterOfTheTypeMappingAloneIsRefusedInAContextAlsoAfterTheModelWasCheckedWithoutMappings()
     {
         var directory = TestDirectory("model-mapping-converter");
-        var model = BuildUnvalidatedModel(directory, modelBuilder => SecretValue(modelBuilder));
-        Assert.Null(model.FindEntityType(typeof(Secret))!.FindProperty(nameof(Secret.Value))!.GetValueConverter());
+        // A member of a complex type: there a converter is refused, on a property of an entity it is applied.
+        var model = BuildUnvalidatedModel(directory, modelBuilder =>
+            modelBuilder.Entity<Holder>().ComplexProperty<Address>(e => e.Where, b => { b.Property(i => i.Street); }));
+        Assert.Null(model.FindEntityType(typeof(Holder))!.FindComplexProperty(nameof(Holder.Where))!
+            .ComplexType.FindProperty(nameof(Address.Street))!.GetValueConverter());
         JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(model);
         var builder = new DbContextOptionsBuilder<DbContext>();
         builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
@@ -267,7 +270,7 @@ public sealed class JsonColdStoreModelSettingsTests
         await using var context = new DbContext(builder.Options);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => context.Database.CanConnectAsync());
-        Assert.Contains("Secret.Value", exception.Message);
+        Assert.Contains("Holder.Where.Street", exception.Message);
     }
 
     [Fact]

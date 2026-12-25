@@ -143,6 +143,12 @@ internal sealed partial class JsonColdStoreEntityRecordStore
         WarnAboutReadableCopies(affected);
     }
 
+    // Values can't be converted while their type has records in the old folder layout.
+    internal bool ConversionWaitsForImport =>
+        _modelDescriptor.Entities.Any(entity =>
+            entity.Properties.Any(property => property.Conversion is { Applied: false })
+            && _session.LegacyRecords.EntityHasRecords(entity));
+
     private JsonColdStorePropertyDescriptor[] UnconvertedProperties() =>
         _modelDescriptor.Entities
             .SelectMany(entity => entity.Properties)

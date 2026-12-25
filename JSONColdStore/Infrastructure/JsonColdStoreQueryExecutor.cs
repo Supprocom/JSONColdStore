@@ -1846,13 +1846,10 @@ internal static class JsonColdStoreQueryExecutor
         object left,
         object right)
     {
-        foreach (var keyProperty in entityDescriptor.Key.Properties)
-        {
-            if (!Equals(keyProperty.GetValue(left), keyProperty.GetValue(right)))
-                return false;
-        }
-
-        return true;
+        // As the keys are told apart everywhere else: by the key's comparer, and byte[] by its content.
+        return entityDescriptor.Key.KeysEqual(
+            entityDescriptor.Key.GetKeyValues(left),
+            entityDescriptor.Key.GetKeyValues(right));
     }
 
     private static Type? TryGetSequenceElementType(Type resultType)

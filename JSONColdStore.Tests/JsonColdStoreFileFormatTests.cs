@@ -252,6 +252,11 @@ public sealed class JsonColdStoreFileFormatTests
             modelBuilder.Entity<Item>().HasKey(item => item.Id);
 
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
-            options.UseJsonColdStoreDatabase(directory, configure);
+            options.UseJsonColdStoreDatabase(directory, store =>
+            {
+                // These tests read every item.
+                store.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
+                configure(store);
+            });
     }
 }
