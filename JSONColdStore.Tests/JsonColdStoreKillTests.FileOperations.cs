@@ -2,27 +2,24 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
+using JSONColdStore.CrashApp;
 
 namespace JSONColdStore.Tests;
 
 /// <summary>
 /// The two process-kill runs: a kill before every file operation of a save, and kills at random moments.
 /// Both run in full by default:
-/// <code>dotnet test JSONColdStore.Tests --filter "FullyQualifiedName~JsonColdStoreKillTests" --logger "console;verbosity=detailed"</code>
+/// <code>dotnet test JSONColdStore.Tests --filter "FullyQualifiedName~JsonColdStoreKill" --logger "console;verbosity=detailed"</code>
 /// The number of random kills is 40; JSONCOLDSTORE_KILL_ROUNDS sets another number.
 /// The kill before a chosen file operation needs Linux and a C compiler (CC, cc, gcc or clang): the test compiles
 /// KillBeforeFileOperation.c and loads it into the child process. Elsewhere it is reported as skipped.
 /// A kill is not a power failure: neither run says anything about one.
 /// </summary>
-public sealed partial class JsonColdStoreKillTests
+public abstract partial class JsonColdStoreKillTestBase
 {
-    private const int DefaultRandomKills = 40;
     private const int KilledExitCode = 128 + 9;
 
-    [KillBeforeFileOperationTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void AKillBeforeAnyFileOperationOfASaveLeavesAllOldOrAllNewData(bool transaction)
+    protected void KillBeforeEveryFileOperation(bool transaction)
     {
         var library = CompileKillLibrary();
         var mode = transaction ? "transaction" : "plain";
@@ -57,7 +54,8 @@ public sealed partial class JsonColdStoreKillTests
 
             // A kill before operation K leaves operations 1 to K-1 done.
             var wanted = k > commitAt ? "new" : "old";
-            var check = RunToEnd(StartInfo("accounts-check", Path.Combine(_root, name, "store")));
+            var store = Path.Combine(_root, name, "store");
+            var check = RunCheckHere(store, () => StoreChecks.CheckAccountsAsync(store));
             var right = check.ExitCode == 0 && check.Output.Split('\n').Any(line => line.TrimEnd() == "state " + wanted);
             rows[k] = $"K={k} before '{seen[^1]}': {(right ? "all " + wanted : "WRONG")}";
             if (!right)
@@ -69,42 +67,6 @@ public sealed partial class JsonColdStoreKillTests
         _output.WriteLine($"{mode} save: {total} kills, {commitAt} with all old data wanted, {total - commitAt} with all new, {failures.Count} wrong");
         Assert.True(failures.IsEmpty, string.Join("\n\n", failures));
         Assert.Equal(total, rows.Count);
-    }
-
-    [Fact]
-    public void KillsAtRandomMomentsNeverLeaveAHalfSave()
-    {
-        var rounds = ReadCount("JSONCOLDSTORE_KILL_ROUNDS", DefaultRandomKills);
-        var store = Path.Combine(_root, "random");
-        var random = new Random(Seed);
-        var clock = Stopwatch.StartNew();
-        var floor = 0;
-        var hits = 0;
-        _output.WriteLine($"seed {Seed}, {rounds} kills, 0 to 400 ms after the saving process is ready");
-
-        for (var round = 1; round <= rounds; round++)
-        {
-            var delay = random.Next(0, 401);
-            using var loop = Loop.Start(store, 0);
-            loop.WaitForReady(StartTimeout);
-            Thread.Sleep(delay);
-            loop.Kill();
-
-            var hit = SaveWasHit(store);
-            var returned = Math.Max(floor, loop.LastReturned(0));
-            var check = RunCheck(store, [0]);
-            Assert.True(check.ExitCode == 0, $"round {round}: check failed after kill at {delay} ms\n{check.Output}");
-
-            var number = check.NumberOf(0);
-            Assert.True(number >= returned, $"round {round}: store holds {number}, the last returned was {returned}");
-            if (hit)
-                hits++;
-            floor = number;
-            _output.WriteLine($"round {round}: killed after {delay} ms, last returned {returned}, store {number}, save hit {hit}");
-        }
-
-        _output.WriteLine($"seed {Seed}: {rounds} kills, {hits} provably hit a save, final number {floor}, {clock.Elapsed.TotalSeconds:F0} s");
-        Assert.True(hits > 0, "no kill hit a save, so the run shows nothing");
     }
 
     // A fresh copy of the seeded store, changed by a child process that has the library loaded.

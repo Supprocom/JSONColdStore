@@ -66,7 +66,7 @@ internal static class AccountsAndNotes
 
     // Opens the store for writing, prints "state old", "state new" or "state mixed", and exits 0 only when the data
     // is all old or all new, the index agrees with it, Verify passes and nothing of a save is left behind.
-    public static async Task<int> CheckAsync(string folder)
+    public static async Task<int> CheckAsync(string folder, TextWriter output)
     {
         await using var db = new AccountsDb(folder);
         await db.Database.EnsureCreatedAsync();
@@ -76,8 +76,8 @@ internal static class AccountsAndNotes
         var found = "accounts " + string.Join(";", accounts.Select(x => $"{x.Id}={x.Name}/{x.Version}"))
             + " notes " + string.Join(";", notes.Select(x => $"{x.Id}={x.Text}/{x.Version}"));
         var state = found == Old ? "old" : found == New ? "new" : "mixed";
-        Console.WriteLine(found);
-        Console.WriteLine("state " + state);
+        output.WriteLine(found);
+        output.WriteLine("state " + state);
         var consistent = state != "mixed";
 
         foreach (var name in new[] { "a", "a2", "b", "c" })
@@ -87,20 +87,20 @@ internal static class AccountsAndNotes
             var byScan = accounts.Where(x => x.Name == name).Select(x => x.Id).Order().ToList();
             if (!byIndex.SequenceEqual(byScan))
             {
-                Console.WriteLine($"FAILED index Name={name} returns [{string.Join(",", byIndex)}], scan returns [{string.Join(",", byScan)}]");
+                output.WriteLine($"FAILED index Name={name} returns [{string.Join(",", byIndex)}], scan returns [{string.Join(",", byScan)}]");
                 consistent = false;
             }
         }
 
         var verified = await db.Database.VerifyJsonColdStoreAsync();
-        Console.WriteLine($"verified {verified.VerifiedRecords} records, {verified.VerifiedIndexes} indexes");
+        output.WriteLine($"verified {verified.VerifiedRecords} records, {verified.VerifiedIndexes} indexes");
 
         foreach (var name in new[] { "pending", "staged" })
         {
             var path = Path.Combine(folder, "_transactions", name);
             if (Directory.Exists(path) && Directory.EnumerateFileSystemEntries(path).Any())
             {
-                Console.WriteLine($"FAILED _transactions/{name} is not empty");
+                output.WriteLine($"FAILED _transactions/{name} is not empty");
                 consistent = false;
             }
         }

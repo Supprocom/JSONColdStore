@@ -1,28 +1,32 @@
+using System.Collections;
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using JSONColdStore.CrashApp;
+using JSONColdStore.Storage;
 using Xunit.Abstractions;
 
 namespace JSONColdStore.Tests;
 
-public sealed partial class JsonColdStoreKillTests : IDisposable
+public abstract partial class JsonColdStoreKillTestBase : IDisposable
 {
-    private const int Seed = 20261221;
-    private const int SetSpan = 100_000;
-    private const int DefaultHits = 10;
-    private const int DefaultTwoProcessHits = 5;
-    private const int DefaultLimitMinutes = 5;
-    private const int TwoProcessPauseMs = 100;
-    private static readonly TimeSpan StartTimeout = TimeSpan.FromMinutes(3);
-    private static readonly TimeSpan CheckTimeout = TimeSpan.FromMinutes(3);
-    private static readonly TimeSpan TraceWait = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan SurvivorTimeout = TimeSpan.FromSeconds(60);
+    protected const int Seed = 20261221;
+    protected const int SetSpan = 100_000;
+    protected const int DefaultHits = 10;
+    protected const int DefaultTwoProcessHits = 5;
+    protected const int DefaultLimitMinutes = 5;
+    protected const int TwoProcessPauseMs = 100;
+    protected static readonly TimeSpan StartTimeout = TimeSpan.FromMinutes(3);
+    protected static readonly TimeSpan CheckTimeout = TimeSpan.FromMinutes(3);
+    protected static readonly TimeSpan TraceWait = TimeSpan.FromSeconds(2);
+    protected static readonly TimeSpan SurvivorTimeout = TimeSpan.FromSeconds(60);
 
-    private readonly ITestOutputHelper _output;
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "jsoncoldstore-kill-" + Guid.NewGuid().ToString("N"));
+    protected readonly ITestOutputHelper _output;
+    protected readonly string _root = Path.Combine(Path.GetTempPath(), "jsoncoldstore-kill-" + Guid.NewGuid().ToString("N"));
 
-    public JsonColdStoreKillTests(ITestOutputHelper output)
+    protected JsonColdStoreKillTestBase(ITestOutputHelper output)
     {
         _output = output;
     }
@@ -48,125 +52,18 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
         }
     }
 
-    [Fact]
-    public void KillingASavingProcessLeavesAConsistentStore()
-    {
-        var wanted = ReadCount("JSONCOLDSTORE_KILL_HITS", DefaultHits);
-        var limit = ReadLimit();
-        var store = Path.Combine(_root, "single");
-        var random = new Random(Seed);
-        var clock = Stopwatch.StartNew();
-        var floor = 0;
-        var hits = 0;
-        var ahead = 0;
-        var round = 0;
-        _output.WriteLine($"seed {Seed}, wanted hits {wanted}, limit {limit.TotalMinutes:F0} min, kill after 0 to 150 ms");
+    protected static string JoinLines(IEnumerable<string> lines) => string.Join("\n", lines);
 
-        while (hits < wanted)
-        {
-            Assert.True(clock.Elapsed < limit, $"only {hits} of {wanted} kills hit a save in {round} rounds within {limit.TotalMinutes:F0} min");
-            round++;
-            var delay = random.Next(0, 151);
-            using var loop = Loop.Start(store, 0);
-            loop.WaitForReturned(StartTimeout);
-            Thread.Sleep(delay);
-            loop.Kill();
-
-            var hit = SaveWasHit(store);
-            var returned = Math.Max(floor, loop.LastReturned(0));
-            var check = RunCheck(store, [0]);
-            Assert.True(check.ExitCode == 0, $"round {round}: check failed after kill at {delay} ms\n{check.Output}");
-
-            var number = check.NumberOf(0);
-            Assert.True(number >= returned, $"round {round}: store holds {number}, the last returned was {returned}");
-            if (number > returned)
-                ahead++;
-            if (hit)
-                hits++;
-            floor = number;
-            _output.WriteLine($"round {round}: killed after {delay} ms, last returned {returned}, store {number}, save hit {hit}");
-        }
-
-        _output.WriteLine($"rounds {round}, killed with a save in flight {hits}, committed but not yet reported {ahead}, final number {floor}, {clock.Elapsed.TotalSeconds:F0} s");
-    }
-
-    [Fact]
-    public void KillingOneOfTwoSavingProcessesLeavesTheOtherSaving()
-    {
-        var wanted = ReadCount("JSONCOLDSTORE_KILL_HITS_TWO", DefaultTwoProcessHits);
-        var limit = ReadLimit();
-        var store = Path.Combine(_root, "double");
-        var random = new Random(Seed);
-        var clock = Stopwatch.StartNew();
-        int[] floors = [0, 0];
-        var hits = 0;
-        var round = 0;
-        _output.WriteLine($"seed {Seed}, wanted hits {wanted}, limit {limit.TotalMinutes:F0} min, two processes on one store, each waits {TwoProcessPauseMs} ms between saves, kill after 0 to 150 ms");
-
-        while (hits < wanted)
-        {
-            Assert.True(clock.Elapsed < limit, $"only {hits} of {wanted} kills hit a save in {round} rounds within {limit.TotalMinutes:F0} min");
-            round++;
-            var delay = random.Next(0, 151);
-            var victim = round % 2;
-            var survivor = 1 - victim;
-            using var first = Loop.Start(store, 0, TwoProcessPauseMs);
-            using var second = Loop.Start(store, 1, TwoProcessPauseMs);
-            Loop[] loops = [first, second];
-            first.WaitForReturned(StartTimeout);
-            second.WaitForReturned(StartTimeout);
-            Thread.Sleep(delay);
-
-            // The victim's save is told from the survivor's by the rows it holds: a manifest lists its targets
-            // and a staged file holds its rows, and each set has its own ids. Kill shortly after the victim's traces are seen; only what is on disk after the kill counts.
-            if (WaitForTracesOf(store, victim, TraceWait))
-                Thread.Sleep(random.Next(0, 16));
-
-            loops[victim].Kill();
-            var hit = TracesOf(store, victim);
-
-            var before = loops[survivor].LastReturned(0);
-            var advanced = loops[survivor].WaitForReturnedAfter(before, SurvivorTimeout);
-            loops[survivor].Kill();
-            Assert.True(advanced, $"round {round}: set {survivor} did not save again within {SurvivorTimeout.TotalSeconds:F0} s after set {victim} was killed");
-
-            var check = RunCheck(store, [0, 1]);
-            Assert.True(check.ExitCode == 0, $"round {round}: check failed after kill at {delay} ms\n{check.Output}");
-            for (var set = 0; set < 2; set++)
-            {
-                var returned = Math.Max(floors[set], loops[set].LastReturned(0));
-                var number = check.NumberOf(set);
-                Assert.True(number >= returned, $"round {round}: set {set} holds {number}, the last returned was {returned}");
-                floors[set] = number;
-            }
-
-            if (hit)
-                hits++;
-            _output.WriteLine($"round {round}: killed set {victim} after {delay} ms, set 0 at {floors[0]}, set 1 at {floors[1]}, victim left a save {hit}");
-        }
-
-        _output.WriteLine($"rounds {round}, killed with a save in flight {hits}, final numbers {floors[0]} and {floors[1]}, {clock.Elapsed.TotalSeconds:F0} s");
-    }
-
-    [Fact]
-    public void TheCheckOutputIsReadWhateverTheLineEndings()
-    {
-        Assert.Equal(1, new CheckResult(0, "set 0 counters 10\nnumber 0 1\nconsistent").NumberOf(0));
-        Assert.Equal(12, new CheckResult(0, JoinLines(["set 1 counters 10", "number 1 12", "consistent"])).NumberOf(1));
-    }
-
-    private static string JoinLines(IEnumerable<string> lines) => string.Join("\n", lines);
-
-    private static int ReadCount(string name, int fallback)
+    protected static int ReadCount(string name, int fallback)
     {
         var text = Environment.GetEnvironmentVariable(name);
         return string.IsNullOrWhiteSpace(text) ? fallback : int.Parse(text, CultureInfo.InvariantCulture);
     }
 
-    private static TimeSpan ReadLimit() =>
+    protected static TimeSpan ReadLimit() =>
         TimeSpan.FromMinutes(ReadCount("JSONCOLDSTORE_KILL_MINUTES", DefaultLimitMinutes));
 
-    private static bool SaveWasHit(string store)
+    protected static bool SaveWasHit(string store)
     {
         var pending = Path.Combine(store, "_transactions", "pending");
         var staged = Path.Combine(store, "_transactions", "staged");
@@ -174,7 +71,7 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
             || (Directory.Exists(staged) && Directory.GetDirectories(staged).Length > 0);
     }
 
-    private static bool WaitForTracesOf(string store, int set, TimeSpan timeout)
+    protected static bool WaitForTracesOf(string store, int set, TimeSpan timeout)
     {
         var clock = Stopwatch.StartNew();
         while (clock.Elapsed < timeout)
@@ -189,7 +86,7 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
     }
 
     /// <summary>Whether a manifest or a staged folder of the given set's save is on disk.</summary>
-    private static bool TracesOf(string store, int set)
+    protected static bool TracesOf(string store, int set)
     {
         var pending = Path.Combine(store, "_transactions", "pending");
         var staged = Path.Combine(store, "_transactions", "staged");
@@ -248,7 +145,7 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
         return path;
     }
 
-    private static ProcessStartInfo StartInfo(params string[] arguments)
+    protected static ProcessStartInfo StartInfo(params string[] arguments)
     {
         var published = Environment.GetEnvironmentVariable("JSONCOLDSTORE_CRASH_APP");
         var info = new ProcessStartInfo(string.IsNullOrEmpty(published) ? "dotnet" : published)
@@ -268,12 +165,36 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
         return info;
     }
 
-    private static CheckResult RunCheck(string store, int[] sets)
+    protected static CheckResult RunCheck(string store, int[] sets) =>
+        RunCheckHere(store, () => StoreChecks.CheckAsync(store, sets));
+
+    /// <summary>
+    /// Runs a check in this process. What the library keeps per store path is dropped first, so that nothing is
+    /// answered from memory: the listed record ids, the record hashes and the watch for changed record files.
+    /// </summary>
+    protected static CheckResult RunCheckHere(string store, Func<Task<(int ExitCode, string Output)>> check)
     {
-        return RunToEnd(StartInfo(["check", store, .. sets.Select(s => s.ToString(CultureInfo.InvariantCulture))]));
+        var folder = Path.GetFullPath(store);
+        foreach (var (type, name) in new[] { (typeof(JsonColdStoreRecordStore), "ListedRecordIds"), (typeof(JsonColdStoreHeads), "Kept") })
+        {
+            var kept = (IDictionary)Kept(type, name);
+            foreach (var key in kept.Keys.Cast<object>().Where(key => key.ToString()!.Contains(folder, StringComparison.Ordinal)).ToArray())
+                kept.Remove(key);
+        }
+
+        var watches = (IDictionary)Kept(typeof(JsonColdStoreRecordWatch), "Stores");
+        foreach (var watched in watches.Keys.Cast<string>().Where(key => key.StartsWith(folder, StringComparison.Ordinal)).ToArray())
+            JsonColdStoreRecordWatch.Forget(watched);
+
+        var (code, output) = Task.Run(check).WaitAsync(CheckTimeout).GetAwaiter().GetResult();
+        return new CheckResult(code, output);
+
+        static object Kept(Type type, string name) =>
+            type.GetField(name, BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null)
+                ?? throw new InvalidOperationException(type.Name + " has no " + name + " any more");
     }
 
-    private static CheckResult RunToEnd(ProcessStartInfo info)
+    protected static CheckResult RunToEnd(ProcessStartInfo info)
     {
         using var process = new Process { StartInfo = info };
         var lines = new List<string>();
@@ -304,7 +225,7 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
             return new CheckResult(process.ExitCode, JoinLines(lines));
     }
 
-    private sealed record CheckResult(int ExitCode, string Output)
+    protected sealed record CheckResult(int ExitCode, string Output)
     {
         public int NumberOf(int set)
         {
@@ -314,7 +235,7 @@ public sealed partial class JsonColdStoreKillTests : IDisposable
         }
     }
 
-    private sealed class Loop : IDisposable
+    protected sealed class Loop : IDisposable
     {
         private readonly Process _process;
         private readonly List<string> _lines = [];
