@@ -33,8 +33,9 @@ public sealed partial class JsonColdStoreKillTests
         // One run without a kill counts the operations and shows where the manifest is renamed into place.
         var (whole, operations) = ChangeUnderLibrary(library, seed, "whole", transaction, killAt: 0);
         Assert.True(whole.ExitCode == 0, "the save without a kill failed\n" + whole.Output);
-        var commit = Assert.Single(
-            operations.Select(line => ManifestRename().Match(line)).Where(match => match.Success).ToArray());
+        var renames = operations.Select(line => ManifestRename().Match(line)).Where(match => match.Success).ToArray();
+        Assert.True(renames.Length == 1, "no single rename of the manifest among these operations:\n" + string.Join("\n", operations));
+        var commit = renames[0];
         var commitAt = int.Parse(commit.Groups[1].Value, CultureInfo.InvariantCulture);
         var total = operations.Length;
         _output.WriteLine($"{mode} save: {total} file operations, the manifest's rename is number {commitAt}");

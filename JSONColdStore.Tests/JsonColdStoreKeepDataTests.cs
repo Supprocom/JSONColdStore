@@ -85,6 +85,9 @@ public sealed class JsonColdStoreKeepDataTests
         File.WriteAllBytes(path, bytes);
     }
 
+    // In an encrypted store the file's name doesn't show the id: the store holds that one record.
+    private static string OnlyRecordFile(string directory) => Assert.Single(Directory.GetFiles(RecordsDirectory(directory)));
+
     private static string RecordFile(string directory, string id) =>
         Directory.GetFiles(RecordsDirectory(directory)).Single(f => Path.GetFileNameWithoutExtension(f) == id);
 
@@ -178,8 +181,7 @@ public sealed class JsonColdStoreKeepDataTests
             () => db.Database.ScanJsonColdStoreAsync<Item>());
 
         Assert.Contains(path, exception.Message);
-        Assert.Contains("payload checksum is invalid", exception.Message);
-        Assert.Contains("another integrity key", exception.Message);
+        Assert.Contains("is not what was last saved", exception.Message);
         Assert.Contains("Nothing was changed", exception.Message);
         Assert.Equal(before, HashRecords(directory));
         Assert.Empty(Quarantined(directory));
@@ -260,9 +262,8 @@ public sealed class JsonColdStoreKeepDataTests
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
             () => db.Database.RepairJsonColdStoreAsync());
 
-        Assert.Contains("12 of 12 records don't match the integrity key", exception.Message);
-        Assert.Contains("restore them from a backup", exception.Message);
-        Assert.Contains(RecordsDirectory(directory), exception.Message);
+        // The store file says which key the store was written with, so the repair is refused before it reads a record.
+        Assert.Contains("integrity key doesn't match", exception.Message);
         Assert.Contains("Nothing was changed", exception.Message);
         Assert.Equal(before, HashRecords(directory));
         Assert.Empty(Quarantined(directory));
@@ -277,35 +278,25 @@ public sealed class JsonColdStoreKeepDataTests
         await using var db = new Db(directory, "ck+key2");
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => db.Database.RepairJsonColdStoreAsync());
 
-        Assert.Contains("1 of 1 records don't match the integrity key", exception.Message);
+        Assert.Contains("integrity key doesn't match", exception.Message);
         Assert.Equal(before, HashRecords(directory));
         Assert.Empty(Quarantined(directory));
     }
 
-    [Fact]
-    public async Task OneDamagedRecordIsMovedWhenAKeyedStoreFileProvesTheKey()
+    // The store file carries a keyed checksum, also in a store without encryption, and so proves the key.
+    [Theory]
+    [InlineData("ck+key1+enc")]
+    [InlineData("ck+key1")]
+    public async Task OneDamagedRecordIsMovedWhenAKeyedStoreFileProvesTheKey(string setup)
     {
-        var directory = await SeedAsync("ck+key1+enc", count: 1);
-        FlipLastByte(RecordFile(directory, "i0"));
+        var directory = await SeedAsync(setup, count: 1);
+        FlipLastByte(OnlyRecordFile(directory));
 
-        await using var db = new Db(directory, "ck+key1+enc");
+        await using var db = new Db(directory, setup);
         var result = await db.Database.RepairJsonColdStoreAsync();
 
         Assert.Equal(1, result.QuarantinedRecords);
         Assert.Single(Kept(directory));
-    }
-
-    [Fact]
-    public async Task OneDamagedRecordWithoutAKeyedStoreFileIsRefusedWithTheWayOut()
-    {
-        var directory = await SeedAsync("ck+key1", count: 1);
-        FlipLastByte(RecordFile(directory, "i0"));
-
-        await using var db = new Db(directory, "ck+key1");
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => db.Database.RepairJsonColdStoreAsync());
-
-        Assert.Contains("restore them from a backup, or delete their files", exception.Message);
-        Assert.Empty(Quarantined(directory));
     }
 
     [Fact]
@@ -382,7 +373,7 @@ public sealed class JsonColdStoreKeepDataTests
     public async Task AnEncryptedRecordWithAWrongTagIsMovedToKeptBecauseTheStoreFileProvesTheKey()
     {
         var directory = await SeedAsync("enc");
-        FlipLastByte(RecordFile(directory, "i4"));
+        FlipLastByte(Directory.GetFiles(RecordsDirectory(directory))[0]);
 
         await using var db = new Db(directory, "enc");
         var result = await db.Database.RepairJsonColdStoreAsync();

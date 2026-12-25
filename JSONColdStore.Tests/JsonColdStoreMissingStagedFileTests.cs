@@ -271,7 +271,9 @@ public sealed class JsonColdStoreMissingStagedFileTests
             await using (var context = NewContext(root, encrypted))
             {
                 var result = await context.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
-                Assert.Contains(result.AddedFiles, path => Path.GetFileName(path) == Path.GetFileName(TargetOf(root, entry, 0)));
+                Assert.True(
+                    result.AddedFiles.Any(path => Path.GetFileName(path) == Path.GetFileName(TargetOf(root, entry, 0))),
+                    $"added: {string.Join(", ", result.AddedFiles)}; changed: {string.Join(", ", result.ChangedFiles)}; wanted {TargetOf(root, entry, 0)}");
                 Assert.Contains(result.ChangedFiles, path => Path.GetFileName(path) == Path.GetFileName(TargetOf(root, entry, 1)));
             }
         }

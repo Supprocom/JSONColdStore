@@ -322,6 +322,8 @@ public sealed class JsonColdStoreSealedStoreTests
             options.UseJsonColdStoreDatabase(directory, builder =>
             {
                 builder.UseFsyncOnWrite(false);
+                // These tests read whole sets.
+                builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
                 if (key is not null)
                     builder.UseEncryptionKey(key);
                 if (integrity is not null)

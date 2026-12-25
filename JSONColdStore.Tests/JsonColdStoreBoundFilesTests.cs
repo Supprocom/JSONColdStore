@@ -37,7 +37,7 @@ public sealed class JsonColdStoreBoundFilesTests
         var file = which switch
         {
             "record" => Directory.GetFiles(Records(directory)).Order(StringComparer.Ordinal).First(),
-            "index" => Directory.GetFiles(Path.Combine(Entity(directory), "indexes")).Order(StringComparer.Ordinal).First(),
+            "index" => CityIndex(directory),
             _ => Path.Combine(Entity(directory), "hashes.json"),
         };
         var earlier = await File.ReadAllBytesAsync(file);
@@ -258,7 +258,7 @@ public sealed class JsonColdStoreBoundFilesTests
         var directory = await NewStoreAsync(key);
         Action<JsonColdStoreOptionsBuilder> both = builder =>
         {
-            Configure(Plain, key).Apply(builder);
+            Listing(key)(builder);
             builder.UseIntegrityKey(integrity);
         };
 
@@ -367,7 +367,7 @@ public sealed class JsonColdStoreBoundFilesTests
         {
             "model" => Path.Combine(directory, "_model.json"),
             "hashes" => Path.Combine(Entity(directory), "hashes.json"),
-            _ => Directory.GetFiles(Path.Combine(Entity(directory), "indexes")).Order(StringComparer.Ordinal).First(),
+            _ => CityIndex(directory),
         };
         byte[] earlier;
         if (which == "model")
@@ -402,7 +402,9 @@ public sealed class JsonColdStoreBoundFilesTests
         else
             await File.WriteAllBytesAsync(file, earlier);
 
-        // A save reads each of these documents, so without the repair it stops.
+        // A save reads each of these documents, so without the repair it stops. A removed index is the exception: it
+        // is built again from the records.
+        if (!(which == "index" && removed))
         await using (var context = Open(directory, key))
         {
             context.Customers.Add(NewCustomer(20));
@@ -455,7 +457,7 @@ public sealed class JsonColdStoreBoundFilesTests
     {
         using var key = NewKey();
         var directory = await NewStoreAsync(key);
-        await RewriteInTheFirstFormatAsync(directory, key, storeFileEncrypted: true);
+        await RewriteInTheFirstFormatAsync(directory, Options(directory, key), storeFileEncrypted: true);
         var options = Options(directory, key);
         var damaged = Directory.GetFiles(Records(directory)).Order(StringComparer.Ordinal).First();
         var place = JsonColdStoreFilePath.In(directory, damaged);
@@ -499,7 +501,7 @@ public sealed class JsonColdStoreBoundFilesTests
         using var key = NewKey();
         var directory = await NewStoreAsync(key);
         if (firstFormat)
-            await RewriteInTheFirstFormatAsync(directory, key, storeFileEncrypted: true);
+            await RewriteInTheFirstFormatAsync(directory, Options(directory, key), storeFileEncrypted: true);
         File.Delete(Path.Combine(directory, "_store.json"));
         var before = Snapshot(directory);
 
@@ -589,12 +591,11 @@ public sealed class JsonColdStoreBoundFilesTests
     }
 
     // The files of a store as the first format has them: no binding, and nothing of the newer format beside them.
-    private static async Task RewriteInTheFirstFormatAsync(
+    internal static async Task RewriteInTheFirstFormatAsync(
         string directory,
-        JsonColdStoreEncryptionKey key,
+        JsonColdStoreOptions options,
         bool storeFileEncrypted)
     {
-        var options = Options(directory, key);
         foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).ToArray())
         {
             var bytes = await File.ReadAllBytesAsync(file);
@@ -652,7 +653,7 @@ public sealed class JsonColdStoreBoundFilesTests
     {
         using var key = NewKey();
         var directory = await NewStoreAsync(key);
-        await RewriteInTheFirstFormatAsync(directory, key, storeFileEncrypted);
+        await RewriteInTheFirstFormatAsync(directory, Options(directory, key), storeFileEncrypted);
 
         // The hashes are of the files as they were before the rewrite, so they are left to the conversion.
         await using var context = Open(directory, key);
@@ -669,7 +670,7 @@ public sealed class JsonColdStoreBoundFilesTests
     {
         using var key = NewKey();
         var directory = await NewStoreAsync(key);
-        await RewriteInTheFirstFormatAsync(directory, key, storeFileEncrypted: true);
+        await RewriteInTheFirstFormatAsync(directory, Options(directory, key), storeFileEncrypted: true);
         var options = Options(directory, key);
         var first = options with { Encryption = options.Encryption! with { KeyId = "first" } };
         foreach (var file in Directory.GetFiles(Records(directory)).Append(Path.Combine(directory, "_model.json")))
@@ -680,7 +681,7 @@ public sealed class JsonColdStoreBoundFilesTests
 
         StoreContext OpenAs(string? keyId) => new(directory, builder =>
         {
-            Configure(Plain, key).Apply(builder);
+            Listing(key)(builder);
             builder.UseEncryption(new JsonColdStoreEncryptionOptions { Key = key, KeyId = keyId });
         });
         var before = Snapshot(directory);
@@ -727,6 +728,11 @@ public sealed class JsonColdStoreBoundFilesTests
         await context.SaveChangesAsync();
         return directory;
     }
+
+    // The index that the query on City reads.
+    private static string CityIndex(string directory) =>
+        Directory.GetFiles(Path.Combine(Entity(directory), "indexes")).Single(file =>
+            JsonColdStoreNameEncoder.DecodePathSegment(Path.GetFileNameWithoutExtension(file)) == "City");
 
     private static string Entity(string directory) =>
         Directory.GetDirectories(Path.Combine(directory, "entities")).Single();

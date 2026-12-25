@@ -43,7 +43,11 @@ public sealed class JsonColdStoreQuarantineNameTests
         {
         }
 
-        Assert.Equal(original, await File.ReadAllTextAsync(note));
+        // The note now names the record as an encrypted store does, without the key.
+        var folder = original[..(original.LastIndexOf('/') + 1)];
+        var noted = await File.ReadAllTextAsync(note);
+        Assert.StartsWith(folder + "t_", noted, StringComparison.Ordinal);
+        Assert.DoesNotContain(Path.GetFileNameWithoutExtension(original), noted, StringComparison.Ordinal);
         Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(await File.ReadAllBytesAsync(kept)));
     }
 }

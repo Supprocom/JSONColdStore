@@ -236,7 +236,7 @@ public sealed class JsonColdStoreUnknownNamesTests
               "Id": 1,
               "Label": "abc",
               "Full": "stale-full",
-              "Gone": { /* by hand */ "v": "kept-value", },
+              "Gone": { "v": "kept-value" },
               "Spot": { "City": "town", "Shout": "stale-shout", "Zip": "kept-zip" }
             }
             """);

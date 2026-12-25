@@ -394,6 +394,7 @@ public sealed class JsonColdStoreExchangedPathTests : IDisposable
             optionsBuilder.UseJsonColdStoreDatabase(store, builder =>
             {
                 _ = Configure(builder);
+                _ = builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans);
                 if (key is not null)
                     _ = builder.UseEncryptionKey(key);
             });

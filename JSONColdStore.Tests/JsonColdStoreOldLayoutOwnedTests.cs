@@ -61,6 +61,14 @@ public sealed class JsonColdStoreOldLayoutOwnedTests : IDisposable
         await File.WriteAllTextAsync(OldFile, record);
     }
 
+    // The record files of the old layout; an encrypted store renames them.
+    private string[] OldFiles() =>
+        Directory.Exists(Path.GetDirectoryName(OldFile))
+            ? Directory.GetFiles(Path.GetDirectoryName(OldFile)!, "*.json")
+                .Where(file => !Path.GetFileName(file).StartsWith('_'))
+                .ToArray()
+            : [];
+
     private async Task ImportAsync(bool encrypted)
     {
         await using var context = new Db(_directory, encrypted);
@@ -72,7 +80,7 @@ public sealed class JsonColdStoreOldLayoutOwnedTests : IDisposable
 
     private async Task AssertStoredAsync(bool encrypted, string expected, int records)
     {
-        Assert.False(File.Exists(OldFile));
+        Assert.Empty(OldFiles());
         await using var context = new Db(_directory, encrypted);
         Assert.Equal(expected, Show(await context.People.SingleAsync()));
         Assert.Equal(records, (await context.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
@@ -121,6 +129,15 @@ public sealed class JsonColdStoreOldLayoutOwnedTests : IDisposable
         {
             context.Add(new Person { Id = 1, Name = "Iva", Home = new Address { City = "Zadar" } });
             await context.SaveChangesAsync();
+        }
+
+        // A file added by hand to a store with a key is refused. An earlier version wrote its files in the first format.
+        if (encrypted)
+        {
+            var options = new JsonColdStoreOptionsBuilder(_directory)
+                .UseEncryptionKey(JsonColdStoreEncryptionKey.FromBytes(Enumerable.Repeat((byte)3, 32).ToArray()))
+                .Build();
+            await JsonColdStoreBoundFilesTests.RewriteInTheFirstFormatAsync(_directory, options, storeFileEncrypted: true);
         }
 
         await WriteOldAsync(OldRecord);
@@ -181,7 +198,8 @@ public sealed class JsonColdStoreOldLayoutOwnedTests : IDisposable
         await WriteOldAsync(OldRecord);
 
         await using (var context = new Db(_directory, encrypted))
-            await context.People.ExecuteUpdateAsync(set => set.SetProperty(person => person.Name, "Iva"));
+            await context.People.Where(person => person.Id == 1)
+                .ExecuteUpdateAsync(set => set.SetProperty(person => person.Name, "Iva"));
 
         await AssertStoredAsync(encrypted, "Iva|Split|a,b", records: 4);
     }
@@ -199,7 +217,7 @@ public sealed class JsonColdStoreOldLayoutOwnedTests : IDisposable
             await context.SaveChangesAsync();
         }
 
-        Assert.False(File.Exists(OldFile));
+        Assert.Empty(OldFiles());
         await using var read = new Db(_directory, encrypted);
         Assert.Empty(await read.People.ToListAsync());
         Assert.Equal(0, (await read.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
@@ -214,7 +232,14 @@ public sealed class JsonColdStoreOldLayoutOwnedTests : IDisposable
         await WriteOldAsync("""{"id":1,"home":{"city":"Split"},"lines":[{"id":7,"text":"a"},{"id":7,"text":"b"}]}""");
         await using (var context = new Db(_directory, encrypted))
             await Assert.ThrowsAsync<InvalidDataException>(() => context.Database.EnsureCreatedAsync());
-        Assert.True(File.Exists(OldFile));
+        Assert.Single(OldFiles());
+        // Neither the owner nor the first line was stored.
+        await using (var context = new Db(_directory, encrypted))
+            Assert.Equal(0, (await context.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
+
+        // A store with a key refuses a file changed by hand, so the file is mended only in the plain one.
+        if (encrypted)
+            return;
 
         await WriteOldAsync(OldRecord);
         await ImportAsync(encrypted);
