@@ -109,7 +109,7 @@ public sealed class JsonColdStoreUnknownNamesTests
 
         await using var again = Open<Before>();
         var entries = (await again.Set<Note>().FindAsync(1))!.Entries;
-        Assert.Equal(["second", null, "first"], entries.Select(entry => entry.Name).ToArray());
+        Assert.Equal((IEnumerable<string?>)["second", null, "first"], entries.Select(entry => entry.Name));
     }
 
     [Fact]

@@ -240,7 +240,7 @@ public sealed class JsonColdStoreModelSettingsTests
 
         var refused = Assert.Throws<InvalidOperationException>(() =>
             JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(
-                BuildUnvalidatedModel(directory, EncryptingSecret)));
+                BuildUnvalidatedModel(directory, modelBuilder => ConfigureSecret(modelBuilder, null))));
         Assert.Contains("Secret.Value", refused.Message);
 
         var elements = Assert.Throws<InvalidOperationException>(() =>
