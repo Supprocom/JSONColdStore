@@ -414,18 +414,19 @@ public sealed class JsonColdStoreKeyedJournalTests
         return file;
     }
 
-    // Takes away write access to a folder; on Windows, holds a file in it that the commit has to replace.
+    // Takes away write access to a folder; on Windows, holds the files in it, one of which the commit has to replace.
+    // All of them: the names of an encrypted store depend on its random id, so the first one can be any record's.
     private sealed class FolderBlocker(string directory) : IDisposable
     {
-        private FileStream? _handle;
+        private readonly List<FileStream> _handles = [];
         private bool _blocked;
 
         internal void Block()
         {
             if (OperatingSystem.IsWindows())
             {
-                var held = Directory.EnumerateFiles(directory).Order(StringComparer.Ordinal).First();
-                _handle = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.Read);
+                foreach (var held in Directory.GetFiles(directory))
+                    _handles.Add(new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.Read));
             }
             else
             {
@@ -440,8 +441,9 @@ public sealed class JsonColdStoreKeyedJournalTests
             if (!_blocked)
                 return;
 
-            _handle?.Dispose();
-            _handle = null;
+            foreach (var handle in _handles)
+                handle.Dispose();
+            _handles.Clear();
             if (!OperatingSystem.IsWindows())
                 File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
