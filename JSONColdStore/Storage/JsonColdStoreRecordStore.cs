@@ -503,6 +503,15 @@ internal sealed class JsonColdStoreRecordStore
         if (missing.Length > 0)
             missing = MissingRecordIds(segment, present, SavedHashes(segment, reload: true));
 
+        // A read that stops names the first few and counts the rest.
+        if (onMissing is null && missing.Length > 1 && !JsonColdStoreCommitSequence.HasPendingManifest(_options))
+        {
+            throw ListedRecordsHaveNoFile(
+                JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, "entities", segment, "records"),
+                segment,
+                missing);
+        }
+
         foreach (var recordId in missing)
         {
             var path = JsonColdStorePathValidator.GetSafeChildPath(
@@ -1062,6 +1071,19 @@ internal sealed class JsonColdStoreRecordStore
         return [.. missing.Order(StringComparer.Ordinal)];
     }
 
+    // The ids are keys, which a sealed name doesn't show: the files are named.
+    private InvalidDataException ListedRecordsHaveNoFile(string records, string segment, string[] missing)
+    {
+        var names = JsonColdStoreRecordNames.For(_options, segment);
+        var files = missing.Take(5)
+            .Select(recordId => names.Name(recordId) + JsonColdStoreRecordFiles.EnvelopeExtension);
+        return new InvalidDataException(
+            $"Records listed as saved have no file in '{records}': {string.Join(", ", files)}"
+            + (missing.Length > 5 ? $" and {missing.Length - 5} more. " : ". ")
+            + "Restore the whole store from a backup, or call RepairJsonColdStoreAsync(takeFilesAsTheyAre: "
+            + "true) to keep the files as they are now. Nothing was changed.");
+    }
+
     private void VerifyNoRecordIsMissing(string entitiesDirectory)
     {
         foreach (var entity in Directory.EnumerateDirectories(entitiesDirectory))
@@ -1080,15 +1102,7 @@ internal sealed class JsonColdStoreRecordStore
 
             if (missing.Length > 0)
             {
-                // The ids are keys, which a sealed name doesn't show: the files are named.
-                var names = JsonColdStoreRecordNames.For(_options, segment);
-                var files = missing.Take(5)
-                    .Select(recordId => names.Name(recordId) + JsonColdStoreRecordFiles.EnvelopeExtension);
-                throw new InvalidDataException(
-                    $"Records listed as saved have no file in '{records}': {string.Join(", ", files)}"
-                    + (missing.Length > 5 ? $" and {missing.Length - 5} more. " : ". ")
-                    + "Restore the whole store from a backup, or call RepairJsonColdStoreAsync(takeFilesAsTheyAre: "
-                    + "true) to keep the files as they are now. Nothing was changed.");
+                throw ListedRecordsHaveNoFile(records, segment, missing);
             }
         }
     }
