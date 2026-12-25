@@ -2,6 +2,7 @@ using System.Diagnostics;
 using JSONColdStore.CrashApp;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace JSONColdStore.Tests;
 
@@ -593,7 +594,7 @@ public sealed class JsonColdStoreConcurrencyTokenTests
         protected override void OnConfiguring(DbContextOptionsBuilder options)
         {
             if (ownServices)
-                options.EnableServiceProviderCaching(false);
+                options.EnableServiceProviderCaching(false).ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
             if (inMemory)
                 options.UseInMemoryDatabase(directory);
             else

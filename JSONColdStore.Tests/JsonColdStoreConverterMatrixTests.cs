@@ -5,6 +5,7 @@ using System.Net.NetworkInformation;
 using System.Linq.Expressions;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
@@ -116,6 +117,8 @@ public sealed class JsonColdStoreConverterMatrixTests
                     .UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
             builder.ReplaceService<IModelCacheKeyFactory, MatrixKeyFactory>();
             builder.EnableServiceProviderCaching(true);
+            // The classes of one run have more than twenty providers between them.
+            builder.ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
             var key = place + "|" + typeof(T).FullName + "|" + provider.FullName;
             var text = new StringBuilder();
 

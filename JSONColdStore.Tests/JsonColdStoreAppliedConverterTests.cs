@@ -1,6 +1,7 @@
 using JSONColdStore.Infrastructure;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
@@ -436,6 +437,7 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
             .LogTo(_log.Add, Microsoft.Extensions.Logging.LogLevel.Warning)
             .EnableSensitiveDataLogging()
             .ReplaceService<IModelCacheKeyFactory, ModeKeyFactory>()
+            .ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options;
         return new NoteContext(options, mode);
     }

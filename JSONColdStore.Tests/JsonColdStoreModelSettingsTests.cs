@@ -2,6 +2,7 @@ using System.Text;
 using JSONColdStore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
@@ -266,6 +267,7 @@ public sealed class JsonColdStoreModelSettingsTests
         builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
         builder.UseModel(model);
         builder.ReplaceService<ITypeMappingSource, RotMappingSource>();
+        builder.ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
 
         await using var context = new DbContext(builder.Options);
 
@@ -484,6 +486,7 @@ public sealed class JsonColdStoreModelSettingsTests
         var builder = new DbContextOptionsBuilder<ModelContext>();
         builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
         builder.ReplaceService<IModelCacheKeyFactory, KeyFactory>();
+        builder.ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
         return new ModelContext(builder.Options, key, build, conventions);
     }
 

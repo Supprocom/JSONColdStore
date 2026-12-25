@@ -1,5 +1,6 @@
 using JSONColdStore.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 
@@ -13,6 +14,7 @@ internal static class JsonColdStoreTestModels
         var options = new DbContextOptionsBuilder<ConfiguredContext>()
             .UseJsonColdStoreDatabase(Path.Combine(Path.GetTempPath(), "jcs-model-" + Guid.NewGuid().ToString("N")))
             .EnableServiceProviderCaching(false)
+            .ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options;
         return new ConfiguredContext(options, configure).Model;
     }
