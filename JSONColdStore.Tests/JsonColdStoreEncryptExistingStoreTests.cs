@@ -832,8 +832,14 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
         Assert.False((await GetDiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
 
-    [Fact]
-    public async Task AConversionStoppedAfterEveryBatchAndStepIsFinishedByTheNextOpen()
+    // xunit runs the tests of one class one after another, so the longest one has a class of its own.
+    public sealed class Part2
+    {
+        [Fact]
+        public Task AConversionStoppedAfterEveryBatchAndStepIsFinishedByTheNextOpen() => StopAfterEveryBatchAndStepAsync();
+    }
+
+    private static async Task StopAfterEveryBatchAndStepAsync()
     {
         var steps = new List<string>();
         var counted = await BuildPlainStoreAsync(Variant.Plain);
