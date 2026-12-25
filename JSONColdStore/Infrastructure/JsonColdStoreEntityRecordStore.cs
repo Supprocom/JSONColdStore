@@ -54,6 +54,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     private readonly JsonColdStoreJournalBatch _batch;
     private readonly JsonColdStoreStampStore _stampStore;
     private bool _commitEachOperation;
+    // Set for an import that must run before the values can be converted.
+    private bool _importsBeforeConverting;
     private readonly HashSet<string> _staleIndexes = new(StringComparer.Ordinal);
     private readonly HashSet<string> _entitiesWithCheckedIndexFiles = new(StringComparer.Ordinal);
     private bool _modelCatalogValidatedForReads;
@@ -1578,6 +1580,7 @@ internal sealed partial class JsonColdStoreEntityRecordStore
     internal async Task<int> ImportLegacyRecordsAsync(
         CancellationToken cancellationToken = default)
     {
+        _importsBeforeConverting = ConversionWaitsForImport;
         await EnsureModelCatalogAsync(createIfMissing: true, cancellationToken);
         var imported = 0;
 
@@ -2443,7 +2446,8 @@ internal sealed partial class JsonColdStoreEntityRecordStore
             if (_modelCatalogValidatedForWrites)
                 return;
 
-            await ConvertStoredValuesAsync(cancellationToken);
+            if (!_importsBeforeConverting)
+                await ConvertStoredValuesAsync(cancellationToken);
             await RebuildIndexesOfOldStoreAsync(cancellationToken);
             if (_batch.ModelCatalogInLine)
             {

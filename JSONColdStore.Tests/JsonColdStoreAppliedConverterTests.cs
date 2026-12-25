@@ -106,8 +106,19 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
                     var batch = await store.BuildConversionBatchAsync(CancellationToken.None);
                     var entry = await session.Records.Journal.StageAsync(batch!);
                     steps = entry.Manifest.Operations.Length;
-                    await session.Records.Journal.ReplayAsync(
-                        entry.Manifest with { Operations = entry.Manifest.Operations.Take(done).ToArray() });
+                    // As a kill leaves it: the manifest is there and the first steps are applied.
+                    foreach (var operation in entry.Manifest.Operations.Take(done))
+                    {
+                        var target = Path.Combine([_root, .. operation.Target]);
+                        if (operation.Action != JsonColdStoreJournal.PublishAction)
+                        {
+                            File.Delete(target);
+                            continue;
+                        }
+
+                        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                        File.Move(Path.Combine([_root, .. operation.Staged!]), target, overwrite: true);
+                    }
                 }
 
                 await using (var context = NewContext(Mode.Converted))
@@ -176,7 +187,7 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
     public async Task OnlyAStoreWithConvertedValuesGetsTheHigherFormatVersion()
     {
         await SeedUnconverted();
-        Assert.Contains("\"formatVersion\":1", ModelFile());
+        Assert.Equal(1, ModelFormatVersion());
 
         await using (var context = NewContext(Mode.Converted))
         {
@@ -184,7 +195,7 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
             await context.SaveChangesAsync();
         }
 
-        Assert.Contains("\"formatVersion\":2", ModelFile());
+        Assert.Equal(2, ModelFormatVersion());
     }
 
     // The conversion and the one-time rebuild of the indexes both write the store file, in one save.
@@ -351,6 +362,12 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
 
     private string ModelFile() => File.ReadAllText(Path.Combine(_root, "_model.json"));
 
+    private int ModelFormatVersion()
+    {
+        using var model = System.Text.Json.JsonDocument.Parse(ModelFile());
+        return model.RootElement.GetProperty("formatVersion").GetInt32();
+    }
+
     private async Task SeedUnconverted()
     {
         await using var context = NewContext(Mode.Marked);
@@ -414,7 +431,8 @@ public sealed class JsonColdStoreAppliedConverterTests : IDisposable
         var options = new DbContextOptionsBuilder<NoteContext>()
             .UseJsonColdStoreDatabase(
                 _root,
-                store => store.UseFsyncOnWrite(false).UseSnapshots(true, TimeSpan.FromHours(1), 3))
+                store => store.UseFsyncOnWrite(false).UseSnapshots(true, TimeSpan.FromHours(1), 3)
+                    .UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans))
             .LogTo(_log.Add, Microsoft.Extensions.Logging.LogLevel.Warning)
             .EnableSensitiveDataLogging()
             .ReplaceService<IModelCacheKeyFactory, ModeKeyFactory>()

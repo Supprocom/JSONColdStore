@@ -315,7 +315,10 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         JsonColdStoreWriterOpenLog.Report(session, _logger);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
         await entityStore.ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(cancellationToken).ConfigureAwait(false);
-        await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
+        // Records of the old layout come over first, as they are: the values of a type that has some are converted
+        // by a save after that. The import brings _model.json in line itself.
+        if (!entityStore.ConversionWaitsForImport)
+            await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.ImportLegacyRecordsAsync(cancellationToken).ConfigureAwait(false);
         JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
     }

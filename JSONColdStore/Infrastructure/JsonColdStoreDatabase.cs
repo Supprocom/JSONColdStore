@@ -160,6 +160,7 @@ internal sealed class JsonColdStoreDatabase : IDatabase
         entityStore.ReplacedOwnedEntries = JsonColdStoreUnknownNames.ReplacedOwned(entries);
 
         ThrowIfFolderNameTooLong(entries, modelDescriptor);
+        ThrowIfKeyHasHalfCharacter(entries);
         // A transaction holds the writer lock from its start to its commit, so comparing here is enough there.
         await JsonColdStoreConcurrencyTokens.ApplyAsync(entityStore.Options, entries, modelDescriptor, entityStore, cancellationToken);
         ThrowIfRequiredValueMissing(entries);
@@ -259,6 +260,31 @@ internal sealed class JsonColdStoreDatabase : IDatabase
                     $"The name of the JSONColdStore entity '{descriptor.EntityName}' is too long: its folder name would "
                     + $"have {folderLength} characters, and at most {JsonColdStoreNameEncoder.MaxFileNameLength} are "
                     + "possible. Nothing was saved.",
+                    [entry]);
+            }
+        }
+    }
+
+    // Before anything makes a file name of such a key: no name can be made of it.
+    private static void ThrowIfKeyHasHalfCharacter(IEnumerable<IUpdateEntry> entries)
+    {
+        foreach (var entry in entries)
+        {
+            if (entry.EntityState is not (EntityState.Added or EntityState.Modified or EntityState.Deleted))
+                continue;
+
+            var half = entry.EntityType.FindPrimaryKey()?.Properties.FirstOrDefault(property =>
+                entry.GetCurrentValue(property) switch
+                {
+                    string text => JsonColdStoreHalfCharacters.HasLoneSurrogate(text),
+                    char character => char.IsSurrogate(character),
+                    _ => false,
+                });
+            if (half is not null)
+            {
+                throw new DbUpdateException(
+                    $"The key property '{half.Name}' of '{entry.EntityType.DisplayName()}' has half of a two-part "
+                    + "character, which is stored as another character. Nothing was saved.",
                     [entry]);
             }
         }

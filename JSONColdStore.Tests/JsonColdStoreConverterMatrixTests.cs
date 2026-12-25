@@ -127,7 +127,7 @@ public sealed class JsonColdStoreConverterMatrixTests
             }
 
             await using (var context = new MatrixContext<T>(builder.Options, place, key, provider))
-                text.Append(await Read(context, place, values));
+                text.Append(await Read(context, place, values, memory));
 
             return text.ToString();
         }
@@ -144,6 +144,8 @@ public sealed class JsonColdStoreConverterMatrixTests
 
     private static void Add<T>(MatrixContext<T> context, string place, T[] values)
     {
+        // A bool has two values: each key is added once, also where the samples repeat one.
+        var keys = new HashSet<T>();
         for (var i = 0; i < values.Length; i++)
         {
             switch (place)
@@ -155,10 +157,12 @@ public sealed class JsonColdStoreConverterMatrixTests
                     context.Add(new Indexed<T> { Id = i + 1, P = values[i] });
                     break;
                 case "key":
-                    context.Add(new Keyed<T> { Id = values[i], Name = "n" + i });
+                    if (keys.Add(values[i]))
+                        context.Add(new Keyed<T> { Id = values[i], Name = "n" + i });
                     break;
                 case "foreign-key":
-                    context.Add(new Principal<T> { Id = values[i] });
+                    if (keys.Add(values[i]))
+                        context.Add(new Principal<T> { Id = values[i] });
                     context.Add(new Dependent<T> { Id = i + 1, ParentId = values[i] });
                     break;
                 case "nullable":
@@ -171,55 +175,89 @@ public sealed class JsonColdStoreConverterMatrixTests
         }
     }
 
-    private static async Task<string> Read<T>(MatrixContext<T> context, string place, T[] values)
+    private static async Task<string> Read<T>(MatrixContext<T> context, string place, T[] values, bool memory)
     {
+        // InMemory compares byte[] by reference in Contains and in a join; this provider compares the content, as a
+        // database does (and as both do for ==). There the answer is worked out from InMemory's rows.
+        var byContent = memory && typeof(T) == typeof(byte[]);
         var a = values[0];
         var b = values[1];
         var list = new List<T> { values[0], values[2] };
         var text = new StringBuilder();
+        // InMemory can't order values without an order of their own (byte[], Uri, IPAddress, PhysicalAddress), so
+        // there is nothing to compare an OrderBy on them with.
+        var ordered = typeof(IComparable).IsAssignableFrom(Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T));
         switch (place)
         {
             case "ordinary":
                 text.Append(Show((await context.Set<Ordinary<T>>().OrderBy(e => e.Id).ToListAsync()).Select(e => e.P)));
-                text.Append(Show((await context.Set<Ordinary<T>>().OrderBy(e => e.P).ToListAsync()).Select(e => e.Id)));
-                text.Append(Show((await context.Set<Ordinary<T>>().OrderByDescending(e => e.P).ToListAsync()).Select(e => e.Id)));
+                if (ordered)
+                    text.Append(Show((await context.Set<Ordinary<T>>().OrderBy(e => e.P).ToListAsync()).Select(e => e.Id)));
+                if (ordered)
+                    text.Append(Show((await context.Set<Ordinary<T>>().OrderByDescending(e => e.P).ToListAsync()).Select(e => e.Id)));
                 text.Append(Show((await context.Set<Ordinary<T>>().Where(Eq<Ordinary<T>, T>("P", b)).ToListAsync()).Select(e => e.Id)));
-                text.Append(Show((await context.Set<Ordinary<T>>().Where(e => list.Contains(e.P)).OrderBy(e => e.Id).ToListAsync()).Select(e => e.Id)));
+                text.Append(Show((byContent
+                    ? (await context.Set<Ordinary<T>>().ToListAsync()).Where(e => Has(list, e.P)).OrderBy(e => e.Id).ToList()
+                    : await context.Set<Ordinary<T>>().Where(e => list.Contains(e.P)).OrderBy(e => e.Id).ToListAsync())
+                    .Select(e => e.Id)));
                 break;
             case "indexed":
                 text.Append(Show((await context.Set<Indexed<T>>().OrderBy(e => e.Id).ToListAsync()).Select(e => e.P)));
-                text.Append(Show((await context.Set<Indexed<T>>().OrderBy(e => e.P).ToListAsync()).Select(e => e.Id)));
+                if (ordered)
+                    text.Append(Show((await context.Set<Indexed<T>>().OrderBy(e => e.P).ToListAsync()).Select(e => e.Id)));
                 text.Append(Show((await context.Set<Indexed<T>>().Where(Eq<Indexed<T>, T>("P", b)).ToListAsync()).Select(e => e.Id)));
-                text.Append(Show((await context.Set<Indexed<T>>().Where(e => list.Contains(e.P)).OrderBy(e => e.Id).ToListAsync()).Select(e => e.Id)));
+                text.Append(Show((byContent
+                    ? (await context.Set<Indexed<T>>().ToListAsync()).Where(e => Has(list, e.P)).OrderBy(e => e.Id).ToList()
+                    : await context.Set<Indexed<T>>().Where(e => list.Contains(e.P)).OrderBy(e => e.Id).ToListAsync())
+                    .Select(e => e.Id)));
                 break;
             case "key":
                 text.Append(Show((await context.Set<Keyed<T>>().OrderBy(e => e.Name).ToListAsync()).Select(e => e.Id)));
-                text.Append(Show((await context.Set<Keyed<T>>().OrderBy(e => e.Id).ToListAsync()).Select(e => e.Name)));
+                if (ordered)
+                    text.Append(Show((await context.Set<Keyed<T>>().OrderBy(e => e.Id).ToListAsync()).Select(e => e.Name)));
                 text.Append(Show((await context.Set<Keyed<T>>().Where(Eq<Keyed<T>, T>("Id", b)).ToListAsync()).Select(e => e.Name)));
-                text.Append(Show((await context.Set<Keyed<T>>().Where(e => list.Contains(e.Id)).OrderBy(e => e.Name).ToListAsync()).Select(e => e.Name)));
+                text.Append(Show((byContent
+                    ? (await context.Set<Keyed<T>>().ToListAsync()).Where(e => Has(list, e.Id)).OrderBy(e => e.Name).ToList()
+                    : await context.Set<Keyed<T>>().Where(e => list.Contains(e.Id)).OrderBy(e => e.Name).ToListAsync())
+                    .Select(e => e.Name)));
                 text.Append(Show(new[] { (await context.Set<Keyed<T>>().FindAsync(a))?.Name }));
                 break;
             case "foreign-key":
                 text.Append(Show((await context.Set<Dependent<T>>().OrderBy(e => e.Id).ToListAsync()).Select(e => e.ParentId)));
-                text.Append(Show((await context.Set<Dependent<T>>().OrderBy(e => e.ParentId).ToListAsync()).Select(e => e.Id)));
+                if (ordered)
+                    text.Append(Show((await context.Set<Dependent<T>>().OrderBy(e => e.ParentId).ToListAsync()).Select(e => e.Id)));
                 text.Append(Show((await context.Set<Dependent<T>>().Where(Eq<Dependent<T>, T>("ParentId", b)).ToListAsync()).Select(e => e.Id)));
-                text.Append(Show((await context.Set<Dependent<T>>().Where(e => list.Contains(e.ParentId)).OrderBy(e => e.Id).ToListAsync()).Select(e => e.Id)));
-                text.Append(Show((await context.Set<Dependent<T>>().Include(e => e.Parent).OrderBy(e => e.Id).ToListAsync()).Select(e => e.Parent != null ? e.Parent.Id : default!)));
+                text.Append(Show((byContent
+                    ? (await context.Set<Dependent<T>>().ToListAsync()).Where(e => Has(list, e.ParentId)).OrderBy(e => e.Id).ToList()
+                    : await context.Set<Dependent<T>>().Where(e => list.Contains(e.ParentId)).OrderBy(e => e.Id).ToListAsync())
+                    .Select(e => e.Id)));
+                // Every dependent here has its principal.
+                text.Append(Show(byContent
+                    ? (await context.Set<Dependent<T>>().OrderBy(e => e.Id).ToListAsync()).Select(e => e.ParentId)
+                    : (await context.Set<Dependent<T>>().Include(e => e.Parent).OrderBy(e => e.Id).ToListAsync()).Select(e => e.Parent != null ? e.Parent.Id : default!)));
                 break;
             case "nullable":
                 text.Append(Show((await context.Set<Ordinary<T>>().OrderBy(e => e.Id).ToListAsync()).Select(e => e.P)));
-                text.Append(Show((await context.Set<Ordinary<T>>().OrderBy(e => e.P).ToListAsync()).Select(e => e.Id)));
+                if (ordered)
+                    text.Append(Show((await context.Set<Ordinary<T>>().OrderBy(e => e.P).ToListAsync()).Select(e => e.Id)));
                 break;
             case "owned":
                 text.Append(Show((await context.Set<Owner<T>>().OrderBy(e => e.Id).ToListAsync()).Select(e => e.In.P)));
-                text.Append(Show((await context.Set<Owner<T>>().OrderBy(e => e.In.P).ToListAsync()).Select(e => e.Id)));
+                if (ordered)
+                    text.Append(Show((await context.Set<Owner<T>>().OrderBy(e => e.In.P).ToListAsync()).Select(e => e.Id)));
                 text.Append(Show((await context.Set<Owner<T>>().Where(Eq<Owner<T>, T>("In.P", b)).ToListAsync()).Select(e => e.Id)));
-                text.Append(Show((await context.Set<Owner<T>>().Where(e => list.Contains(e.In.P)).OrderBy(e => e.Id).ToListAsync()).Select(e => e.Id)));
+                text.Append(Show((byContent
+                    ? (await context.Set<Owner<T>>().ToListAsync()).Where(e => Has(list, e.In.P)).OrderBy(e => e.Id).ToList()
+                    : await context.Set<Owner<T>>().Where(e => list.Contains(e.In.P)).OrderBy(e => e.Id).ToListAsync())
+                    .Select(e => e.Id)));
                 break;
         }
 
         return text.ToString();
     }
+
+    private static bool Has<T>(List<T> list, T value) =>
+        list.Any(item => System.Collections.StructuralComparisons.StructuralEqualityComparer.Equals(item, value));
 
     private static Expression<Func<TE, bool>> Eq<TE, T>(string path, T value)
     {
