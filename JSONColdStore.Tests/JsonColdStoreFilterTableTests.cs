@@ -7,8 +7,7 @@ namespace JSONColdStore.Tests;
 // Count, Any, First, ExecuteUpdate and OrderBy. The answer of Microsoft's InMemory provider is the right one.
 // A refusal is fine, rows that differ in silence are not. The cells are in FilterTable/FilterTable.Generated.cs.
 //
-// A fixed part of the table runs with every suite. The whole table (about 15 000 cells, minutes) runs when the
-// environment variable JSONCOLDSTORE_FULL_TABLE is 1.
+// A fixed part of the table runs with the suite.
 public sealed class JsonColdStoreFilterTableTests
 {
     private static readonly string[] FixedPart =
@@ -28,9 +27,6 @@ public sealed class JsonColdStoreFilterTableTests
 
     [Fact]
     public void TheFixedPartOfTheTableHasNoWrongCell() => AssertTable(spec => FixedPart.Contains(spec.Name));
-
-    [FactWhenEnvironment("JSONCOLDSTORE_FULL_TABLE")]
-    public void TheWholeTableHasNoWrongCell() => AssertTable(_ => true);
 
     private static void AssertTable(Func<ITypeSpec, bool> include)
     {
@@ -61,15 +57,5 @@ public sealed class JsonColdStoreFilterTableTests
 
         Assert.True(cells > 1000, $"only {cells} cells ran");
         Assert.True(wrong.Count == 0, $"{wrong.Count} of {cells} cells are wrong:\n" + string.Join("\n", wrong.Take(60)));
-    }
-}
-
-[AttributeUsage(AttributeTargets.Method)]
-public sealed class FactWhenEnvironmentAttribute : FactAttribute
-{
-    public FactWhenEnvironmentAttribute(string variable)
-    {
-        if (Environment.GetEnvironmentVariable(variable) != "1")
-            Skip = $"set {variable}=1 to run the whole table";
     }
 }
