@@ -12,15 +12,27 @@ internal static class TestRunFolder
     private const string InMemory = "/dev/shm";
     private const long RoomInMemory = 2L * 1024 * 1024 * 1024;
 
+    private static Lazy<string> _onDisk = null!;
+
     [ModuleInitializer]
     internal static void Create()
     {
-        var folder = (OperatingSystem.IsLinux() ? CreateInMemory() : null) ?? CreateIn(Path.GetTempPath());
+        var temporary = Path.GetTempPath();
+        var folder = (OperatingSystem.IsLinux() ? CreateInMemory() : null) ?? CreateIn(temporary);
+        _onDisk = new(() => folder.StartsWith(InMemory, StringComparison.Ordinal) ? CreateIn(temporary) : folder);
         foreach (var variable in OperatingSystem.IsWindows() ? new[] { "TMP", "TEMP" } : ["TMPDIR"])
             Environment.SetEnvironmentVariable(variable, folder);
 
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => Delete(folder);
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            Delete(folder);
+            if (_onDisk.IsValueCreated)
+                Delete(_onDisk.Value);
+        };
     }
+
+    // The folder of the run in the system's own temporary folder, for a test that is about a real disk.
+    internal static string OnDisk => _onDisk.Value;
 
     private static string? CreateInMemory()
     {

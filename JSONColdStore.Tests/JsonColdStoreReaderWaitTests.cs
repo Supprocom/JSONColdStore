@@ -14,7 +14,9 @@ public sealed class JsonColdStoreReaderWaitTests(ITestOutputHelper output)
     [Fact]
     public async Task AReaderAgainstAWriterThatNeverPausesNeverFailsAndIsNeverMixed()
     {
-        var root = Path.Combine(Path.GetTempPath(), "jsoncoldstore-readerwait-tests", Guid.NewGuid().ToString("N"));
+        // On a disk, where a save waits for its files to be written: in memory the writer saves many times as often,
+        // and the 500 reads take several times as long.
+        var root = Path.Combine(TestRunFolder.OnDisk, "jsoncoldstore-readerwait-tests", Guid.NewGuid().ToString("N"));
         using (var seed = NewContext(root))
         {
             seed.Database.EnsureCreated();
