@@ -173,6 +173,8 @@ internal sealed class JsonColdStoreEncryptionConversion
                     ? "Use the store's own integrity key, then add the encryption key."
                     : "Use the store's own integrity key."));
         }
+
+        unreadStoreFile?.Throw();
     }
 
     private static IEnumerable<string> EnumerateCheckedFiles(string root)
