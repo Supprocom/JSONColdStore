@@ -222,7 +222,7 @@ public sealed class JsonColdStoreKnownBehaviourTests : IDisposable
     {
         await Save<AnimalModel>(new Animal { Id = 1, Name = "a" }, new Dog { Id = 2, Name = "b" });
         await using var context = Open<AnimalModel>();
-        Assert.Equal(2, await context.Set<Animal>().ExecuteUpdateAsync(set => set.SetProperty(a => a.Name, "z")));
+        Assert.Equal(2, await context.Set<Animal>().Where(a => a.Id > 0).ExecuteUpdateAsync(set => set.SetProperty(a => a.Name, "z")));
     }
 
     [Fact]

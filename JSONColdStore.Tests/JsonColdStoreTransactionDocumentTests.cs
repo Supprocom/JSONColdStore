@@ -72,6 +72,8 @@ public sealed class JsonColdStoreTransactionDocumentTests
 
         var root = Path.Combine(directory, "entities");
         var files = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        string NamedByKey(string path) =>
+            JsonColdStoreEncryptExistingStoreTests.KeyNamePath(options, Path.GetRelativePath(directory, path));
         foreach (var file in Directory.GetFiles(root, "*", SearchOption.AllDirectories))
         {
             var bytes = File.ReadAllBytes(file);
@@ -90,15 +92,17 @@ public sealed class JsonColdStoreTransactionDocumentTests
                 var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(text)!;
                 foreach (var (recordId, hash) in hashes)
                 {
-                    var record = Assert.Single(Directory.GetFiles(
-                        Path.Combine(Path.GetDirectoryName(file)!, "records"), recordId + ".*"));
+                    var record = Assert.Single(
+                        Directory.GetFiles(Path.Combine(Path.GetDirectoryName(file)!, "records")),
+                        path => Path.GetFileNameWithoutExtension(NamedByKey(path)) == recordId);
                     Assert.Equal(JsonColdStoreHashStore.ComputeHash(File.ReadAllBytes(record)), hash);
                 }
 
                 text = string.Join(",", hashes.Keys);
             }
 
-            files[Path.GetRelativePath(root, file)] = text;
+            // Sealed names differ from store to store: the two stores are compared by the keys.
+            files[NamedByKey(file)] = text;
         }
 
         return files;

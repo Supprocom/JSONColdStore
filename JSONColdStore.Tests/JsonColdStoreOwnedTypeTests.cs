@@ -229,13 +229,14 @@ public sealed class JsonColdStoreOwnedTypeTests
         return data;
     }
 
-    private static string Outcome(Store store, string cell, string tracking)
+    // byId: an encrypted store's file names don't show the keys, so an unordered query gives no key order there.
+    private static string Outcome(Store store, string cell, string tracking, bool byId = false)
     {
         try
         {
             using var c = store.Open();
             IQueryable<OOwner> q = tracking == "track" ? c.Owners : c.Owners.AsNoTracking();
-            return Render(Cells[cell](q));
+            return Render(Cells[cell](byId ? q.OrderBy(x => x.Id) : q));
         }
         catch (Exception e)
         {
@@ -267,7 +268,7 @@ public sealed class JsonColdStoreOwnedTypeTests
         using var mem = Seeded("mem");
         using var jcs = Seeded("enc");
         foreach (var cell in new[] { "all", "where-part-code", "where-items-any", "where-nested-deep", "select-part-code", "include-all" })
-            Assert.Equal(Outcome(mem, cell, "track"), Outcome(jcs, cell, "track"));
+            Assert.Equal(Outcome(mem, cell, "track", byId: true), Outcome(jcs, cell, "track", byId: true));
     }
 
     [Fact]

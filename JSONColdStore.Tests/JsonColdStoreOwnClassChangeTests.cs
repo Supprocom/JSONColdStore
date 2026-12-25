@@ -32,6 +32,7 @@ public sealed class JsonColdStoreOwnClassChangeTests
 
         protected override void OnConfiguring(DbContextOptionsBuilder options)
         {
+            options.EnableSensitiveDataLogging();
             if (directory is null)
                 options.UseInMemoryDatabase(name);
             else
@@ -163,6 +164,10 @@ public sealed class JsonColdStoreOwnClassChangeTests
         {
             foreach (var path in new[] { directory, null })
             {
+                // InMemory takes a null on update; a database refuses it, and so does the store.
+                if (update && path is null)
+                    continue;
+
                 if (update)
                 {
                     using var first = new ThingContext(path, inMemory);
@@ -177,7 +182,8 @@ public sealed class JsonColdStoreOwnClassChangeTests
                     if (!update)
                         context.Things.Add(thing);
 
-                    var error = Assert.Throws<DbUpdateException>(() => context.SaveChanges());
+                    var error = Record.Exception(() => context.SaveChanges()) as DbUpdateException;
+                    Assert.True(error is not null, $"no refusal, store: {path is not null}, state: {context.Entry(thing).State}");
 
                     Assert.Contains("Title", error.Message, StringComparison.Ordinal);
                     Assert.Contains("Thing", error.Message, StringComparison.Ordinal);

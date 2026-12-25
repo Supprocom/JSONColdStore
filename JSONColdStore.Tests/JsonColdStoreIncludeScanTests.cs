@@ -171,6 +171,9 @@ internal class CabinetDb(DbContextOptions options) : DbContext(options)
         });
         modelBuilder.Entity<Drawer>().Property(drawer => drawer.Id).ValueGeneratedNever();
         modelBuilder.Entity<Plate>().Property(plate => plate.Id).ValueGeneratedNever();
+        // Records are made by EF, which writes backing fields: the setters are what note the reads.
+        modelBuilder.Entity<Drawer>().Property(drawer => drawer.Label).UsePropertyAccessMode(PropertyAccessMode.Property);
+        modelBuilder.Entity<Plate>().Property(plate => plate.Label).UsePropertyAccessMode(PropertyAccessMode.Property);
     }
 }
 

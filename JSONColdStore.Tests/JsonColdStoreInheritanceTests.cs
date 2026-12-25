@@ -300,7 +300,7 @@ public sealed class JsonColdStoreInheritanceTests
         var invalid = Assert.Throws<InvalidDataException>(() => verifier.Database.VerifyJsonColdStoreAsync().GetAwaiter().GetResult());
         foreach (var message in new[] { found.Message, invalid.Message })
         {
-            AssertNamesBothFiles(message, directory, encrypted ? "t_" : "h_");
+            AssertNamesBothFiles(message, directory, encrypted ? "s_" : "h_");
         }
     }
 

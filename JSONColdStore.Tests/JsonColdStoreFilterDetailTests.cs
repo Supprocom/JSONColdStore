@@ -34,42 +34,32 @@ public sealed class JsonColdStoreFilterDetailTests
     }
 
     [Fact]
-    public void AQueryFilterThatReadsARelatedRecordIsRefusedWhereverItWouldRun()
+    public void AQueryFilterThatReadsARelatedRecordIsAnsweredWhereverItRuns()
     {
         using var context = Related();
 
-        Refused(() => context.Children.ToList());
-        Refused(() => context.Children.Count());
-        Refused(() => context.Children.Find(1));
-        Refused(() => context.Holders.Include(holder => holder.Children).ToList());
-        Refused(() => context.Children.Where(child => child.Id == 1)
+        Assert.Empty(context.Children.ToList());
+        Assert.Equal(0, context.Children.Count());
+        Assert.Null(context.Children.Find(1));
+        Assert.Empty(context.Holders.Include(holder => holder.Children).Single().Children);
+        Assert.Equal(0, context.Children.Where(child => child.Id == 1)
             .ExecuteUpdate(update => update.SetProperty(child => child.HolderId, 1)));
         Assert.Equal(1, context.Children.IgnoreQueryFilters().Count());
-
-        static void Refused(Func<object?> query)
-        {
-            var error = Assert.Throws<NotSupportedException>(() => query());
-            Assert.True(error.Message.Contains(nameof(Child.Parent), StringComparison.Ordinal), error.Message);
-        }
     }
 
     [Fact]
-    public void AQueryFilterThatAsksForARelatedRecordByNameOrHandsOnTheWholeRecordIsRefused()
+    public void AQueryFilterThatAsksForARelatedRecordByNameOrHandsOnTheWholeRecordNeverShowsAHiddenRecord()
     {
         using var context = Related();
 
-        Refused(() => context.Set<NamedChild>().ToList());
-        Refused(() => context.Set<NamedChild>().Find(1));
-        Refused(() => context.Holders.Include(holder => holder.ByName).ToList());
-        Refused(() => context.Set<HandedChild>().ToList());
-        Refused(() => context.Set<HandedChild>().Find(1));
-        Refused(() => context.Holders.Include(holder => holder.Handed).ToList());
-
-        static void Refused(Func<object?> query)
-        {
-            var error = Assert.Throws<NotSupportedException>(() => query());
-            Assert.True(error.Message.Contains("query filter of", StringComparison.Ordinal), error.Message);
-        }
+        Assert.Empty(context.Set<NamedChild>().ToList());
+        Assert.Null(context.Set<NamedChild>().Find(1));
+        // Refused: an included type's filter can't call EF.Property.
+        Assert.Throws<NotSupportedException>(() => context.Holders.Include(holder => holder.ByName).ToList());
+        // Refused: a filter can't hand the whole record to a method.
+        Assert.Throws<NotSupportedException>(() => context.Set<HandedChild>().ToList());
+        Assert.Throws<NotSupportedException>(() => context.Set<HandedChild>().Find(1));
+        Assert.Throws<NotSupportedException>(() => context.Holders.Include(holder => holder.Handed).ToList());
     }
 
     [Theory]

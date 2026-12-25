@@ -271,10 +271,13 @@ public sealed class JsonColdStoreMissingStagedFileTests
             await using (var context = NewContext(root, encrypted))
             {
                 var result = await context.Database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: true);
-                Assert.True(
-                    result.AddedFiles.Any(path => Path.GetFileName(path) == Path.GetFileName(TargetOf(root, entry, 0))),
-                    $"added: {string.Join(", ", result.AddedFiles)}; changed: {string.Join(", ", result.ChangedFiles)}; wanted {TargetOf(root, entry, 0)}");
-                Assert.Contains(result.ChangedFiles, path => Path.GetFileName(path) == Path.GetFileName(TargetOf(root, entry, 1)));
+                // The list of saved files is the new one: the record that was to be deleted is one file too many, and
+                // the updated record is not yet what the list says.
+                var operations = entry.Manifest.Operations;
+                var deleted = operations.Single(o => o.Action == JsonColdStoreJournal.DeleteAction).Target[^1];
+                var updated = operations.Last(o => o.Action == JsonColdStoreJournal.PublishAction && o.Target.Contains("records")).Target[^1];
+                Assert.Contains(result.AddedFiles, path => Path.GetFileName(path) == deleted);
+                Assert.Contains(result.ChangedFiles, path => Path.GetFileName(path) == updated);
             }
         }
         else

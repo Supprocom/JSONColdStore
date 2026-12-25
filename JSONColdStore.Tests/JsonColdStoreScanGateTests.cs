@@ -61,7 +61,7 @@ public sealed class JsonColdStoreScanGateTests
             using var seed = new GateDb(directory, key);
             seed.Add(new Box { Id = 2, Items = [new Item { Id = 3 }] });
             seed.SaveChanges();
-        }, "Item");
+        }, FolderOf(typeof(Item)));
 
         using var read = new GateDb(directory, key);
         var box = read.Set<Box>().Include(box => box.Items).Single(box => box.Id == 1);
@@ -143,13 +143,15 @@ public sealed class JsonColdStoreScanGateTests
             using var seed = new GateDb(directory, key);
             seed.Add(new Shelf { Id = 2, Books = [new Book { Id = 3, Writer = new Writer { Id = 3 } }] });
             seed.SaveChanges();
-        }, "Book");
+        }, FolderOf(typeof(Book)));
 
         using var db = new GateDb(directory, key);
         var shelf = db.Set<Shelf>().Include(shelf => shelf.Books).Single(shelf => shelf.Id == 1);
 
         Assert.Equal([1], shelf.Books.Select(book => book.Id).ToArray());
     }
+
+    private static string FolderOf(Type type) => JSONColdStore.Storage.JsonColdStoreNameEncoder.EncodePathSegment(type.FullName!);
 
     // Every record file that the save adds, of the types whose folder has the text, is made unreadable.
     private static void DamageWhatIsAdded(string directory, Action save, string folderText)
