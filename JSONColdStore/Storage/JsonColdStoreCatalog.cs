@@ -171,8 +171,25 @@ internal sealed class JsonColdStoreCatalog
                 continue;
 
             var files = Directory.EnumerateFiles(records).Where(JsonColdStoreRecordFiles.IsRecordFileName);
-            if ((every ? files : files.Take(1)).Any(IsBoundFile))
+            if (every ? files.Any(IsBoundFile) : FirstReadableIsBound(files))
                 return true;
+        }
+
+        return false;
+    }
+
+    // A record that can't be read says nothing: the next one is asked, and what needs that record fails on it.
+    private bool FirstReadableIsBound(IEnumerable<string> files)
+    {
+        foreach (var file in files)
+        {
+            try
+            {
+                return IsBoundFile(file);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+            }
         }
 
         return false;

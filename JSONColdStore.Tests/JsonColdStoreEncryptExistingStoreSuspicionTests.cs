@@ -195,9 +195,9 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
             "snapshot" => Directory.GetDirectories(Path.Combine(store.Directory, "_snapshots")).Single(),
             _ => Directory.GetFiles(CustomerRecordsDirectory(store.Directory)).OrderBy(f => f, StringComparer.Ordinal).First(),
         };
-        // Windows refuses a file that is open elsewhere already to the look at the records before the conversion:
-        // then nothing of the store is changed. Everything else stops the conversion on its way.
-        var stopsBefore = OperatingSystem.IsWindows() && what is ("records" or "record");
+        // A record that can't be read stops the look at the records before the conversion: then nothing of the
+        // store is changed. Everything else stops the conversion on its way.
+        var stopsBefore = what is ("records" or "record");
         var files = FilesOf(store.Directory);
         using var key = T.NewKey();
         using (Block(path, what == "record"))
@@ -330,7 +330,8 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
                 // The conversion adds these two.
                 .Where(name => name != "_heads.json" && !name.EndsWith("/_old-hashes.json", StringComparison.Ordinal))
                 .Select(name => T.KeyNamePath(options, name));
-            var expected = string.Join("\n", shapes[cut].Order());
+            // The stamps of a plain store name its records by their keys: the conversion removes them.
+            var expected = string.Join("\n", shapes[cut].Where(name => !name.EndsWith("/stamps.json", StringComparison.Ordinal)).Order());
             var actual = string.Join("\n", after.Order());
             Assert.True(expected == actual, $"{Path.GetFileName(cut)}\nexpected:\n{expected}\nactual:\n{actual}");
         }
