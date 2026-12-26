@@ -56,10 +56,10 @@ public abstract partial class JsonColdStoreKillTestBase : IDisposable
     /// <summary>The stores that the longer runs use beside each other, each with its own seed and processes.</summary>
     protected const int Stores = 4;
 
-    protected static int Share(int total, int store) => total / Stores + (store < total % Stores ? 1 : 0);
+    protected static int Share(int total, int store, int stores = Stores) => total / stores + (store < total % stores ? 1 : 0);
 
-    protected static T[] Beside<T>(Func<int, T> run) =>
-        Task.WhenAll(Enumerable.Range(0, Stores).Select(store => Task.Factory.StartNew(
+    protected static T[] Beside<T>(Func<int, T> run, int stores = Stores) =>
+        Task.WhenAll(Enumerable.Range(0, stores).Select(store => Task.Factory.StartNew(
             () => run(store), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)))
             .GetAwaiter().GetResult();
 

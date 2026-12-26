@@ -40,13 +40,16 @@ public sealed class JsonColdStoreKillAtRandomMomentsTests : JsonColdStoreKillTes
 
     private const int DefaultRandomKills = 200;
 
+    // These kills wait more than they compute, so twice as many stores run beside each other as elsewhere.
+    private const int RandomStores = 8;
+
     [Fact]
     public void KillsAtRandomMomentsNeverLeaveAHalfSave()
     {
         var rounds = ReadCount("JSONCOLDSTORE_KILL_ROUNDS", DefaultRandomKills);
         var clock = Stopwatch.StartNew();
-        _output.WriteLine($"{rounds} kills over {Stores} stores, 0 to 400 ms after the saving process is ready");
-        var hits = Beside(index => Kill(index, Share(rounds, index))).Sum();
+        _output.WriteLine($"{rounds} kills over {RandomStores} stores, 0 to 400 ms after the saving process is ready");
+        var hits = Beside(index => Kill(index, Share(rounds, index, RandomStores)), RandomStores).Sum();
         _output.WriteLine($"{rounds} kills, {hits} provably hit a save, {clock.Elapsed.TotalSeconds:F0} s");
         Assert.True(hits > 0, "no kill hit a save, so the run shows nothing");
     }
