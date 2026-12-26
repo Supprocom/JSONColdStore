@@ -17,18 +17,23 @@ public sealed class JsonColdStoreFilterTableTests
         var cells = 0;
         try
         {
-            foreach (var spec in FilterTableSpecs.All())
+            // The types run beside each other, each in a folder of its own; the cells are looked at in the table's order.
+            var specs = FilterTableSpecs.All()
+                .Where(spec => !spec.Name.StartsWith("conv:", StringComparison.Ordinal))
+                .ToArray();
+            var ran = new Cell[specs.Length][];
+            Parallel.For(0, specs.Length, new ParallelOptions { MaxDegreeOfParallelism = 4 }, index =>
             {
-                // A property with such a value converter is refused, see JsonColdStoreRefusedConverterTests.
-                if (spec.Name.StartsWith("conv:", StringComparison.Ordinal))
-                    continue;
+                var own = Path.Combine(root, "type" + index);
+                Directory.CreateDirectory(own);
+                ran[index] = [.. specs[index].Run(own, ["plain", "index", "key"])];
+            });
 
-                foreach (var cell in spec.Run(root, ["plain", "index", "key"]))
-                {
-                    cells++;
-                    if (cell.Verdict is "WRONG" or "Error")
-                        wrong.Add($"{cell.Type} / {cell.Mode} / {cell.Case} / {cell.Terminal}: {cell.Verdict} {cell.Detail}");
-                }
+            foreach (var cell in ran.SelectMany(type => type))
+            {
+                cells++;
+                if (cell.Verdict is "WRONG" or "Error")
+                    wrong.Add($"{cell.Type} / {cell.Mode} / {cell.Case} / {cell.Terminal}: {cell.Verdict} {cell.Detail}");
             }
         }
         finally

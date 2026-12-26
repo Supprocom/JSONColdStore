@@ -9,6 +9,7 @@ public sealed class LongestFirstOrderer : ITestCollectionOrderer
 {
     private static readonly Type[] Longest =
     [
+        typeof(JsonColdStoreFilterTableTests),
         typeof(JsonColdStoreAddedKeyParallelWriterTests),
         typeof(JsonColdStoreAddedKeyParallelWriterTests.Part2),
         typeof(JsonColdStoreAddedKeyParallelWriterTests.Part3),
