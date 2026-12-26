@@ -9,8 +9,9 @@
     <Authors>mkn8rn</Authors>
     <PackageLicenseFile>PACKAGE-LICENSE.txt</PackageLicenseFile>
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
-    <PackageReleaseNotes>0.2.2 is a security update. Please update. Make a copy of your store first: a store with an encryption or integrity key, or with value converters, is converted by its first save, and there's no way back.
-Update all programs that use a store together: 0.2.1 and earlier, 0.1.3.2 included, can't open a converted store, or one that holds a key under a new kind of name. Other plain stores stay readable by them.
+    <PackageReleaseNotes>0.2.2 is a security update. Please update. Make a copy of your store first: a store with an encryption or integrity key, or with value converters, is converted, and there's no way back.
+A store with a key from 0.1.x is converted as soon as 0.2.2 opens it, other stores by their first save.
+Update all programs that use a store together: earlier versions can't open a converted store, and 0.1.x doesn't see records that 0.2.x has saved.
 Security: a store with an encryption or integrity key moves to file format 4, which binds each file to the store and its place and writes down what was saved. Then set UseMinimumFileFormat(4): a store that is not fully in that format is refused.
 Security: in an encrypted store, record file names no longer show the keys. On Linux and macOS, a new encrypted store's folder is for its owner only.
 Security: messages and warnings name keys and values only with EnableSensitiveDataLogging. A message about a damaged or missing file still names the file, and in a store without encryption the file name shows the key.

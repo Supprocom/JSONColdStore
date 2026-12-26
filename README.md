@@ -49,13 +49,7 @@ public sealed class NotesDb : DbContext
 }
 ```
 
-A renamed entity class doesn't see the records stored under its old name; a warning names them. A renamed or removed
-property loses no value: a stored name that the model has no property for stays in the record through later saves, also in
-owned types, complex properties and own classes (not inside a value that a value converter replaces: the converter says
-what it becomes), and a warning names it. So the value of a removed property stays in the
-file until the record is removed. To delete such a value, for example on a person's request, remove the record, save, and
-add it again (snapshots, quarantined files and backups keep their copies). In a collection whose items have no `Id`, the
-names of an item that changed are not carried over, and the log says so.
+A renamed entity class doesn't see the records stored under its old name; a warning names them. The value of a renamed or removed property stays in the record's file, and a warning names it. This doesn't hold inside a value that a value converter replaces, or for a changed item without an `Id` in a collection. To delete such a value, for example on a person's request, remove the record, save, and add it again. Snapshots, quarantined files and backups keep their copies.
 
 ## Durability
 
@@ -76,6 +70,7 @@ names of an item that changed are not carried over, and the log says so.
   the scan explicitly.
 - You publish with trimming or native AOT. A trimmed or native AOT app fails at runtime. Single-file publishing works.
 - Several processes need to write to the same database at once.
+- Type names, property names and the length of record keys must stay secret. An encrypted store shows them in the names of its folders and files.
 
 ## Commercial license
 
