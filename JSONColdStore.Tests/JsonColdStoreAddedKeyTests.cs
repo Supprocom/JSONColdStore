@@ -613,9 +613,26 @@ public sealed class JsonColdStoreAddedKeyParallelWriterTests
 {
     [Theory]
     [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task ParallelWritersGetNoError(bool withKey, bool keyIsNew)
+    public Task ParallelWritersGetNoError(bool withKey, bool keyIsNew) =>
+        RunAsync(withKey, keyIsNew);
+
+    public sealed class Part2
+    {
+        [Theory]
+        [InlineData(true, false)]
+        public Task ParallelWritersGetNoError(bool withKey, bool keyIsNew) =>
+            RunAsync(withKey, keyIsNew);
+    }
+
+    public sealed class Part3
+    {
+        [Theory]
+        [InlineData(true, true)]
+        public Task ParallelWritersGetNoError(bool withKey, bool keyIsNew) =>
+            RunAsync(withKey, keyIsNew);
+    }
+
+    private static async Task RunAsync(bool withKey, bool keyIsNew)
     {
         // On Windows a second writer is refused at once, as before.
         if (OperatingSystem.IsWindows())
