@@ -326,15 +326,14 @@ internal static class JsonColdStoreSafeFiles
             if ((attributes & FileAttributes.Directory) != 0)
                 throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
 
-            stream = new FileStream(
+            stream = folder.Stream(
                 handle,
                 use switch
                 {
                     Use.Read => FileAccess.Read,
                     Use.Exclusive => FileAccess.ReadWrite,
                     _ => FileAccess.Write,
-                },
-                bufferSize: 4096);
+                });
             // A pipe, a socket or a terminal: reading it could wait for ever.
             if (!stream.CanSeek)
                 throw new JsonColdStoreUnsafePathException($"The JSONColdStore file '{path}' is not an ordinary file.");
@@ -444,6 +443,9 @@ internal static class JsonColdStoreSafeFiles
 
         internal abstract SafeFileHandle OpenFile(string name, Use use);
 
+        /// <summary>The stream over a handle that <see cref="OpenFile"/> gave.</summary>
+        internal virtual FileStream Stream(SafeFileHandle handle, FileAccess access) => new(handle, access, bufferSize: 4096);
+
         internal abstract bool IsLink(string name);
 
         internal abstract bool Exists(string name);
@@ -500,6 +502,7 @@ internal static class JsonColdStoreSafeFiles
         private const int LockShared = 1;
         private const int LockExclusive = 2;
         private const int LockDontWait = 4;
+        private const int LockRelease = 8;
 
         // Less the umask, as .NET creates them.
         private const uint NewFile = 0x1B6;
@@ -594,6 +597,40 @@ internal static class JsonColdStoreSafeFiles
             }
 
             return handle;
+        }
+
+        internal override FileStream Stream(SafeFileHandle handle, FileAccess access) => new UnlockingStream(handle, access);
+
+        // Releases the lock before the file is closed, as .NET does for a file it opened itself. Closing alone is not
+        // enough: a process that is being started holds a copy of the handle until it runs its program, and the lock
+        // stays with the copy. The next open of the file would be refused meanwhile.
+        private sealed class UnlockingStream(SafeFileHandle handle, FileAccess access)
+            : FileStream(handle, access, bufferSize: 4096)
+        {
+            private readonly SafeFileHandle _handle = handle;
+
+            protected override void Dispose(bool disposing)
+            {
+                try
+                {
+                    if (disposing && !_handle.IsClosed)
+                    {
+                        try
+                        {
+                            Flush();
+                        }
+                        finally
+                        {
+                            // A failure leaves the lock to the close, as before.
+                            _ = Call(() => flock((int)_handle.DangerousGetHandle(), LockRelease), out _);
+                        }
+                    }
+                }
+                finally
+                {
+                    base.Dispose(disposing);
+                }
+            }
         }
 
         internal override bool IsLink(string name) => IsLink(Number, name);
