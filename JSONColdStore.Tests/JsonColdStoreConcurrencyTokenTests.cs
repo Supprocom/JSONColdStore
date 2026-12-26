@@ -488,7 +488,7 @@ public sealed class JsonColdStoreConcurrencyTokenTests
         finally
         {
             if (!child.HasExited)
-                child.Kill(entireProcessTree: true);
+                child.Kill();
         }
 
         await using var check = new TokenContext(directory);
