@@ -18,7 +18,7 @@ Security: adding an encryption key to an existing store encrypted nothing. Now t
 Security: links inside the store's folder are never followed.
 Security: concurrency tokens (IsConcurrencyToken, IsRowVersion) had no effect. Now a save over a record changed since it was read is refused.
 Security: with an encryption or integrity key, a file that differs from what was last saved is refused. The first save converts the store to file format 3; encrypted record file names no longer show the key.
-Security: errors and warnings name keys only with EnableSensitiveDataLogging. A message about a damaged or missing file still names the file.
+Security: errors and warnings name keys and values only with EnableSensitiveDataLogging. A message about a damaged or missing file still names the file.
 Security: on Linux and macOS, the new folder of an encrypted store is for its owner only.
 Fixed: adding a record with a stored key replaced it. Now it fails.
 Fixed: a save that was killed could leave the indexes behind the records. The next writer finishes it; if that may have happened to you, rebuild the indexes once.
@@ -28,7 +28,7 @@ Fixed: a too long text key or a local date at the edge of its range could block 
 Fixed: ThenInclude, Include on a tracked record, a second OrderBy, Contains with its own comparer, and generic types after a .NET or app update.
 Changed: a shared-type dictionary entity couldn't be read back, so saving one is now refused (many-to-many joins work as before).
 Changed: only one process writes at a time.
-Updating: update all programs that share a store together; earlier versions can't read a converted store. 0.2.2 opens it; once 0.2.2 has opened it, even only to read, 0.1.3.2 can't.
+Updating: update all programs that share a store together; earlier versions can't read a converted store. Once 0.2.2 has opened a converted store, 0.1.3.2 can't open it any more.
 A converted store whose _store.json is missing or older than the conversion is refused until you restore the whole store from a backup or call RepairJsonColdStoreAsync(takeFilesAsTheyAre: true), which keeps the files as they are. Call it also after restoring a single file.
 After the conversion, set UseMinimumFileFormat(3), which also refuses a folder put back as it was before the conversion.
 Known: a transaction takes one SaveChanges.
