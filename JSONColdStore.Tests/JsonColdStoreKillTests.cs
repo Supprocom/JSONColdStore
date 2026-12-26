@@ -255,7 +255,7 @@ public abstract partial class JsonColdStoreKillTestBase : IDisposable
         process.BeginErrorReadLine();
         if (!process.WaitForExit(CheckTimeout))
         {
-            process.Kill(entireProcessTree: true);
+            process.Kill();
             process.WaitForExit();
             Assert.Fail("The child process did not finish within " + CheckTimeout.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture) + " s.");
         }
@@ -413,7 +413,8 @@ public abstract partial class JsonColdStoreKillTestBase : IDisposable
         public void Kill()
         {
             if (!_process.HasExited)
-                _process.Kill(entireProcessTree: true);
+                // The saving program starts no other program. Wine gives start times that .NET cannot read, and it reads them for a tree.
+                _process.Kill();
             _process.WaitForExit();
         }
 
