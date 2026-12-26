@@ -56,6 +56,34 @@ public sealed class JsonColdStoreSnapshotStoreTests
             "outside.txt")));
     }
 
+    [Theory]
+    [InlineData("entities")]
+    [InlineData("entities/Note")]
+    [InlineData("entities/Note/records")]
+    [InlineData("OldNote")]
+    public async Task CreateSnapshotAsyncRefusesALinkAmongTheRecordFolders(string linked)
+    {
+        var root = NewTempDirectory();
+        var outside = NewTempDirectory();
+        await File.WriteAllTextAsync(Path.Combine(root, "_store.json"), "{}");
+        await File.WriteAllTextAsync(Path.Combine(outside, "one.jcs"), "outside");
+        var link = Path.Combine([root, .. linked.Split('/')]);
+        Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+        JsonColdStoreReparsePointTestHelper.CreateRequiredDirectoryLink(
+            link,
+            outside,
+            nameof(CreateSnapshotAsyncRefusesALinkAmongTheRecordFolders));
+        var options = new JsonColdStoreOptionsBuilder(root)
+            .UseFsyncOnWrite(false)
+            .Build();
+        var snapshots = new JsonColdStoreSnapshotStore(options, ["OldNote"]);
+
+        await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(() => snapshots.CreateSnapshotAsync());
+
+        Assert.Empty(Directory.GetDirectories(Path.Combine(root, "_snapshots")));
+        Assert.True(File.Exists(Path.Combine(outside, "one.jcs")));
+    }
+
     [Fact]
     public async Task CreateSnapshotAsyncDeletesIncompleteSnapshotWhenCanceled()
     {

@@ -56,7 +56,7 @@ public sealed class JsonColdStoreMissingIndexFileTests
         }
 
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
-            options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+            options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false)).EnableSensitiveDataLogging();
     }
 
     private static string NewDirectory() =>

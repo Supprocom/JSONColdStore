@@ -48,24 +48,6 @@ public sealed class JsonColdStorePlainIndexTests
         Assert.Contains("unique index", duplicate.Message);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task APlainOldLayoutIndexIsUsedOnlyWhenEncryptionIsNotRequired(bool required)
-    {
-        using var key = JsonColdStoreEncryptionKey.FromBytes(new byte[32]);
-        var store = NewStore(required ? key : null);
-        Directory.CreateDirectory(Path.Combine(store.Directory, nameof(Account)));
-        File.WriteAllText(Path.Combine(store.Directory, nameof(Account), "_index_Email.json"), "{\"k\":[\"a\"]}");
-        await using var context = store.Context();
-        var descriptor = JsonColdStoreModelDescriptor.Create(context).FindEntity(typeof(Account));
-
-        var lookup = await new JsonColdStoreLegacyRecordStore(Options(context))
-            .LookupIndexAsync(descriptor, descriptor.Indexes.Single(), "k", "k");
-
-        Assert.Equal(!required, lookup.UseIndex);
-    }
-
     // ----- helpers ------------------------------------------------------------------------------
 
     private static string NewDirectory()
@@ -76,9 +58,6 @@ public sealed class JsonColdStorePlainIndexTests
     }
 
     private static Store NewStore(JsonColdStoreEncryptionKey? requiredKey = null) => new(NewDirectory(), requiredKey);
-
-    private static JsonColdStoreOptions Options(DbContext context) =>
-        context.GetService<IDbContextOptions>().FindExtension<JsonColdStoreOptionsExtension>()!.Options;
 
     private static async Task AddAsync(Store store, Account account)
     {

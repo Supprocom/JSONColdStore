@@ -2,7 +2,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
 
-/// <summary>An old-layout file whose name is that of a current record and whose key is another one.</summary>
+/// <summary>Which old-layout files go with an import, a save or a delete: those that hold the key.</summary>
 public sealed class JsonColdStoreOldLayoutImportTests : IDisposable
 {
     private readonly string _root = Path.Combine(
@@ -20,6 +20,12 @@ public sealed class JsonColdStoreOldLayoutImportTests : IDisposable
         public string Name { get; set; } = "";
     }
 
+    public sealed class Price
+    {
+        public decimal Id { get; set; }
+        public string Name { get; set; } = "";
+    }
+
     private sealed class ItemContext(string directory) : DbContext
     {
         public DbSet<Item> Items => Set<Item>();
@@ -28,7 +34,18 @@ public sealed class JsonColdStoreOldLayoutImportTests : IDisposable
             options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
     }
 
+    private sealed class PriceContext(string directory) : DbContext
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            modelBuilder.Entity<Price>().Property(value => value.Id).ValueGeneratedNever();
+
+        protected override void OnConfiguring(DbContextOptionsBuilder options) =>
+            options.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
+    }
+
     private string OldFile => Path.Combine(_root, nameof(Item), "a.json");
+
+    private string OldPriceFile => Path.Combine(_root, nameof(Price), "1.50.json");
 
     [Fact]
     public async Task TheImportKeepsAnOldFileThatHoldsAnotherKeyThanItsName()
@@ -57,6 +74,49 @@ public sealed class JsonColdStoreOldLayoutImportTests : IDisposable
 
         await AssertRecordsAsync("a=changed,b=old");
         Assert.False(File.Exists(OldFile));
+    }
+
+    [Fact]
+    public async Task AKeyRemovedWhileOnlyAnotherSpellingIsInTheOldLayoutStaysRemoved()
+    {
+        await WriteOldPriceAsync();
+
+        await AssertRemovedForGoodAsync();
+    }
+
+    [Fact]
+    public async Task ARemovedKeyDoesNotComeBackFromAnOldFileThatSpellsItAnotherWay()
+    {
+        await using (var db = new PriceContext(_root))
+        {
+            db.Add(new Price { Id = 1.5m, Name = "current" });
+            await db.SaveChangesAsync();
+        }
+
+        await WriteOldPriceAsync();
+
+        await AssertRemovedForGoodAsync();
+    }
+
+    private async Task WriteOldPriceAsync()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, nameof(Price)));
+        await File.WriteAllTextAsync(OldPriceFile, "{\"Id\":1.50,\"Name\":\"old\"}");
+    }
+
+    private async Task AssertRemovedForGoodAsync()
+    {
+        await using (var db = new PriceContext(_root))
+        {
+            db.Remove(new Price { Id = 1.5m });
+            await db.SaveChangesAsync();
+        }
+
+        await using var read = new PriceContext(_root);
+        await read.Database.EnsureCreatedAsync();
+
+        Assert.Empty(await read.Database.ScanJsonColdStoreAsync<Price>());
+        Assert.False(File.Exists(OldPriceFile));
     }
 
     // A current record "a", and an old-layout file a.json that holds the key "b".

@@ -1,6 +1,7 @@
 #pragma warning disable CS8618, CS8600, CS8601, CS8602, CS8604, CS8625, CS8629, CS8603
 using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata.Conventions;
 
@@ -450,6 +451,7 @@ public sealed class TableContext<TE, T>(
     protected override void OnConfiguring(DbContextOptionsBuilder options)
     {
         options.ReplaceService<IModelCacheKeyFactory, TableModelCacheKeyFactory>();
+        options.ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
         if (provider == "mem")
         {
             options.UseInMemoryDatabase(location);

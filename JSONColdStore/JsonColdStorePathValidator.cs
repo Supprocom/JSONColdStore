@@ -63,6 +63,15 @@ public static class JsonColdStorePathValidator
         return fullCandidate;
     }
 
+    /// <summary>Whether <see cref="GetSafeChildPath"/> takes the text as the name of a file or folder.</summary>
+    internal static bool IsChildName(string? segment) =>
+        !string.IsNullOrWhiteSpace(segment)
+        && segment is not ("." or "..")
+        && !Path.IsPathRooted(segment)
+        && !segment.Contains(Path.DirectorySeparatorChar)
+        && !segment.Contains(Path.AltDirectorySeparatorChar)
+        && !segment.Contains('\0');
+
     private static void ValidateChildPathSegment(string segment, string parameterName)
     {
         if (string.IsNullOrWhiteSpace(segment))

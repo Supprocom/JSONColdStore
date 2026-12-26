@@ -49,6 +49,8 @@ public sealed class NotesDb : DbContext
 }
 ```
 
+A renamed entity class doesn't see the records stored under its old name; a warning names them. The value of a renamed or removed property stays in the record's file, and a warning names it. This doesn't hold inside a value that a value converter replaces, or for a changed item without an `Id` in a collection. To delete such a value, for example on a person's request, remove the record, save, and add it again. Snapshots, quarantined files and backups keep their copies.
+
 ## Durability
 
 - A save is all or nothing. `SaveChanges` writes each changed record to a staged file, then writes a manifest that lists them.
@@ -68,6 +70,7 @@ public sealed class NotesDb : DbContext
   the scan explicitly.
 - You publish with trimming or native AOT. A trimmed or native AOT app fails at runtime. Single-file publishing works.
 - Several processes need to write to the same database at once.
+- Type names, property names and the length of record keys must stay secret. An encrypted store shows them in the names of its folders and files.
 
 ## Commercial license
 
@@ -77,5 +80,5 @@ Tiers, prices and checkout: https://supprocom.mkn8rn.com/
 
 ## License
 
-JSONColdStore is available under your choice of the Supprocom Commercial License 4.0 (see the COMMERCIAL-LICENSE file) or the
+JSONColdStore is available under your choice of the Supprocom Commercial License 4.1 (see the COMMERCIAL-LICENSE file) or the
 AGPL-3.0-only (see the LICENSE file).

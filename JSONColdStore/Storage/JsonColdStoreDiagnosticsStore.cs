@@ -162,7 +162,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
                 _options,
                 storePath,
                 cancellationToken).ConfigureAwait(false);
-            protectedMetadata = JsonColdStorePayloadCodec.IsEnvelope(bytes);
+            protectedMetadata = JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes);
 
             var catalog = new JsonColdStoreCatalog(_options);
             var metadata = await catalog.LoadAndValidateAsync(cancellationToken).ConfigureAwait(false);
@@ -341,7 +341,7 @@ internal sealed class JsonColdStoreDiagnosticsStore
         return new DiagnosticCounter(count, skipped);
     }
 
-    private static DiagnosticCounter CountPlaintextProtectedDocument(
+    private DiagnosticCounter CountPlaintextProtectedDocument(
         string path,
         ISet<string> skippedUnsafePaths)
     {
@@ -554,14 +554,14 @@ internal sealed class JsonColdStoreDiagnosticsStore
         }
     }
 
-    private static bool IsPlaintextProtectedDocument(
+    private bool IsPlaintextProtectedDocument(
         string path,
         ISet<string> skippedUnsafePaths)
     {
         try
         {
             var header = new byte[4];
-            using var stream = JsonColdStoreFileReader.OpenShared(path);
+            using var stream = JsonColdStoreSafeFiles.OpenRead(_options.RootDirectory, path);
             var read = stream.Read(header);
             return read < header.Length || !JsonColdStorePayloadCodec.IsEnvelope(header);
         }

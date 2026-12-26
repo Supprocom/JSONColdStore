@@ -217,7 +217,45 @@ public sealed class JsonColdStoreOwnedTypeTests
         ["include-nested-inner"] = q => q.Include(x => x.Nested!.Inner).OrderBy(x => x.Id).ToList(),
     };
 
-    public static TheoryData<string, string> AllCells()
+    // xunit runs the tests of one class one after another, so the cells and changes are shared out among four classes.
+    public static IEnumerable<object[]> CellsOf(int part) => AllCells().Where((_, index) => index % 4 == part);
+
+    public static IEnumerable<object[]> MutationsOf(int part) => Mutations().Where((_, index) => index % 4 == part);
+
+    public sealed class Part2
+    {
+        [Theory]
+        [MemberData(nameof(CellsOf), 1, MemberType = typeof(JsonColdStoreOwnedTypeTests))]
+        public void QueryAnswersLikeInMemory(string cell, string tracking) => CheckCell(cell, tracking);
+
+        [Theory]
+        [MemberData(nameof(MutationsOf), 1, MemberType = typeof(JsonColdStoreOwnedTypeTests))]
+        public void SavedChangesAreReadBackLikeInMemory(string kind, string mutation) => CheckMutation(kind, mutation);
+    }
+
+    public sealed class Part3
+    {
+        [Theory]
+        [MemberData(nameof(CellsOf), 2, MemberType = typeof(JsonColdStoreOwnedTypeTests))]
+        public void QueryAnswersLikeInMemory(string cell, string tracking) => CheckCell(cell, tracking);
+
+        [Theory]
+        [MemberData(nameof(MutationsOf), 2, MemberType = typeof(JsonColdStoreOwnedTypeTests))]
+        public void SavedChangesAreReadBackLikeInMemory(string kind, string mutation) => CheckMutation(kind, mutation);
+    }
+
+    public sealed class Part4
+    {
+        [Theory]
+        [MemberData(nameof(CellsOf), 3, MemberType = typeof(JsonColdStoreOwnedTypeTests))]
+        public void QueryAnswersLikeInMemory(string cell, string tracking) => CheckCell(cell, tracking);
+
+        [Theory]
+        [MemberData(nameof(MutationsOf), 3, MemberType = typeof(JsonColdStoreOwnedTypeTests))]
+        public void SavedChangesAreReadBackLikeInMemory(string kind, string mutation) => CheckMutation(kind, mutation);
+    }
+
+    private static TheoryData<string, string> AllCells()
     {
         var data = new TheoryData<string, string>();
         foreach (var name in Cells.Keys)
@@ -229,13 +267,14 @@ public sealed class JsonColdStoreOwnedTypeTests
         return data;
     }
 
-    private static string Outcome(Store store, string cell, string tracking)
+    // byId: an encrypted store's file names don't show the keys, so an unordered query gives no key order there.
+    private static string Outcome(Store store, string cell, string tracking, bool byId = false)
     {
         try
         {
             using var c = store.Open();
             IQueryable<OOwner> q = tracking == "track" ? c.Owners : c.Owners.AsNoTracking();
-            return Render(Cells[cell](q));
+            return Render(Cells[cell](byId ? q.OrderBy(x => x.Id) : q));
         }
         catch (Exception e)
         {
@@ -244,8 +283,10 @@ public sealed class JsonColdStoreOwnedTypeTests
     }
 
     [Theory]
-    [MemberData(nameof(AllCells))]
-    public void QueryAnswersLikeInMemory(string cell, string tracking)
+    [MemberData(nameof(CellsOf), 0)]
+    public void QueryAnswersLikeInMemory(string cell, string tracking) => CheckCell(cell, tracking);
+
+    private static void CheckCell(string cell, string tracking)
     {
         using var mem = Seeded("mem");
         using var jcs = Seeded("jcs");
@@ -267,7 +308,7 @@ public sealed class JsonColdStoreOwnedTypeTests
         using var mem = Seeded("mem");
         using var jcs = Seeded("enc");
         foreach (var cell in new[] { "all", "where-part-code", "where-items-any", "where-nested-deep", "select-part-code", "include-all" })
-            Assert.Equal(Outcome(mem, cell, "track"), Outcome(jcs, cell, "track"));
+            Assert.Equal(Outcome(mem, cell, "track", byId: true), Outcome(jcs, cell, "track", byId: true));
     }
 
     [Fact]
@@ -321,7 +362,7 @@ public sealed class JsonColdStoreOwnedTypeTests
         Assert.Equal(Render(expected), Names(jcs));
     }
 
-    public static TheoryData<string, string> Mutations()
+    private static TheoryData<string, string> Mutations()
     {
         var data = new TheoryData<string, string>();
         foreach (var kind in new[] { "jcs", "enc" })
@@ -363,8 +404,10 @@ public sealed class JsonColdStoreOwnedTypeTests
     }
 
     [Theory]
-    [MemberData(nameof(Mutations))]
-    public void SavedChangesAreReadBackLikeInMemory(string kind, string mutation)
+    [MemberData(nameof(MutationsOf), 0)]
+    public void SavedChangesAreReadBackLikeInMemory(string kind, string mutation) => CheckMutation(kind, mutation);
+
+    private static void CheckMutation(string kind, string mutation)
     {
         using var mem = Seeded("mem");
         using var jcs = Seeded(kind);
@@ -436,56 +479,6 @@ public sealed class JsonColdStoreOwnedTypeTests
         Assert.Equal("t1,t2", Tags(jcs));
         using (var c = jcs.Open()) { c.Owners.Single(x => x.Id == "o1").AddTag("t3"); c.SaveChanges(); }
         Assert.Equal("t1,t2,t3", Tags(jcs));
-    }
-
-    public class KItem { public string Sku { get; set; } = ""; }
-    public class KOwner { public string Id { get; set; } = ""; public List<KItem> Items { get; set; } = new(); }
-    public sealed class KCtx(DbContextOptions options) : DbContext(options)
-    {
-        protected override void OnModelCreating(ModelBuilder b) =>
-            b.Entity<KOwner>(x => { x.HasKey(y => y.Id); x.OwnsMany(y => y.Items); });
-    }
-
-    [Fact]
-    public void ItemsWithoutAKeyOfTheirOwnAreRefusedWithAMessageThatSaysWhatToDo()
-    {
-        var path = Directory.CreateTempSubdirectory("jcs-keyless-").FullName;
-        try
-        {
-            KCtx Open() => new(new DbContextOptionsBuilder().UseJsonColdStoreDatabase(path, o => o.UseFsyncOnWrite(false).UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans)).Options);
-            using (var c = Open())
-            {
-                c.Add(new KOwner { Id = "o1", Items = { new KItem { Sku = "a" } } });
-                c.SaveChanges();
-            }
-
-            using (var c = Open())
-                Assert.Equal("a", Assert.Single(c.Set<KOwner>().Single().Items).Sku);
-
-            using (var c = Open())
-            {
-                var owner = c.Set<KOwner>().Single();
-                owner.Items.Add(new KItem { Sku = "b" });
-                var error = Assert.Throws<InvalidOperationException>(() => c.SaveChanges());
-                Assert.DoesNotContain("0.2.2", error.Message);
-                Assert.Contains("HasKey", error.Message);
-                Assert.Contains("Items", error.Message);
-            }
-
-            using (var c = Open())
-            {
-                var error = Assert.Throws<InvalidOperationException>(() =>
-                    c.Add(new KOwner { Id = "o2", Items = { new KItem { Sku = "a" }, new KItem { Sku = "b" } } }));
-                Assert.Contains("HasKey", error.Message);
-            }
-
-            using (var c = Open())
-                Assert.Equal("a", Assert.Single(c.Set<KOwner>().Single().Items).Sku);
-        }
-        finally
-        {
-            Directory.Delete(path, true);
-        }
     }
 
     [Fact]

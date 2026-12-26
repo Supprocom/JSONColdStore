@@ -4,7 +4,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace JSONColdStore.Tests;
 
-/// <summary>A save that would need a file name longer than the file system takes is refused before it counts.</summary>
+/// <summary>A key too long for a file name made of its text is stored under a name made of its hash.</summary>
 public sealed class JsonColdStoreLongKeyTests
 {
     // 186 bytes is the longest key whose record file name, "n_" + base64 + ".json", has 255.
@@ -12,7 +12,7 @@ public sealed class JsonColdStoreLongKeyTests
 
     [Theory]
     [MemberData(nameof(Cases))]
-    public async Task AKeyIsSavedIfItsFileNameFitsAndRefusedOtherwise(int length, string how)
+    public async Task AKeyOfAnyLengthIsSaved(int length, string how)
     {
         var root = NewDirectory();
         await SeedAsync(root);
@@ -24,10 +24,9 @@ public sealed class JsonColdStoreLongKeyTests
             var item = new Item { Id = key, Name = "long" };
             if (how == "update")
             {
-                // Update() of a key that fits needs the record to be there.
-                if (length <= LongestKey)
+                // Update() needs the record to be there.
+                await using (var first = new LongContext(root))
                 {
-                    await using var first = new LongContext(root);
                     first.Items.Add(new Item { Id = key, Name = "first" });
                     await first.SaveChangesAsync();
                 }
@@ -49,18 +48,14 @@ public sealed class JsonColdStoreLongKeyTests
             }
         });
 
-        if (length <= LongestKey)
+        Assert.Null(error);
+        await using (var context = new LongContext(root))
         {
-            Assert.Null(error);
-        }
-        else
-        {
-            var refused = Assert.IsType<DbUpdateException>(error);
-            Assert.Contains("too long", refused.Message, StringComparison.Ordinal);
-            Assert.Single(refused.Entries);
+            Assert.Equal("long", (await context.Items.FindAsync(key))!.Name);
+            Assert.Equal(2, (await context.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
         }
 
-        await AssertReadableAndWritableAsync(root, length <= LongestKey ? [key, "other"] : ["other"]);
+        await AssertReadableAndWritableAsync(root, [key, "other"]);
     }
 
     public static TheoryData<int, string> Cases()
@@ -73,25 +68,6 @@ public sealed class JsonColdStoreLongKeyTests
         }
 
         return cases;
-    }
-
-    [Fact]
-    public async Task ARefusedSaveInATransactionLeavesTheEarlierSavesOfTheTransaction()
-    {
-        var root = NewDirectory();
-        await SeedAsync(root);
-
-        await using (var context = new LongContext(root))
-        {
-            await using var transaction = await context.Database.BeginTransactionAsync();
-            context.Items.Add(new Item { Id = "kept", Name = "kept" });
-            await context.SaveChangesAsync();
-            context.Items.Add(new Item { Id = new string('k', 300), Name = "long" });
-            await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
-            await transaction.CommitAsync();
-        }
-
-        await AssertReadableAndWritableAsync(root, ["kept", "other"]);
     }
 
     [Fact]

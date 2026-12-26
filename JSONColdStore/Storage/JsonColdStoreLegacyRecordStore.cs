@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using JSONColdStore.Infrastructure;
@@ -12,14 +13,9 @@ internal sealed class JsonColdStoreLegacyRecordStore
     private const int NonceLength = 12;
     private const int TagLength = 16;
     private const int MinimumEncryptedEnvelopeLength = 1 + NonceLength + TagLength;
-    private const string SharedRowsFileName = "_rows.json";
+    private const string SharedRowsFileName = JsonColdStoreOldLayout.SharedRowsFileName;
 
     private static readonly byte[] Utf8Bom = [0xEF, 0xBB, 0xBF];
-
-    private static readonly JsonSerializerOptions IndexJsonOptions = new()
-    {
-        WriteIndented = true,
-    };
 
     private static readonly JsonSerializerOptions SharedRowsJsonOptions = new()
     {
@@ -46,12 +42,16 @@ internal sealed class JsonColdStoreLegacyRecordStore
     internal bool HasAnyRecordFile(JsonColdStoreEntityDescriptor descriptor)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
+        ThrowIfNotWhatIsListed(GetLegacyEntityDirectoryName(descriptor));
         if (descriptor.IsSharedType)
-            return JsonColdStoreFileSystem.FileExists(GetSharedRowsPath(descriptor));
+        {
+            return LegacyDirectoryExistsAndIsSafe(GetSharedRowsDirectory(descriptor))
+                && JsonColdStoreFileSystem.FileExists(GetSharedRowsPath(descriptor));
+        }
 
         var directory = GetEntityDirectory(descriptor);
         return LegacyDirectoryExistsAndIsSafe(directory)
-            && Directory.EnumerateFiles(directory, "*.json").Any();
+            && Directory.EnumerateFiles(directory, "*.json").Any(JsonColdStoreOldLayout.IsNotTheList);
     }
 
     internal bool RecordExists(JsonColdStoreEntityDescriptor descriptor, string recordId)
@@ -60,16 +60,24 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (!JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
             return false;
 
-        if (!LegacyDirectoryExistsAndIsSafe(GetEntityDirectory(descriptor)))
-            return false;
+        var exists = LegacyDirectoryExistsAndIsSafe(GetEntityDirectory(descriptor))
+            && !IsDeviceWithoutFile(descriptor, recordId)
+            && LegacyRecordFileExists(descriptor, recordId)
+            && !IsStagedDelete(GetRecordPath(descriptor, recordId));
+        if (Compared)
+        {
+            ThrowIfPresenceIsNotListed(
+                GetLegacyEntityDirectoryName(descriptor), recordId, GetRecordPath(descriptor, recordId), exists);
+        }
 
-        return LegacyRecordFileExists(descriptor, recordId) && !IsStagedDelete(GetRecordPath(descriptor, recordId));
+        return exists;
     }
 
     /// <summary>Whether the old layout holds a record of the entity that has not been imported yet.</summary>
     internal bool EntityHasRecords(JsonColdStoreEntityDescriptor descriptor)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
+        ThrowIfNotWhatIsListed(GetLegacyEntityDirectoryName(descriptor));
         if (descriptor.IsSharedType)
             return SharedRowsDocumentExists(descriptor);
 
@@ -80,6 +88,32 @@ internal sealed class JsonColdStoreLegacyRecordStore
                 && !IsStagedDelete(file));
     }
 
+    /// <summary>The ids of the record files the old layout holds for the entity; a shared type has no single files.</summary>
+    internal IReadOnlyList<string> ListRecordIds(JsonColdStoreEntityDescriptor descriptor)
+    {
+        if (descriptor.IsSharedType)
+            return [];
+
+        var folder = GetLegacyEntityDirectoryName(descriptor);
+        ThrowIfNotWhatIsListed(folder);
+        var entityDirectory = GetEntityDirectory(descriptor);
+        if (!LegacyDirectoryExistsAndIsSafe(entityDirectory))
+            return [];
+
+        var names = JsonColdStoreRecordNames.ForOldLayout(_options, folder, Overlay);
+        var recordIds = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(entityDirectory, "*.json"))
+        {
+            if (JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName(Path.GetFileName(file), out var stem)
+                && !IsStagedDelete(file))
+            {
+                recordIds.Add(names.OldLayoutId(stem));
+            }
+        }
+
+        return recordIds;
+    }
+
     internal async Task<byte[]> ReadRecordAsync(
         JsonColdStoreEntityDescriptor descriptor,
         string recordId,
@@ -87,14 +121,13 @@ internal sealed class JsonColdStoreLegacyRecordStore
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         ValidateLegacyRecordId(recordId);
-        ThrowIfExistingLegacyDirectoryIsReparsePoint(
-            GetEntityDirectory(descriptor),
-            "The legacy entity directory cannot be a reparse point.");
 
         var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(
             _options,
             GetRecordPath(descriptor, recordId),
             cancellationToken);
+        ThrowIfNotAsListed(
+            GetLegacyEntityDirectoryName(descriptor), recordId, GetRecordPath(descriptor, recordId), bytes);
         return Decode(bytes);
     }
 
@@ -127,25 +160,48 @@ internal sealed class JsonColdStoreLegacyRecordStore
         }
 
         var entityDirectory = GetEntityDirectory(descriptor);
+        var folder = GetLegacyEntityDirectoryName(descriptor);
+        ThrowIfNotWhatIsListed(folder);
         if (!LegacyDirectoryExistsAndIsSafe(entityDirectory))
             yield break;
 
+        var names = JsonColdStoreRecordNames.ForOldLayout(_options, folder, Overlay);
+        var listed = new HashSet<string>(StringComparer.Ordinal);
         foreach (var file in Directory.EnumerateFiles(entityDirectory, "*.json").Order(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             if (!JsonColdStoreLegacyRecordNames.TryGetRecordIdFromFileName(
                     Path.GetFileName(file),
-                    out var recordId)
+                    out var stem)
                 || IsStagedDelete(file))
             {
                 continue;
             }
 
+            var recordId = names.OldLayoutId(stem);
+            if (!listed.Add(recordId))
+                continue;
+
+            if (JsonColdStoreLegacyRecordNames.IsDeviceOnThisSystem(stem))
+                throw CannotOpen(file);
+
+            byte[] bytes;
+            try
+            {
+                bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken);
+            }
+            catch (Exception exception) when (onUnreadable is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
+            {
+                onUnreadable(file, exception);
+                continue;
+            }
+
+            // Outside the handler below: a file that is not what was saved is not one to skip.
+            ThrowIfNotAsListed(folder, recordId, file, bytes);
             JsonColdStoreLegacyRecord record;
             try
             {
-                var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, file, cancellationToken);
                 record = new JsonColdStoreLegacyRecord(recordId, Decode(bytes), file);
             }
             catch (Exception exception) when (onUnreadable is not null && JsonColdStoreRecordStore.IsProblemOfTheRecord(exception))
@@ -161,9 +217,14 @@ internal sealed class JsonColdStoreLegacyRecordStore
     internal bool SharedRowsDocumentExists(JsonColdStoreEntityDescriptor descriptor)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
-        return descriptor.IsSharedType
-            && LegacyDirectoryExistsAndIsSafe(GetSharedRowsDirectory(descriptor))
-            && SharedRowsFileExists(descriptor);
+        if (!descriptor.IsSharedType)
+            return false;
+
+        var exists = LegacyDirectoryExistsAndIsSafe(GetSharedRowsDirectory(descriptor))
+            && SharedRowsFileExists(descriptor)
+            && !IsStagedDelete(GetSharedRowsPath(descriptor));
+        ThrowIfPresenceIsNotListed(descriptor.EntityName, SharedRowsFileName, GetSharedRowsPath(descriptor), exists);
+        return exists;
     }
 
     internal async IAsyncEnumerable<JsonColdStoreLegacySharedRow> ReadAllSharedRowsAsync(
@@ -175,14 +236,12 @@ internal sealed class JsonColdStoreLegacyRecordStore
             yield break;
 
         var rowsPath = GetSharedRowsPath(descriptor);
-        if (!LegacyDirectoryExistsAndIsSafe(GetSharedRowsDirectory(descriptor)))
-            yield break;
-
-        if (!SharedRowsFileExists(descriptor))
+        if (!SharedRowsDocumentExists(descriptor))
             yield break;
 
         cancellationToken.ThrowIfCancellationRequested();
         var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, rowsPath, cancellationToken);
+        ThrowIfNotAsListed(descriptor.EntityName, SharedRowsFileName, rowsPath, bytes);
         var payload = Decode(bytes);
 
         using var document = JsonDocument.Parse(payload);
@@ -200,60 +259,12 @@ internal sealed class JsonColdStoreLegacyRecordStore
             var entity = CreateSharedRowEntity(descriptor, row, rowIndex);
             var recordId = descriptor.CreateRecordIdFromEntity(entity);
             var normalizedPayload = JsonSerializer.SerializeToUtf8Bytes(entity, SharedRowsJsonOptions);
-            yield return new JsonColdStoreLegacySharedRow(recordId, entity, normalizedPayload);
+            yield return new JsonColdStoreLegacySharedRow(
+                recordId,
+                entity,
+                normalizedPayload,
+                Encoding.UTF8.GetBytes(row.GetRawText()));
         }
-    }
-
-    internal async Task<JsonColdStoreLegacyIndexLookup> LookupIndexAsync(
-        JsonColdStoreEntityDescriptor descriptor,
-        JsonColdStoreIndexDescriptor index,
-        string indexKey,
-        object indexValue,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(descriptor);
-        ArgumentNullException.ThrowIfNull(index);
-
-        // The old layout's index files are plain. With RequireEncryptedStore the records answer instead.
-        if (_options.Encryption?.RequireEncryptedStore == true)
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-
-        var entityDirectory = GetEntityDirectory(descriptor);
-        if (!LegacyDirectoryExistsAndIsSafe(entityDirectory))
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-
-        var keyScoped = await TryReadKeyScopedIndexAsync(
-            entityDirectory,
-            index.StorageName,
-            indexValue,
-            cancellationToken);
-        if (keyScoped is not null)
-            return keyScoped;
-
-        var shardPath = JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            descriptor.ClrType.Name,
-            $"_index_{index.StorageName}.json");
-        if (!LegacyIndexShardFileExists(shardPath))
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-
-        Dictionary<string, List<string>>? shard;
-        try
-        {
-            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, shardPath, cancellationToken);
-            shard = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(
-                bytes,
-                IndexJsonOptions);
-        }
-        catch (Exception ex) when (IsRecoverableLegacyIndexReadFailure(ex))
-        {
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-        }
-
-        if (shard is not null && shard.TryGetValue(indexKey, out var recordIds))
-            return CreateLookupFromIndex(recordIds);
-
-        return JsonColdStoreLegacyIndexLookup.FallbackToScan;
     }
 
     internal void DeleteRecordIfExists(JsonColdStoreEntityDescriptor descriptor, string recordId)
@@ -262,16 +273,16 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (!JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
             return;
 
+        // Asking whether the record is there would follow a linked folder, and find nothing to refuse.
         ThrowIfExistingLegacyDirectoryIsReparsePoint(
             GetEntityDirectory(descriptor),
             "The legacy entity directory cannot be a reparse point.");
+        if (IsDeviceWithoutFile(descriptor, recordId))
+            return;
 
         var recordPath = GetRecordPath(descriptor, recordId);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            recordPath,
-            "The legacy record delete target cannot be a reparse point.");
-        if (JsonColdStoreFileSystem.FileExists(recordPath))
-            File.Delete(recordPath);
+        if (JsonColdStoreFileSystem.FileOrLinkExists(recordPath))
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, recordPath);
     }
 
     /// <summary>The full path of the record's legacy-layout file, or null when it has none to delete.</summary>
@@ -284,12 +295,112 @@ internal sealed class JsonColdStoreLegacyRecordStore
         ThrowIfExistingLegacyDirectoryIsReparsePoint(
             GetEntityDirectory(descriptor),
             "The legacy entity directory cannot be a reparse point.");
+        if (IsDeviceWithoutFile(descriptor, recordId))
+            return null;
 
         var recordPath = GetRecordPath(descriptor, recordId);
         JsonColdStoreFileGuard.ThrowIfReparsePoint(
             recordPath,
             "The legacy record delete target cannot be a reparse point.");
-        return JsonColdStoreFileSystem.FileExists(recordPath) ? recordPath : null;
+        var exists = JsonColdStoreFileSystem.FileExists(recordPath) && !IsStagedDelete(recordPath);
+        var folder = GetLegacyEntityDirectoryName(descriptor);
+        ThrowIfPresenceIsNotListed(folder, recordId, recordPath, exists);
+        if (exists && Compared)
+            ThrowIfNotAsListed(folder, recordId, recordPath, JsonColdStoreSafeFiles.ReadAllBytes(_options.RootDirectory, recordPath));
+
+        return exists ? recordPath : null;
+    }
+
+    /// <summary>Stages the removal of the record's old-layout file, with its line in the list, when it has one.</summary>
+    internal void StageDelete(
+        JsonColdStoreJournalBatch batch,
+        JsonColdStoreEntityDescriptor descriptor,
+        string recordId)
+    {
+        if (GetExistingRecordPath(descriptor, recordId) is { } path)
+            StageDelete(batch, GetLegacyEntityDirectoryName(descriptor), recordId, path);
+    }
+
+    /// <summary>The same for the one document of a shared type.</summary>
+    internal void StageDeleteSharedRows(JsonColdStoreJournalBatch batch, JsonColdStoreEntityDescriptor descriptor)
+    {
+        if (SharedRowsDocumentExists(descriptor))
+            StageDelete(batch, descriptor.EntityName, SharedRowsFileName, GetSharedRowsPath(descriptor));
+    }
+
+    private void StageDelete(JsonColdStoreJournalBatch batch, string folder, string recordId, string path)
+    {
+        var listed = Compared ? Listed(folder, batch) : null;
+        batch.Delete(Path.GetRelativePath(
+            JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory),
+            path).Split(Path.DirectorySeparatorChar));
+        if (listed is null)
+            return;
+
+        var left = new SortedDictionary<string, string>(listed, StringComparer.Ordinal);
+        left.Remove(recordId);
+        // With the last file the list goes too.
+        var segments = JsonColdStoreOldLayout.Segments(folder);
+        if (left.Count == 0)
+            batch.Delete(segments);
+        else
+            batch.Stage(segments, JsonColdStoreHeads.EncodeList(_options, segments, left));
+    }
+
+    // Whether old-layout files are compared with what was saved.
+    private bool Compared => JsonColdStoreHeads.Applies(_options);
+
+    private Dictionary<string, string> Listed(string folder, JsonColdStoreJournalBatch? batch, bool reload = false)
+    {
+        var segments = JsonColdStoreOldLayout.Segments(folder);
+        if (batch is null || !batch.TryGet(segments, out var staged))
+            return JsonColdStoreHeads.OldLayoutHashes(_options, folder, reload);
+
+        return staged is null
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : JsonColdStoreHeads.DecodeHashes(_options, segments, staged);
+    }
+
+    private void ThrowIfPresenceIsNotListed(string folder, string recordId, string path, bool exists)
+    {
+        // The list read for the last commit is read again before a file is refused.
+        if (Compared
+            && Listed(folder, Overlay).ContainsKey(recordId) != exists
+            && Listed(folder, Overlay, reload: true).ContainsKey(recordId) != exists)
+        {
+            throw JsonColdStoreHeads.Changed(_options, path);
+        }
+    }
+
+    private void ThrowIfNotAsListed(string folder, string recordId, string path, byte[] bytes)
+    {
+        if (!Compared)
+            return;
+
+        var hash = JsonColdStoreHashStore.ComputeHash(bytes);
+        if (!string.Equals(Listed(folder, Overlay).GetValueOrDefault(recordId), hash, StringComparison.Ordinal)
+            && !string.Equals(Listed(folder, Overlay, reload: true).GetValueOrDefault(recordId), hash, StringComparison.Ordinal))
+        {
+            throw JsonColdStoreHeads.Changed(_options, path);
+        }
+    }
+
+    // For a listing: the folder's files are the ones the list names, no more and no fewer.
+    private void ThrowIfNotWhatIsListed(string folder)
+    {
+        if (!Compared)
+            return;
+
+        var names = JsonColdStoreRecordNames.ForOldLayout(_options, folder, Overlay);
+        var listed = new Dictionary<string, string>(Listed(folder, Overlay), StringComparer.Ordinal);
+        foreach (var (recordId, path) in JsonColdStoreOldLayout.Files(_options, folder, names))
+        {
+            if (!IsStagedDelete(path) && (recordId is null || !listed.Remove(recordId)))
+                throw JsonColdStoreHeads.Changed(_options, path);
+        }
+
+        if (listed.Count > 0)
+            throw JsonColdStoreHeads.Changed(_options, JsonColdStoreOldLayout.PathOf(_options, folder, names, listed.Keys.First()));
     }
 
     internal void DeleteSharedRowsIfExists(JsonColdStoreEntityDescriptor descriptor)
@@ -298,16 +409,9 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (!descriptor.IsSharedType)
             return;
 
-        ThrowIfExistingLegacyDirectoryIsReparsePoint(
-            GetSharedRowsDirectory(descriptor),
-            "The legacy shared rows directory cannot be a reparse point.");
-
         var rowsPath = GetSharedRowsPath(descriptor);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            rowsPath,
-            "The legacy shared rows delete target cannot be a reparse point.");
-        if (JsonColdStoreFileSystem.FileExists(rowsPath))
-            File.Delete(rowsPath);
+        if (JsonColdStoreFileSystem.FileOrLinkExists(rowsPath))
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, rowsPath);
     }
 
     private static Dictionary<string, object?> CreateSharedRowEntity(
@@ -419,75 +523,13 @@ internal sealed class JsonColdStoreLegacyRecordStore
         }
     }
 
-    private async Task<JsonColdStoreLegacyIndexLookup?> TryReadKeyScopedIndexAsync(
-        string entityDirectory,
-        string indexName,
-        object indexValue,
-        CancellationToken cancellationToken)
-    {
-        var keyScopedDirectory = JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            Path.GetFileName(entityDirectory),
-            $"_index_{indexName}");
-        if (!LegacyDirectoryExistsAndIsSafe(keyScopedDirectory))
-            return null;
-
-        var key = Convert.ToString(indexValue, System.Globalization.CultureInfo.InvariantCulture);
-        if (!Guid.TryParse(key, out var guidKey))
-            return JsonColdStoreLegacyIndexLookup.FromIndex([]);
-
-        var shardPath = JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            Path.GetFileName(entityDirectory),
-            $"_index_{indexName}",
-            $"{guidKey:D}.json");
-        if (!LegacyIndexShardFileExists(shardPath))
-            return JsonColdStoreLegacyIndexLookup.FromIndex([]);
-
-        List<string>? recordIds;
-        try
-        {
-            var bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, shardPath, cancellationToken);
-            recordIds = JsonSerializer.Deserialize<List<string>>(
-                bytes,
-                IndexJsonOptions);
-        }
-        catch (Exception ex) when (IsRecoverableLegacyIndexReadFailure(ex))
-        {
-            return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-        }
-
-        return CreateLookupFromIndex(recordIds ?? []);
-    }
-
-    private static bool IsRecoverableLegacyIndexReadFailure(Exception exception) =>
-        exception is not JsonColdStoreUnsafePathException
-        && exception is IOException
-            or UnauthorizedAccessException
-            or JsonException
-            or InvalidDataException;
-
-    private static JsonColdStoreLegacyIndexLookup CreateLookupFromIndex(IEnumerable<string> recordIds)
-    {
-        var safeRecordIds = new List<string>();
-        foreach (var recordId in recordIds)
-        {
-            if (!JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
-                return JsonColdStoreLegacyIndexLookup.FallbackToScan;
-
-            safeRecordIds.Add(recordId);
-        }
-
-        return JsonColdStoreLegacyIndexLookup.FromIndex(safeRecordIds);
-    }
-
     private static void ValidateLegacyRecordId(string recordId)
     {
         if (!JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId))
             throw new InvalidDataException("The legacy JSONColdStore record id is not a safe file name.");
     }
 
-    private byte[] Decode(ReadOnlySpan<byte> bytes)
+    internal byte[] Decode(ReadOnlySpan<byte> bytes)
     {
         byte[] plaintext;
         if (bytes.Length >= MinimumEncryptedEnvelopeLength && bytes[0] == LegacyEnvelopeVersion)
@@ -570,11 +612,40 @@ internal sealed class JsonColdStoreLegacyRecordStore
         if (string.IsNullOrWhiteSpace(recordId))
             throw new ArgumentException("A record id is required.", nameof(recordId));
 
-        return JsonColdStorePathValidator.GetSafeChildPath(
-            _options.DatabaseDirectory,
-            GetLegacyEntityDirectoryName(descriptor),
-            recordId + ".json");
+        var folder = GetLegacyEntityDirectoryName(descriptor);
+        var names = JsonColdStoreRecordNames.ForOldLayout(_options, folder, Overlay);
+        if (names.Sealed)
+        {
+            var sealedPath = JsonColdStorePathValidator.GetSafeChildPath(
+                _options.DatabaseDirectory,
+                folder,
+                names.OldLayoutName(recordId) + ".json");
+            if (JsonColdStoreFileSystem.FileExists(sealedPath))
+                return sealedPath;
+        }
+
+        // Also the path of a record that is not there.
+        return JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, folder, recordId + ".json");
     }
+
+    // A key like "con" on a Windows that takes the name for a device: the record's old file can't be opened there.
+    // Without such a file the record has none, and a save goes on. With one, copied from another system, nothing may act as if the record were not there.
+    private bool IsDeviceWithoutFile(JsonColdStoreEntityDescriptor descriptor, string recordId)
+    {
+        if (!JsonColdStoreLegacyRecordNames.IsDeviceOnThisSystem(recordId))
+            return false;
+
+        var directory = GetEntityDirectory(descriptor);
+        var file = LegacyDirectoryExistsAndIsSafe(directory)
+            ? Directory.EnumerateFiles(directory, "*.json").FirstOrDefault(path =>
+                string.Equals(Path.GetFileName(path), recordId + ".json", StringComparison.OrdinalIgnoreCase))
+            : null;
+        return file is null ? true : throw CannotOpen(file);
+    }
+
+    private static IOException CannotOpen(string file) => new(
+        $"The record file '{file}' can't be opened, because this version of Windows takes its name for a device. Nothing was changed. "
+        + "Open the store on Linux or macOS and save the record there, which gives it a file name that works on Windows too.");
 
     private bool LegacyRecordFileExists(JsonColdStoreEntityDescriptor descriptor, string recordId)
     {
@@ -594,14 +665,6 @@ internal sealed class JsonColdStoreLegacyRecordStore
         return JsonColdStoreFileSystem.FileExists(rowsPath);
     }
 
-    private static bool LegacyIndexShardFileExists(string shardPath)
-    {
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            shardPath,
-            "The legacy index shard existence target cannot be a reparse point.");
-        return JsonColdStoreFileSystem.FileExists(shardPath);
-    }
-
     private string GetEntityDirectory(JsonColdStoreEntityDescriptor descriptor) =>
         JsonColdStorePathValidator.GetSafeChildPath(
             _options.DatabaseDirectory,
@@ -618,14 +681,28 @@ internal sealed class JsonColdStoreLegacyRecordStore
             descriptor.EntityName,
             SharedRowsFileName);
 
-    private static bool LegacyDirectoryExistsAndIsSafe(string directory)
+    private bool LegacyDirectoryExistsAndIsSafe(string directory)
     {
-        // Not there, a file, or a link: false. A folder that can't be looked at is an error naming it,
-        // never "no old records here".
+        // Not there, or a file: false. A link is an error, since a result without what it leads to would be short
+        // with nobody knowing. A folder that can't be looked at is an error naming it, never "no old records here".
         var attributes = JsonColdStoreFileSystem.TryGetAttributes(directory);
-        return attributes is not null
-            && (attributes.Value & FileAttributes.Directory) != 0
-            && (attributes.Value & FileAttributes.ReparsePoint) == 0;
+        if (attributes is null)
+            return false;
+
+        if ((attributes.Value & FileAttributes.ReparsePoint) != 0)
+            throw LinkedFolder(_options.DatabaseDirectory, directory);
+
+        return (attributes.Value & FileAttributes.Directory) != 0;
+    }
+
+    /// <summary>The error for a folder of the old layout that is a link; it names the folder inside the store.</summary>
+    internal static JsonColdStoreUnsafePathException LinkedFolder(string databaseDirectory, string folder)
+    {
+        var name = Path.GetRelativePath(JsonColdStorePathValidator.GetSafeChildPath(databaseDirectory), folder)
+            .Replace(Path.DirectorySeparatorChar, '/');
+        return new JsonColdStoreUnsafePathException(
+            $"The folder '{name}' in the JSONColdStore store is a link, and links aren't followed. "
+            + "Put the folder itself there.");
     }
 
     private static void ThrowIfExistingLegacyDirectoryIsReparsePoint(
@@ -650,7 +727,7 @@ internal sealed class JsonColdStoreLegacyRecordStore
             throw new JsonColdStoreUnsafePathException(message);
     }
 
-    private static string GetLegacyEntityDirectoryName(JsonColdStoreEntityDescriptor descriptor) =>
+    internal static string GetLegacyEntityDirectoryName(JsonColdStoreEntityDescriptor descriptor) =>
         descriptor.IsSharedType
             ? descriptor.EntityName
             : descriptor.ClrType.Name;
@@ -663,21 +740,9 @@ internal sealed class JsonColdStoreLegacyRecordStore
 /// <summary><c>FilePath</c> is null for a row of a shared type, which has no file of its own.</summary>
 internal sealed record JsonColdStoreLegacyRecord(string RecordId, byte[] Payload, string? FilePath = null);
 
+/// <summary>Payload is written from what was read; Source is the row as the document has it.</summary>
 internal sealed record JsonColdStoreLegacySharedRow(
     string RecordId,
     IReadOnlyDictionary<string, object?> Entity,
-    byte[] Payload);
-
-internal sealed record JsonColdStoreLegacyIndexLookup(bool UseIndex, IReadOnlyList<string> RecordIds)
-{
-    internal static JsonColdStoreLegacyIndexLookup FallbackToScan { get; } = new(false, []);
-
-    internal static JsonColdStoreLegacyIndexLookup FromIndex(IEnumerable<string> recordIds) =>
-        new(
-            true,
-            recordIds
-                .Where(recordId => !string.IsNullOrWhiteSpace(recordId))
-                .Distinct(StringComparer.Ordinal)
-                .Order(StringComparer.Ordinal)
-                .ToArray());
-}
+    byte[] Payload,
+    byte[] Source);

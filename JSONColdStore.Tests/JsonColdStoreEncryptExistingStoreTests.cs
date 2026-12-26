@@ -170,15 +170,17 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
 
         Assert.Empty(FindMarkers(store.Directory, [Marker("BROKEN")]));
         Assert.False(File.Exists(brokenPath));
-        var convertedPath = Path.Combine(recordsDirectory, "records", "broken.jcs");
+        var convertedName = NamesOf(Configure(Variant.Plain, key).Build(store.Directory), Path.GetFileName(recordsDirectory))
+            .Name(JsonColdStoreNameEncoder.DecodeRecordName("broken")) + ".jcs";
+        var convertedPath = Path.Combine(recordsDirectory, "records", convertedName);
         Assert.True(File.Exists(convertedPath));
 
         await using var context = new StoreContext(store.Directory, Configure(Variant.Plain, key));
         var exception = await Assert.ThrowsAsync<InvalidDataException>(
             () => context.Database.ReadJsonColdStoreAsync<Customer>("broken"));
-        Assert.Contains("broken.jcs", exception.Message);
+        Assert.Contains(convertedName, exception.Message);
         // The text is still there, inside the envelope.
-        var kept = JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(convertedPath), Configure(Variant.Plain, key).Build(store.Directory));
+        var kept = JsonColdStorePayloadCodec.Decode(File.ReadAllBytes(convertedPath), Configure(Variant.Plain, key).Build(store.Directory), JsonColdStoreFilePath.In(store.Directory, convertedPath));
         Assert.Contains(Marker("BROKEN"), Encoding.UTF8.GetString(kept));
     }
 
@@ -363,6 +365,37 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
         Assert.False((await GetDiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
 
+    /// <summary>The record file names of the encrypted store the options point at, for one of its folders.</summary>
+    internal static JsonColdStoreRecordNames NamesOf(
+        JsonColdStoreOptions options,
+        string folder,
+        bool oldLayout = false)
+    {
+        var files = new JsonColdStoreFileBinding();
+        files.Take(new JsonColdStoreCatalog(options).LoadAndValidateAsync().GetAwaiter().GetResult());
+        var bound = options with { Files = files };
+        return oldLayout
+            ? JsonColdStoreRecordNames.ForOldLayout(bound, folder)
+            : JsonColdStoreRecordNames.For(bound, folder);
+    }
+
+    /// <summary>A path of an encrypted store with a sealed file name turned back into the name made of the key.</summary>
+    internal static string KeyNamePath(JsonColdStoreOptions options, string relative)
+    {
+        var parts = relative.Split('/', '\\');
+        var name = Path.GetFileNameWithoutExtension(parts[^1]);
+        if (!JsonColdStoreSealedNames.IsSealed(name) && !JsonColdStoreSealedNames.IsLong(name))
+            return relative;
+
+        var extension = Path.GetExtension(parts[^1]);
+        if (parts.Length == 4 && parts[2] == "records")
+            parts[3] = JsonColdStoreNameEncoder.EncodeRecordName(NamesOf(options, parts[1]).Id(name)) + extension;
+        else if (parts.Length >= 2)
+            parts[^1] = NamesOf(options, parts[^2], oldLayout: true).OldLayoutId(name) + extension;
+
+        return string.Join('/', parts);
+    }
+
     /// <summary>Every hashes.json is encrypted and holds, for each record file, the SHA-256 of that file's bytes.</summary>
     internal static int AssertHashesMatchTheFiles(string directory, JsonColdStoreOptions options)
     {
@@ -372,10 +405,10 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
             var hashBytes = File.ReadAllBytes(Path.Combine(entityDirectory, "hashes.json"));
             Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(hashBytes));
             var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(
-                JsonColdStorePayloadCodec.Decode(hashBytes, options))!;
+                JsonColdStorePayloadCodec.Decode(hashBytes, options, JsonColdStoreFilePath.In(directory, Path.Combine(entityDirectory, "hashes.json"))))!;
             foreach (var file in Directory.GetFiles(Path.Combine(entityDirectory, "records")))
             {
-                var recordId = JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(file));
+                var recordId = NamesOf(options, Path.GetFileName(entityDirectory)).Id(Path.GetFileNameWithoutExtension(file));
                 Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(file))), hashes[recordId]);
                 checkedHashes++;
             }
@@ -478,7 +511,7 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
             return Encoding.UTF8.GetString(bytes);
 
         var options = new JsonColdStoreOptionsBuilder(directory).UseEncryptionKey(key).Build();
-        return Encoding.UTF8.GetString(JsonColdStorePayloadCodec.Decode(bytes, options));
+        return Encoding.UTF8.GetString(JsonColdStorePayloadCodec.Decode(bytes, options, JsonColdStoreFilePath.Of("_store.json")));
     }
 
     private static async Task<int> CountCommitsAsync(string directory)
@@ -539,14 +572,14 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
 
         var options = Configure(Variant.Plain, key).Build(store.Directory);
         var eventTypes = Directory.GetFiles(Path.Combine(store.Directory, "_events"), "*.jsonl")
-            .SelectMany(File.ReadAllLines)
-            .Where(line => line.Length > 0)
-            .Select(line => JsonDocument.Parse(line).RootElement)
-            .Select(line => line.GetProperty("protected").GetBoolean()
+            .SelectMany(path => File.ReadAllLines(path).Select(text => (File: Path.GetFileName(path), Text: text)))
+            .Where(entry => entry.Text.Length > 0)
+            .Select(entry => (entry.File, Line: JsonDocument.Parse(entry.Text).RootElement))
+            .Select(entry => entry.Line.GetProperty("protected").GetBoolean()
                 ? JsonDocument.Parse(JsonColdStorePayloadCodec.Decode(
-                    Convert.FromBase64String(line.GetProperty("payload").GetString()!),
-                    options)).RootElement.GetProperty("eventType").GetString()
-                : line.GetProperty("event").GetProperty("eventType").GetString())
+                    Convert.FromBase64String(entry.Line.GetProperty("payload").GetString()!),
+                    options, JsonColdStoreFilePath.Of("_events", entry.File))).RootElement.GetProperty("eventType").GetString()
+                : entry.Line.GetProperty("event").GetProperty("eventType").GetString())
             .ToList();
 
         Assert.Equal(1, eventTypes.Count(type => type == "store.encrypted-existing"));
@@ -628,9 +661,10 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
 
             var bytes = File.ReadAllBytes(file);
             Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes), relative);
-            var text = Encoding.UTF8.GetString(JsonColdStorePayloadCodec.Decode(bytes, options));
+            var text = Encoding.UTF8.GetString(JsonColdStorePayloadCodec.Decode(bytes, options, JsonColdStoreFilePath.In(directory, file)));
             // The hashes are of encrypted bytes, which differ by nonce; their keys are what must agree.
-            result[relative] = relative.EndsWith("hashes.json", StringComparison.Ordinal)
+            // Two stores give one record two sealed names.
+            result[KeyNamePath(options, relative)] = relative.EndsWith("hashes.json", StringComparison.Ordinal)
                 ? string.Join(",", JsonSerializer.Deserialize<Dictionary<string, string>>(text)!.Keys.Order())
                 : System.Text.RegularExpressions.Regex.Replace(text, "\"createdAt\": \"[^\"]*\"", "\"createdAt\": \"-\"");
         }
@@ -798,8 +832,14 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
         Assert.False((await GetDiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
 
-    [Fact]
-    public async Task AConversionStoppedAfterEveryBatchAndStepIsFinishedByTheNextOpen()
+    // xunit runs the tests of one class one after another, so the longest one has a class of its own.
+    public sealed class Part2
+    {
+        [Fact]
+        public Task AConversionStoppedAfterEveryBatchAndStepIsFinishedByTheNextOpen() => StopAfterEveryBatchAndStepAsync();
+    }
+
+    private static async Task StopAfterEveryBatchAndStepAsync()
     {
         var steps = new List<string>();
         var counted = await BuildPlainStoreAsync(Variant.Plain);
@@ -880,7 +920,8 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
             await context.SaveChangesAsync();
         }
 
-        foreach (var name in new[] { "a.json", "b.json" })
+        var oldNames = NamesOf(Configure(Variant.Plain, key).Build(directory), "Customer", oldLayout: true);
+        foreach (var name in new[] { "a", "b" }.Select(id => oldNames.OldLayoutName(id) + ".json"))
         {
             var bytes = File.ReadAllBytes(Path.Combine(directory, "Customer", name));
             Assert.Equal(0x01, bytes[0]);
@@ -921,7 +962,11 @@ public sealed class JsonColdStoreEncryptExistingStoreTests
 
         Assert.Empty(FindMarkers(store.Directory, [Marker("STALE"), Marker("NAME1")]));
         Assert.False(File.Exists(readFirst));
-        Assert.True(File.Exists(stale));
+        var converted = NamesOf(
+                Configure(Variant.Plain, key).Build(store.Directory),
+                Path.GetFileName(Path.GetDirectoryName(recordsDirectory))!)
+            .Name(JsonColdStoreNameEncoder.DecodeRecordName("c1")) + ".jcs";
+        Assert.True(File.Exists(Path.Combine(recordsDirectory, converted)));
         var after = await ReadEverythingAsync(store.Directory, key, Variant.Plain);
         Assert.Equal(Marker("NAME1"), after.Customers.Single(c => c.Id == "c1").Name);
         Assert.Equal(5 + 1, after.Customers.Count(c => c.Id != "legacy1"));

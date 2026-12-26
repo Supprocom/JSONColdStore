@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -12,32 +13,113 @@ namespace JSONColdStore.Storage;
 /// </summary>
 internal sealed class JsonColdStoreJournalBatch
 {
-    private readonly Dictionary<string, int> _positions = new(StringComparer.Ordinal);
-    private readonly List<JsonColdStoreJournalPlannedFile> _files = [];
+    // Immutable, so that the copy a save stages into costs nothing and shares all it doesn't change.
+    private ImmutableDictionary<string, int> _positions = ImmutableDictionary<string, int>.Empty;
+    private ImmutableList<JsonColdStoreJournalPlannedFile> _files = [];
+    private ImmutableDictionary<string, IJsonColdStoreBatchDocument> _documents =
+        ImmutableDictionary<string, IJsonColdStoreBatchDocument>.Empty;
+    // Per entity folder, the names of the records this batch writes or has written.
+    private ImmutableDictionary<string, ImmutableHashSet<string>> _recordNames =
+        ImmutableDictionary<string, ImmutableHashSet<string>>.Empty;
+    // The same names without case, for folders that ignore it.
+    private ImmutableDictionary<string, ImmutableHashSet<string>> _recordNamesIgnoringCase =
+        ImmutableDictionary<string, ImmutableHashSet<string>>.Empty;
+    // Held documents that are written after every other change.
+    private ImmutableSortedDictionary<string, (string[] Target, IJsonColdStoreBatchDocument Document)> _trailing =
+        ImmutableSortedDictionary.Create<string, (string[] Target, IJsonColdStoreBatchDocument Document)>(
+            StringComparer.Ordinal);
 
-    internal bool IsEmpty => _files.Count == 0;
+    /// <summary>
+    /// With <paramref name="keepsDocuments"/>, as for a transaction, the hash and index documents are held parsed
+    /// until the commit instead of being written into the batch at every change.
+    /// </summary>
+    internal JsonColdStoreJournalBatch(bool keepsDocuments = false) => KeepsDocuments = keepsDocuments;
 
+    internal bool KeepsDocuments { get; }
+
+    /// <summary>
+    /// In a transaction's batch: a save of this batch has brought the store's files in line with the model, so
+    /// later saves don't read <c>_model.json</c> again. The writer lock is held, so nobody else changes it.
+    /// </summary>
+    internal bool ModelCatalogInLine { get; set; }
+
+    internal bool IsEmpty => _files.Count == 0 && _trailing.Count == 0;
+
+    /// <summary>Rises with every change: what was read through the batch holds while it stays.</summary>
+    internal long Version { get; private set; }
+
+    /// <summary>The changes in the order they were first made. A held document's content is empty until <see cref="Materialize"/>.</summary>
     internal IReadOnlyList<JsonColdStoreJournalPlannedFile> Files => _files;
 
-    internal void Stage(string[] target, byte[] content) => Set(target, content);
+    internal void StageDocument(string[] target, IJsonColdStoreBatchDocument document)
+    {
+        Set(target, []);
+        _documents = _documents.SetItem(Key(target), document);
+    }
+
+    /// <summary>A held document that is written after every other change.</summary>
+    internal void StageTrailingDocument(string[] target, IJsonColdStoreBatchDocument document)
+    {
+        _trailing = _trailing.SetItem(Key(target), (target, document));
+        Version++;
+    }
+
+    internal IJsonColdStoreBatchDocument? FindDocument(IReadOnlyList<string> target)
+    {
+        if (_documents.IsEmpty && _trailing.IsEmpty)
+            return null;
+
+        var key = Key(target);
+        return _trailing.TryGetValue(key, out var trailing) ? trailing.Document : _documents.GetValueOrDefault(key);
+    }
+
+    /// <summary>Writes every held document into its place in the batch.</summary>
+    internal void Materialize()
+    {
+        foreach (var (key, document) in _documents)
+        {
+            var position = _positions[key];
+            _files = _files.SetItem(position, _files[position] with { Content = document.ToFileBytes(_files[position].Target) });
+        }
+
+        _documents = _documents.Clear();
+        foreach (var (target, document) in _trailing.Values.ToArray())
+            Set(target, document.ToFileBytes(target));
+
+        _trailing = _trailing.Clear();
+    }
+
+    internal void Stage(string[] target, byte[] content, DateTime? lastWriteTimeUtc = null) =>
+        Set(target, content, lastWriteTimeUtc);
 
     internal void Delete(string[] target) => Set(target, null);
 
     internal void Clear()
     {
-        _positions.Clear();
-        _files.Clear();
+        _positions = _positions.Clear();
+        _files = _files.Clear();
+        _documents = _documents.Clear();
+        _recordNames = _recordNames.Clear();
+        _recordNamesIgnoringCase = _recordNamesIgnoringCase.Clear();
+        ModelCatalogInLine = false;
+        _trailing = _trailing.Clear();
+        Version++;
     }
 
     /// <summary>A batch with the same changes, to stage a save into: kept only if the whole save succeeds.</summary>
     internal JsonColdStoreJournalBatch Clone()
     {
-        var clone = new JsonColdStoreJournalBatch();
-        foreach (var (key, position) in _positions)
-            clone._positions[key] = position;
-
-        clone._files.AddRange(_files);
-        return clone;
+        return new JsonColdStoreJournalBatch(KeepsDocuments)
+        {
+            _positions = _positions,
+            _files = _files,
+            _documents = _documents,
+            _trailing = _trailing,
+            _recordNames = _recordNames,
+            _recordNamesIgnoringCase = _recordNamesIgnoringCase,
+            ModelCatalogInLine = ModelCatalogInLine,
+            Version = Version,
+        };
     }
 
     /// <summary>
@@ -46,9 +128,17 @@ internal sealed class JsonColdStoreJournalBatch
     /// </summary>
     internal bool TryGet(IReadOnlyList<string> target, out byte[]? content)
     {
+        if (_trailing.Count > 0 && _trailing.TryGetValue(Key(target), out var trailing))
+        {
+            content = trailing.Document.ToFileBytes(trailing.Target);
+            return true;
+        }
+
         if (_positions.TryGetValue(Key(target), out var position))
         {
-            content = _files[position].Content;
+            content = _documents.TryGetValue(Key(target), out var document)
+                ? document.ToFileBytes(_files[position].Target)
+                : _files[position].Content;
             return true;
         }
 
@@ -56,7 +146,13 @@ internal sealed class JsonColdStoreJournalBatch
         return false;
     }
 
-    private void Set(string[] target, byte[]? content)
+    internal IEnumerable<string> RecordNames(string entityFolder) =>
+        _recordNames.GetValueOrDefault(entityFolder) ?? Enumerable.Empty<string>();
+
+    internal bool HoldsRecordNameIgnoringCase(string entityFolder, string name) =>
+        _recordNamesIgnoringCase.GetValueOrDefault(entityFolder)?.Contains(name) == true;
+
+    private void Set(string[] target, byte[]? content, DateTime? lastWriteTimeUtc = null)
     {
         // Every step of every save passes here before anything is written. A name the file system can't hold
         // would be found only after the save counted, and the save could then never be finished.
@@ -67,22 +163,36 @@ internal sealed class JsonColdStoreJournalBatch
                 + "(a key, or the name of an entity or index, is too long). Nothing was changed.");
         }
 
+        // A delete leaves the name listed: whoever reads the list asks for the record anyway.
+        if (content is not null && target.Length == 4 && target[0] == "entities" && target[2] == "records")
+        {
+            var name = Path.GetFileNameWithoutExtension(target[3]);
+            var names = _recordNames.GetValueOrDefault(target[1]) ?? ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal);
+            _recordNames = _recordNames.SetItem(target[1], names.Add(name));
+            var caseless = _recordNamesIgnoringCase.GetValueOrDefault(target[1])
+                ?? ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase);
+            _recordNamesIgnoringCase = _recordNamesIgnoringCase.SetItem(target[1], caseless.Add(name));
+        }
+
+        Version++;
         var key = Key(target);
-        var file = new JsonColdStoreJournalPlannedFile(target, content);
+        _documents = _documents.Remove(key);
+        _trailing = _trailing.Remove(key);
+        var file = new JsonColdStoreJournalPlannedFile(target, content, lastWriteTimeUtc);
         if (_positions.TryGetValue(key, out var position))
         {
-            _files[position] = file;
+            _files = _files.SetItem(position, file);
             return;
         }
 
-        _positions[key] = _files.Count;
-        _files.Add(file);
+        _positions = _positions.Add(key, _files.Count);
+        _files = _files.Add(file);
     }
 
     private static string Key(IReadOnlyList<string> target) => string.Join('/', target);
 }
 
-internal sealed record JsonColdStoreJournalPlannedFile(string[] Target, byte[]? Content);
+internal sealed record JsonColdStoreJournalPlannedFile(string[] Target, byte[]? Content, DateTime? LastWriteTimeUtc = null);
 
 /// <summary>A journal entry whose manifest is on disk: the save is decided but not yet published.</summary>
 internal sealed record JsonColdStoreJournalEntry(
@@ -188,6 +298,15 @@ internal sealed class JsonColdStoreJournal
                 _unfinished);
         }
 
+        // Another journal of the session can have left one, as for a counter: replayed after this save, it would
+        // put its older _heads.json over this save's.
+        if (JsonColdStoreCommitSequence.HasPendingManifest(_options))
+        {
+            throw new IOException(
+                "An earlier save counted but isn't finished yet. This save was not made. "
+                + "The next access to the store finishes the earlier one.");
+        }
+
         var entry = await StageAsync(batch, cancellationToken).ConfigureAwait(false);
         batch.Clear();
 
@@ -213,6 +332,11 @@ internal sealed class JsonColdStoreJournal
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(batch);
+        // Every file now has its final bytes and nothing is on disk yet: what is derived from those bytes, as
+        // _heads.json, is staged into the batch here.
+        batch.Materialize();
+        await StageCurrentFormatAsync(batch, cancellationToken).ConfigureAwait(false);
+        JsonColdStoreHeads.AddTo(_options, batch);
 
         var journalId = Guid.NewGuid();
         var operations = new List<JsonColdStoreJournalOperation>(batch.Files.Count);
@@ -234,7 +358,8 @@ internal sealed class JsonColdStoreJournal
                     _options,
                     stagedPath,
                     file.Content,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    file.LastWriteTimeUtc).ConfigureAwait(false);
                 operations.Add(new JsonColdStoreJournalOperation(
                     PublishAction,
                     file.Target,
@@ -255,6 +380,23 @@ internal sealed class JsonColdStoreJournal
             TryDeleteStagedDirectory(journalId);
             throw;
         }
+    }
+
+    // A store of format 3 gets this release's number with its first save, in the same entry; no other file
+    // changes for it.
+    private async Task StageCurrentFormatAsync(JsonColdStoreJournalBatch batch, CancellationToken cancellationToken)
+    {
+        if (_options.Files is not { Format: JsonColdStoreFileBinding.BoundFormat, Pending: false }
+            || batch.IsEmpty
+            || batch.TryGet([JsonColdStoreCatalog.StoreFileName], out _))
+        {
+            return;
+        }
+
+        var catalog = new JsonColdStoreCatalog(_options);
+        var stored = await catalog.LoadAndValidateAsync(cancellationToken).ConfigureAwait(false);
+        if (stored.FileFormat == JsonColdStoreFileBinding.BoundFormat)
+            batch.Stage([JsonColdStoreCatalog.StoreFileName], catalog.CreateMetadataBytes(stored));
     }
 
     /// <summary>Applies the entry's steps, counts the commit and removes the manifest.</summary>
@@ -384,7 +526,9 @@ internal sealed class JsonColdStoreJournal
         var state = done.Count == 0
             ? "Nothing of this save is in place, so the store holds the state before it."
             : "This save is only partly in place: some records are new and some are old, and what was replaced can't be restored. "
-              + "Verify says so and names it, and Repair rebuilds the hashes and indexes over what is there.";
+              + (JsonColdStorePartialSaves.HasHeads(_options)
+                  ? "Verify says so and names it. " + JsonColdStorePartialSaves.TakeOrRestore
+                  : "Verify says so and names it, and Repair rebuilds the hashes and indexes over what is there.");
         throw new JsonColdStoreJournalContentMissingException(
             $"The save {manifest.JournalId:N} counted, but its content is gone for: {string.Join(", ", missing.Select(look => look.Name + look.Why))}. "
             + $"Done: {(done.Count == 0 ? "none" : string.Join(", ", done))}. "
@@ -476,13 +620,17 @@ internal sealed class JsonColdStoreJournal
             string? expected;
             try
             {
-                var bytes = JsonColdStoreFileReader.ReadAllBytesShared(hashesPath);
+                var bytes = JsonColdStoreSafeFiles.ReadAllBytes(_options.RootDirectory, hashesPath);
                 // A hashes.json step that is gone leaves the old file, which a conversion under way may still have plain.
                 if (hashesLook.State != PublishState.Missing)
                     JsonColdStorePayloadCodec.ThrowIfNotEncryptedWhereRequired(bytes, _options, "hash", hashesPath);
-                var json = JsonColdStorePayloadCodec.IsEnvelope(bytes) ? JsonColdStorePayloadCodec.Decode(bytes, _options) : bytes;
+                var json = JsonColdStorePayloadCodec.DecodeDocument(bytes, _options, JsonColdStoreFilePath.Of(hashesTarget));
                 var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
-                var recordId = JsonColdStoreNameEncoder.DecodeRecordName(Path.GetFileNameWithoutExtension(look.TargetPath));
+                var names = JsonColdStoreRecordNames.For(_options, look.Operation.Target[1]);
+                foreach (var listed in hashes?.Keys ?? Enumerable.Empty<string>())
+                    names.Learn(listed);
+
+                var recordId = names.Id(Path.GetFileNameWithoutExtension(look.TargetPath));
                 expected = hashes is not null && hashes.TryGetValue(recordId, out var found) ? found : null;
             }
             catch (Exception exception) when (exception is JsonException or InvalidDataException or CryptographicException)
@@ -529,8 +677,8 @@ internal sealed class JsonColdStoreJournal
         Missing,
     }
 
-    private static string Sha256Of(string path) =>
-        Convert.ToHexStringLower(SHA256.HashData(JsonColdStoreFileReader.ReadAllBytesShared(path)));
+    private string Sha256Of(string path) =>
+        Convert.ToHexStringLower(SHA256.HashData(JsonColdStoreSafeFiles.ReadAllBytes(_options.RootDirectory, path)));
 
     private void ApplyOperation(JsonColdStoreJournalOperation operation)
     {
@@ -546,20 +694,18 @@ internal sealed class JsonColdStoreJournal
                 var targetPath = JsonColdStorePathValidator.GetSafeChildPath(
                     _options.DatabaseDirectory,
                     [.. operation.Target]);
-                JsonColdStoreFileGuard.ThrowIfReparsePoint(
-                    stagedPath,
-                    "The staged payload cannot be a reparse point.");
-                JsonColdStoreFileGuard.ThrowIfReparsePoint(
-                    targetPath,
-                    "The target record cannot be a reparse point.");
 
                 // A staged file that is really missing was already moved by an earlier replay, which is only so when
                 // the target holds what the save meant to write (the manifest's sha256; a manifest of 0.2.0 has none,
                 // and then a target that is there counts). With the content gone the save is not in place: the manifest
                 // is damaged and recovery sets it aside. A staged file that can't be looked at throws here instead,
                 // and the manifest stays for the next access.
-                if (!JsonColdStoreFileSystem.FileExists(stagedPath))
+                if (!JsonColdStoreFileSystem.FileOrLinkExists(stagedPath))
                 {
+                    // Without a checksum in the manifest the target is only looked at, and a link is no target.
+                    JsonColdStoreFileGuard.ThrowIfReparsePoint(
+                        targetPath,
+                        "The target record cannot be a reparse point.");
                     if (!JsonColdStoreFileSystem.FileExists(targetPath))
                     {
                         throw new InvalidDataException(
@@ -577,9 +723,9 @@ internal sealed class JsonColdStoreJournal
                 }
 
                 _ = JsonColdStoreDirectoryGuard.CreateDirectory(
-                    _options.DatabaseDirectory,
+                    _options,
                     [.. operation.Target.Take(operation.Target.Length - 1)]);
-                File.Move(stagedPath, targetPath, overwrite: true);
+                JsonColdStoreSafeFiles.Move(_options.RootDirectory, stagedPath, targetPath, overwrite: true);
                 break;
 
             case DeleteAction:
@@ -594,11 +740,8 @@ internal sealed class JsonColdStoreJournal
     private void DeleteFile(IReadOnlyList<string> segments)
     {
         var path = JsonColdStorePathValidator.GetSafeChildPath(_options.DatabaseDirectory, [.. segments]);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            path,
-            "The JSONColdStore delete target cannot be a reparse point.");
-        if (JsonColdStoreFileSystem.FileExists(path))
-            File.Delete(path);
+        if (JsonColdStoreFileSystem.FileOrLinkExists(path))
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, path);
     }
 
     private void TryDeleteStagedDirectory(Guid journalId)
@@ -610,11 +753,8 @@ internal sealed class JsonColdStoreJournal
                 "_transactions",
                 "staged",
                 journalId.ToString("N"));
-            JsonColdStoreDirectoryGuard.ThrowIfLinkInFolders(
-                _options.DatabaseDirectory,
-                ["_transactions", "staged", journalId.ToString("N")]);
-            if (JsonColdStoreFileSystem.DirectoryExists(directory) && !JsonColdStoreFileSystem.IsReparsePoint(directory))
-                Directory.Delete(directory, recursive: true);
+            if (JsonColdStoreFileSystem.DirectoryExists(directory))
+                JsonColdStoreSafeFiles.DeleteFolder(_options.RootDirectory, directory, recursive: true);
         }
         catch (IOException)
         {
@@ -627,8 +767,8 @@ internal sealed class JsonColdStoreJournal
     private byte[] EncodeManifest(JsonColdStoreJournalManifest manifest)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(manifest, ManifestJsonOptions);
-        return _protectManifests
-            ? JsonColdStorePayloadCodec.Encode(json, _options)
+        return _protectManifests || _options.Files is { Format: >= JsonColdStoreFileBinding.BoundFormat }
+            ? JsonColdStorePayloadCodec.Encode(json, _options, JsonColdStoreFilePath.Of(GetManifestPathSegments(manifest.JournalId)))
             : json;
     }
 }

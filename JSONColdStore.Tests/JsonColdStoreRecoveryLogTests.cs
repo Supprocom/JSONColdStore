@@ -1,5 +1,6 @@
 using JSONColdStore.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace JSONColdStore.Tests;
@@ -88,6 +89,7 @@ public sealed class JsonColdStoreRecoveryLogTests
     {
         var builder = new DbContextOptionsBuilder<LogContext>();
         builder.UseJsonColdStoreDatabase(root, store => store.UseFsyncOnWrite(false));
+        builder.ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
         configure(builder);
         using var context = new LogContext(builder.Options);
         context.Items.Add(new LogItem { Id = id + 100 * Random.Shared.Next(1, 1000000) });

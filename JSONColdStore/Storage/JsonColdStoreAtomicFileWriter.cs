@@ -16,8 +16,7 @@ internal static class JsonColdStoreAtomicFileWriter
         return JsonColdStoreRetryPolicy.ExecuteAsync(
             options.FlushRetry,
             token => WriteResolvedPathAsync(
-                options.DatabaseDirectory,
-                segments,
+                options.RootDirectory,
                 targetPath,
                 data,
                 options.FsyncOnWrite,
@@ -38,7 +37,6 @@ internal static class JsonColdStoreAtomicFileWriter
         var targetPath = ResolvePath(databaseDirectory, segments);
         await WriteResolvedPathAsync(
             databaseDirectory,
-            segments,
             targetPath,
             data,
             fsync,
@@ -46,35 +44,20 @@ internal static class JsonColdStoreAtomicFileWriter
     }
 
     private static async Task WriteResolvedPathAsync(
-        string databaseDirectory,
-        IReadOnlyList<string> pathSegments,
+        string root,
         string targetPath,
         ReadOnlyMemory<byte> data,
         bool fsync,
         CancellationToken cancellationToken,
         DateTime? lastWriteTimeUtc = null)
     {
-        CreateSafeTargetDirectory(databaseDirectory, pathSegments);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            targetPath,
-            "The target file cannot be a reparse point.");
+        _ = JsonColdStoreDirectoryGuard.CreateDatabaseRoot(root, ownerOnly: false);
+        JsonColdStoreSafeFiles.CreateFolder(root, Path.GetDirectoryName(targetPath)!);
 
-        // A record file name can already be close to the 255 characters a name may have, so the suffix
-        // does not always fit behind it. Both forms end in it, which the cleanup looks for.
-        var suffix = ".tmp-" + Guid.NewGuid().ToString("N");
-        var tempPath = System.Text.Encoding.UTF8.GetByteCount(Path.GetFileName(targetPath)) + suffix.Length
-            <= JsonColdStoreNameEncoder.MaxFileNameLength
-                ? targetPath + suffix
-                : Path.Combine(Path.GetDirectoryName(targetPath)!, suffix);
+        var tempPath = GetTempPath(targetPath);
         try
         {
-            await using (var stream = new FileStream(
-                tempPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 81920,
-                FileOptions.Asynchronous))
+            await using (var stream = JsonColdStoreSafeFiles.CreateNew(root, tempPath))
             {
                 await stream.WriteAsync(data, cancellationToken);
                 if (fsync)
@@ -83,15 +66,44 @@ internal static class JsonColdStoreAtomicFileWriter
 
             // Set before the rename, so the file never shows another time at its name.
             if (lastWriteTimeUtc is not null)
-                File.SetLastWriteTimeUtc(tempPath, lastWriteTimeUtc.Value);
+                JsonColdStoreSafeFiles.SetLastWriteTimeUtc(root, tempPath, lastWriteTimeUtc.Value);
 
-            File.Move(tempPath, targetPath, overwrite: true);
+            JsonColdStoreSafeFiles.Move(root, tempPath, targetPath, overwrite: true);
         }
         catch
         {
-            TryDeleteTempFile(tempPath);
+            TryDeleteTempFile(root, tempPath);
             throw;
         }
+    }
+
+    /// <summary>Writes a small file into a folder that is there, in place of one that has the name.</summary>
+    internal static void Write(string root, string targetPath, ReadOnlySpan<byte> data)
+    {
+        var tempPath = GetTempPath(targetPath);
+        try
+        {
+            using (var stream = JsonColdStoreSafeFiles.CreateNew(root, tempPath))
+                stream.Write(data);
+
+            JsonColdStoreSafeFiles.Move(root, tempPath, targetPath, overwrite: true);
+        }
+        catch
+        {
+            TryDeleteTempFile(root, tempPath);
+            throw;
+        }
+    }
+
+    // A record file name can already be close to the 255 characters a name may have, so the suffix
+    // does not always fit behind it. Both forms end in it, which the cleanup looks for.
+    private static string GetTempPath(string targetPath)
+    {
+        var suffix = ".tmp-" + Guid.NewGuid().ToString("N");
+        return System.Text.Encoding.UTF8.GetByteCount(Path.GetFileName(targetPath)) + suffix.Length
+            <= JsonColdStoreNameEncoder.MaxFileNameLength
+                ? targetPath + suffix
+                : Path.Combine(Path.GetDirectoryName(targetPath)!, suffix);
     }
 
     internal static async Task<byte[]> ReadAsync(
@@ -100,10 +112,7 @@ internal static class JsonColdStoreAtomicFileWriter
         CancellationToken cancellationToken = default)
     {
         var targetPath = ResolvePath(databaseDirectory, pathSegments);
-        JsonColdStoreFileGuard.ThrowIfReparsePoint(
-            targetPath,
-            "The JSONColdStore file read target cannot be a reparse point.");
-        return await JsonColdStoreFileReader.ReadAllBytesSharedAsync(targetPath, cancellationToken);
+        return await JsonColdStoreSafeFiles.ReadAllBytesAsync(databaseDirectory, targetPath, cancellationToken);
     }
 
     internal static async Task<byte[]> ReadAsync(
@@ -134,31 +143,15 @@ internal static class JsonColdStoreAtomicFileWriter
         return segments;
     }
 
-    private static void CreateSafeTargetDirectory(
-        string databaseDirectory,
-        IReadOnlyList<string> pathSegments)
-    {
-        if (pathSegments.Count == 1)
-        {
-            JsonColdStoreDirectoryGuard.CreateDirectory(databaseDirectory);
-            return;
-        }
-
-        JsonColdStoreDirectoryGuard.CreateDirectory(
-            databaseDirectory,
-            [.. pathSegments.Take(pathSegments.Count - 1)]);
-    }
-
     internal static bool IsTransientWriteException(Exception exception) =>
         exception is IOException
         || (exception is UnauthorizedAccessException and not JsonColdStoreUnsafePathException);
 
-    private static void TryDeleteTempFile(string tempPath)
+    private static void TryDeleteTempFile(string root, string tempPath)
     {
         try
         {
-            if (JsonColdStoreFileSystem.FileExists(tempPath))
-                File.Delete(tempPath);
+            JsonColdStoreSafeFiles.DeleteFile(root, tempPath);
         }
         catch (IOException)
         {

@@ -54,6 +54,7 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             entityStore.ModelDescriptor,
             entityStore.ModelDescriptor.FindEntity(entityType),
             owners,
+            JsonColdStoreScanGate.LibraryWork,
             cancellationToken);
 
     // Read between saves: a save being applied is waited for, one applied during the read repeats it. A context with
@@ -115,7 +116,8 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             {
                 var results = new List<TEntity>();
 
-                await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(token))
+                await foreach (var entity in entityStore.ScanEntitiesAsync<TEntity>(
+                                   JsonColdStoreScanGate.LibraryWork, null, token))
                     results.Add(entity);
 
                 await LoadOwnedAsync(entityStore, results.Cast<object>().ToList(), typeof(TEntity), token);
@@ -261,12 +263,15 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                     JsonColdStoreModelDescriptor.Create(context));
 
                 JsonColdStorePartialSaves.ThrowIfAny(verificationOptions);
+                // Throws for a counter file that can't be read.
+                _ = await JsonColdStoreCounters.ReadAsync(session.Options, token);
                 var result = await entityStore.VerifyEntitiesAsync(token);
                 return new JsonColdStoreVerificationResult(
                     result.VerifiedRecords,
                     result.VerifiedLegacyRecords)
                 {
                     VerifiedIndexes = result.VerifiedIndexes,
+                    FileNamesDifferingOnlyInCase = result.FileNamesDifferingOnlyInCase,
                 };
             },
             cancellationToken);
@@ -275,8 +280,20 @@ public static class JsonColdStoreDatabaseFacadeExtensions
     /// <summary>
     /// Verifies JSONColdStore records and quarantines corrupt JSONColdStore record files.
     /// </summary>
+    public static Task<JsonColdStoreRepairResult> RepairJsonColdStoreAsync(
+        this DatabaseFacade database,
+        CancellationToken cancellationToken = default) =>
+        database.RepairJsonColdStoreAsync(takeFilesAsTheyAre: false, cancellationToken);
+
+    /// <summary>
+    /// The same repair. With <paramref name="takeFilesAsTheyAre"/>, for a store whose files no longer agree with
+    /// what was last saved, as after restoring a single file from a backup or losing <c>hashes.json</c>: the files
+    /// are taken as they are when every record and the model can be read at its own place with the store's keys,
+    /// and the result names what differed. Use it only when you know why they differ.
+    /// </summary>
     public static async Task<JsonColdStoreRepairResult> RepairJsonColdStoreAsync(
         this DatabaseFacade database,
+        bool takeFilesAsTheyAre,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(database);
@@ -287,12 +304,20 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
         var repairOptions = storeOptions with
         {
+            TakesFilesAsTheyAre = takeFilesAsTheyAre,
             Integrity = storeOptions.Integrity with
             {
                 // Repair checks the checksums itself; the index rebuild after it must read records that carry none.
                 VerifyOnRead = false,
             },
+            // The check of every record at the start would stop on the very files to be repaired.
+            StartupMode = takeFilesAsTheyAre ? JsonColdStoreStartupMode.MetadataOnly : storeOptions.StartupMode,
         };
+
+        // With heads, a partly applied save is taken only when that is asked for. Refused before the store is
+        // opened, so that nothing changes.
+        if (!takeFilesAsTheyAre && JsonColdStorePartialSaves.HasHeads(repairOptions))
+            JsonColdStorePartialSaves.ThrowIfAny(repairOptions);
 
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             repairOptions,
@@ -302,13 +327,43 @@ public static class JsonColdStoreDatabaseFacadeExtensions
                 JsonColdStoreModelDescriptor.Create(context)),
             onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
         JsonColdStoreWriterOpenLog.Report(session, database);
+        // Again under the writer lock: a save may have been set aside since, also by this open.
+        if (!takeFilesAsTheyAre && JsonColdStorePartialSaves.HasHeads(session.Options))
+            JsonColdStorePartialSaves.ThrowIfAny(session.Options);
 
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreModelDescriptor.Create(context));
+        // First, before anything reads the files that are to be taken.
+        var taken = takeFilesAsTheyAre && JsonColdStoreHeads.Applies(session.Options)
+            ? await JsonColdStoreHeads.TakeAsTheyAreAsync(
+                session.Options,
+                session.Metadata.Policy.EncryptionEnabled,
+                entityStore.RecordIdsOfDocument,
+                JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(entityStore.ModelDescriptor),
+                cancellationToken)
+            : null;
+        var numbersInNames = await JsonColdStoreKeyGeneration.CreateMissingCountersAsync(
+            session.Options,
+            context.Model,
+            // The store's own: it knows which values the files hold converted.
+            entityStore.ModelDescriptor,
+            session,
+            cancellationToken);
         var result = await session.Records.RepairAllRecordsAsync(cancellationToken);
         var rebuiltIndexRecordCount = await entityStore.RebuildIndexesAsync(cancellationToken);
         session.Records.Journal.ThrowIfUnfinished();
+        // The counter file couldn't be read: it is written anew, each number the higher of what the record names
+        // gave before the repair and what the records hold now.
+        if (numbersInNames is not null)
+        {
+            var counters = await entityStore.ReadStoredCountersAsync(cancellationToken);
+            foreach (var (name, number) in numbersInNames)
+                counters[name] = Math.Max(number, counters.GetValueOrDefault(name));
+
+            await JsonColdStoreCounters.WriteAsync(session.Options, counters, cancellationToken);
+        }
+
         _ = JsonColdStorePartialSaves.MarkHandled(repairOptions);
 
         return new JsonColdStoreRepairResult(
@@ -318,6 +373,9 @@ public static class JsonColdStoreDatabaseFacadeExtensions
         {
             QuarantinedFiles = result.MovedFiles,
             RecordsWithoutChecksum = result.WithoutChecksum,
+            ChangedFiles = taken?.Changed ?? [],
+            AddedFiles = taken?.Added ?? [],
+            MissingFiles = taken?.Missing ?? [],
         };
     }
 
@@ -335,15 +393,16 @@ public static class JsonColdStoreDatabaseFacadeExtensions
             .FindExtension<JsonColdStoreOptionsExtension>()?.Options
             ?? throw new InvalidOperationException("JSONColdStore options are not configured.");
 
+        var legacyFolders = JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
+            JsonColdStoreModelDescriptor.Create(context));
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(
             storeOptions,
             acquireWriterLock: true,
             cancellationToken,
-            legacyFolders: JsonColdStoreLegacyRecordStore.GetLegacyFolderNames(
-                JsonColdStoreModelDescriptor.Create(context)),
+            legacyFolders: legacyFolders,
             onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(database));
         JsonColdStoreWriterOpenLog.Report(session, database);
-        var snapshots = new JsonColdStoreSnapshotStore(session.Options);
+        var snapshots = new JsonColdStoreSnapshotStore(session.Options, legacyFolders);
         return await snapshots.CreateSnapshotAsync(cancellationToken);
     }
 

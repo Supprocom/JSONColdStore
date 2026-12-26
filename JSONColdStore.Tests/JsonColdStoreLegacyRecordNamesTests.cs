@@ -29,7 +29,7 @@ public sealed class JsonColdStoreLegacyRecordNamesTests
         Assert.False(JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId));
     }
 
-    // Windows takes these for devices, so no such file can exist there; on Linux an old-layout store can hold them.
+    // Some versions of Windows take these for devices; on Linux an old-layout store can hold them, so they are records everywhere.
     [Theory]
     [InlineData("con")]
     [InlineData("CON")]
@@ -39,9 +39,9 @@ public sealed class JsonColdStoreLegacyRecordNamesTests
     [InlineData("com1")]
     [InlineData("lpt9")]
     [InlineData("con.txt")]
-    public void IsSafeRecordIdSetsDeviceNamesAsideOnlyOnWindows(string recordId)
+    public void IsSafeRecordIdAcceptsDeviceNames(string recordId)
     {
-        Assert.Equal(!OperatingSystem.IsWindows(), JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId));
+        Assert.True(JsonColdStoreLegacyRecordNames.IsSafeRecordId(recordId));
     }
 
     [Fact]

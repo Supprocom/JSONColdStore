@@ -26,6 +26,9 @@ public sealed class JsonColdStoreLinkedEntityFolderTests
         await RefusedAsync(root, context => context.Database.RebuildJsonColdStoreIndexesAsync());
         await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(() => AddAsync(root, 2, "two"));
 
+        // A refused save leaves nothing that a later opening would have to finish.
+        var pending = Path.Combine(root, "_transactions", "pending");
+        Assert.True(!Directory.Exists(pending) || Directory.GetFiles(pending).Length == 0);
         Assert.Equal(before, Contents(outside));
     }
 

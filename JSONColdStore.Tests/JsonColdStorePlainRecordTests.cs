@@ -94,9 +94,14 @@ public sealed class JsonColdStorePlainRecordTests : IDisposable
 
         await SeedAsync(options, new Note { Id = 1, Title = "enveloped" });
 
-        Assert.True(File.Exists(EnvelopePath(1)));
+        // An encrypted store's file name doesn't show the key.
+        var envelope = feature == "encryption"
+            ? Assert.Single(Directory.GetFiles(Path.GetDirectoryName(EnvelopePath(1))!))
+            : EnvelopePath(1);
+        Assert.EndsWith(".jcs", envelope, StringComparison.Ordinal);
+        Assert.True(File.Exists(envelope));
         Assert.False(File.Exists(PlainPath(1)));
-        Assert.True(JsonColdStorePayloadCodec.IsEnvelope(await File.ReadAllBytesAsync(EnvelopePath(1))));
+        Assert.True(JsonColdStorePayloadCodec.IsEnvelope(await File.ReadAllBytesAsync(envelope)));
         Assert.Equal("enveloped", (await FindAsync(options, 1))!.Title);
     }
 
@@ -627,7 +632,8 @@ public sealed class JsonColdStorePlainRecordTests : IDisposable
     /// </summary>
     private async Task<string> AssertRejectedAsync(string fileText)
     {
-        var options = Options();
+        // The messages name the values with this setting only (JsonColdStoreSensitiveDataTests).
+        var options = new DbContextOptionsBuilder<NoteContext>(Options()).EnableSensitiveDataLogging().Options;
         await SeedAsync(
             options,
             new Note { Id = 1, Title = "seed" },

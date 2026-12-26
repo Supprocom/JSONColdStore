@@ -221,15 +221,16 @@ public sealed class JsonColdStoreOldIndexTests
     }
 
     [Fact]
-    public async Task AQueryWithoutWriteAccessReadsTheRecordsWhateverTheScanPolicySays()
+    public async Task AQueryWithoutWriteAccessNeedsAnAllowedScanUntilTheIndexesAreBuilt()
     {
         var directory = await OldStoreAsync();
         await using var writerLock = await JsonColdStoreDatabaseLockHolder.HoldAsync(Options(directory));
 
         await using var db = new Db(directory);
-        var found = await db.Items.Where(item => item.Tag == "t").AsNoTracking().ToListAsync();
+        var exception = await Assert.ThrowsAsync<NotSupportedException>(
+            () => db.Items.Where(item => item.Tag == "t").AsNoTracking().ToListAsync());
 
-        Assert.Equal(Six, string.Join(",", found.Select(item => item.Id).Order(StringComparer.Ordinal)));
+        Assert.Contains("isn't built yet", exception.Message);
         Assert.Null((await MetadataAsync(directory)).IndexesRebuiltAt);
         Assert.Equal("i0,i1,i3,i4,i5", string.Join(",", await TagIndexAsync(directory)));
     }
@@ -408,13 +409,18 @@ public sealed class JsonColdStoreOldIndexTests
     {
         using var key = encrypted ? NewKey() : null;
         var directory = await OldStoreAsync("0.1.3", key, dropIndexEntry: false);
+        var folder = JsonColdStoreNameEncoder.EncodePathSegment(EntityName(typeof(Item)));
+        var name = encrypted
+            ? JsonColdStoreEncryptExistingStoreTests.NamesOf(Options(directory, key), folder).Name("i4")
+            : "i4";
+        // As an earlier version left it, where no list of the saved files leaves a file written past a save out.
+        if (encrypted)
+            await JsonColdStoreBoundFilesTests.RewriteInTheFirstFormatAsync(directory, Options(directory, key), storeFileEncrypted: true);
         // The old index has i4 under another value than the other items.
         await new JsonColdStoreIndexStore(Options(directory, key), encrypted)
             .UpsertAsync(EntityName(typeof(Item)), "Tag", "x", "i4");
         // An encrypted store names its record files .jcs.
-        var record = Assert.Single(Directory.GetFiles(
-            Path.Combine(directory, "entities", JsonColdStoreNameEncoder.EncodePathSegment(EntityName(typeof(Item))), "records"),
-            "i4.*"));
+        var record = Assert.Single(Directory.GetFiles(Path.Combine(directory, "entities", folder, "records"), name + ".*"));
         var bytes = await File.ReadAllBytesAsync(record);
         bytes[^1] ^= 0xFF;
         await File.WriteAllBytesAsync(record, bytes);

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace JSONColdStore.Tests;
 
@@ -185,7 +186,9 @@ public sealed class JsonColdStoreByteArrayFilterTests
         public DbSet<Keyed> Rows => Set<Keyed>();
 
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
-            options.EnableServiceProviderCaching(false).UseJsonColdStoreDatabase(
+            options.EnableServiceProviderCaching(false)
+                .ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
+                .UseJsonColdStoreDatabase(
                 directory,
                 builder => builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
 
@@ -201,7 +204,9 @@ public sealed class JsonColdStoreByteArrayFilterTests
 
         // The model depends on "indexed", so each context builds its own.
         protected override void OnConfiguring(DbContextOptionsBuilder options) =>
-            options.EnableServiceProviderCaching(false).UseJsonColdStoreDatabase(
+            options.EnableServiceProviderCaching(false)
+                .ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
+                .UseJsonColdStoreDatabase(
                 Directory,
                 builder => builder.UseFullScanPolicy(JsonColdStoreScanPolicy.AllowSilentScans));
 

@@ -743,7 +743,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
         var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "staged", envelope: true);
-        var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, options);
+        var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, options, default);
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(
             targetSegments,
             encodedPayload.Length,
@@ -777,7 +777,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
         var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "staged", envelope: true);
-        var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, options);
+        var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, options, default);
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(
             targetSegments,
             encodedPayload.Length,
@@ -856,7 +856,7 @@ public sealed class JsonColdStoreRecordStoreTests
         var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
             () => store.RecoverPendingManifestsAsync());
 
-        Assert.Contains("file read target", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("file cannot be a reparse point", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(root, exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(pendingManifestPath, exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(outsideManifest, exception.Message, StringComparison.OrdinalIgnoreCase);
@@ -877,7 +877,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(options);
         var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "linked-staged", envelope: true);
-        var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, options);
+        var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, options, default);
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(
             targetSegments,
             encodedPayload.Length,
@@ -985,7 +985,7 @@ public sealed class JsonColdStoreRecordStoreTests
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             root,
             JsonColdStoreRecordStore.GetStagedWritePathSegments(orphanedManifestId, envelope: true),
-            JsonColdStorePayloadCodec.Encode("orphaned"u8, options),
+            JsonColdStorePayloadCodec.Encode("orphaned"u8, options, default),
             fsync: false);
 
         var result = await store.RecoverPendingManifestsAsync();
@@ -1033,7 +1033,7 @@ public sealed class JsonColdStoreRecordStoreTests
         await JsonColdStoreAtomicFileWriter.WriteAsync(
             root,
             targetSegments,
-            JsonColdStorePayloadCodec.Encode("payload"u8, options),
+            JsonColdStorePayloadCodec.Encode("payload"u8, options, default),
             fsync: false);
         var manifest = JsonColdStoreWriteManifest.CreateWrite(targetSegments, payloadLength: 7);
         await WriteManifestAsync(root, manifest, options, protect: true);
@@ -1064,7 +1064,7 @@ public sealed class JsonColdStoreRecordStoreTests
             .Build();
         var store = new JsonColdStoreRecordStore(readOptions, protectManifests: true);
         var targetSegments = JsonColdStoreRecordStore.GetRecordPathSegments("Entity", "wrong-key", envelope: true);
-        var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, writeOptions);
+        var encodedPayload = JsonColdStorePayloadCodec.Encode("payload"u8, writeOptions, default);
         var manifest = JsonColdStoreWriteManifest.CreateStagedWrite(
             targetSegments,
             encodedPayload.Length,
@@ -1296,7 +1296,7 @@ public sealed class JsonColdStoreRecordStoreTests
         if (protect)
         {
             ArgumentNullException.ThrowIfNull(options);
-            bytes = JsonColdStorePayloadCodec.Encode(bytes, options);
+            bytes = JsonColdStorePayloadCodec.Encode(bytes, options, default);
         }
 
         await JsonColdStoreAtomicFileWriter.WriteAsync(
@@ -1321,7 +1321,7 @@ public sealed class JsonColdStoreRecordStoreTests
         Directory.CreateDirectory(recordsDirectory);
 
         var path = Path.Combine(recordsDirectory, fileName);
-        var payload = JsonColdStorePayloadCodec.Encode("payload"u8, options);
+        var payload = JsonColdStorePayloadCodec.Encode("payload"u8, options, default);
         await File.WriteAllBytesAsync(path, payload);
         return path;
     }

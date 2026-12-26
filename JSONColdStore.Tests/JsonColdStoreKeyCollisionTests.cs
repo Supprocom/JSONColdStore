@@ -5,7 +5,7 @@ using Microsoft.EntityFrameworkCore;
 namespace JSONColdStore.Tests;
 
 // Public API only, so the same file also runs against the published NuGet package.
-// Two different keys whose record name (the key's text) is the same must never share one file.
+// Two different keys whose text is the same each get a file of their own: both are stored and both found.
 public class KeyRow<K>
 {
     public K Key { get; set; } = default!;
@@ -129,8 +129,6 @@ public sealed class KeyCase<T> : IKeyCase where T : class
     private readonly Func<int, object[]> _keys;
     private readonly Func<T, string> _val;
     private readonly Action<T, string> _setVal;
-    private readonly string[] _shown;
-    private readonly string _shownStored;
 
     public KeyCase(
         string name,
@@ -139,10 +137,7 @@ public sealed class KeyCase<T> : IKeyCase where T : class
         Func<int, string, T> make,
         Func<int, object[]> keys,
         Func<T, string> val,
-        Action<T, string> setVal,
-        string shown1,
-        string shown2,
-        string? shownStored = null)
+        Action<T, string> setVal)
     {
         Name = name;
         Collides = collides;
@@ -151,8 +146,6 @@ public sealed class KeyCase<T> : IKeyCase where T : class
         _keys = keys;
         _val = val;
         _setVal = setVal;
-        _shown = [shown1, shown2];
-        _shownStored = shownStored ?? shown1;
     }
 
     public string Name { get; }
@@ -187,14 +180,11 @@ public sealed class KeyCase<T> : IKeyCase where T : class
         return string.Join(",", context.Set<T>().AsNoTracking().ToList().Select(_val).OrderBy(v => v, StringComparer.Ordinal));
     }
 
-    private void AssertNamesBoth(Exception exception, bool storedKey)
+    // Verify accepts both files under their names.
+    private static async Task AssertVerifiedAsync(DbContextOptions<KeyDb<T>> options, int records)
     {
-        Assert.Contains("would share one file", exception.Message);
-        Assert.Contains("Nothing was saved", exception.Message);
-        Assert.Contains(storedKey ? _shownStored : _shown[0], exception.Message);
-        Assert.Contains(_shown[1], exception.Message);
-        if (storedKey)
-            Assert.DoesNotContain("already contains a record with the added entity's key", exception.Message);
+        await using var context = new KeyDb<T>(options);
+        Assert.Equal(records, (await context.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
     }
 
     public async Task RunAsync(string scenario)
@@ -208,18 +198,11 @@ public sealed class KeyCase<T> : IKeyCase where T : class
                 {
                     context.Add(_make(1, "first"));
                     context.Add(_make(2, "second"));
-                    if (Collides)
-                    {
-                        var ex = await Assert.ThrowsAsync<Microsoft.EntityFrameworkCore.DbUpdateException>(() => context.SaveChangesAsync());
-                        AssertNamesBoth(ex, false);
-                    }
-                    else
-                    {
-                        await context.SaveChangesAsync();
-                    }
+                    await context.SaveChangesAsync();
                 }
 
-                Assert.Equal(Collides ? "" : "first,second", Dump(options));
+                Assert.Equal("first,second", Dump(options));
+                await AssertVerifiedAsync(options, 2);
                 break;
             }
             case "two-saves":
@@ -228,18 +211,11 @@ public sealed class KeyCase<T> : IKeyCase where T : class
                 await using (var context = new KeyDb<T>(options))
                 {
                     context.Add(_make(2, "second"));
-                    if (Collides)
-                    {
-                        var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
-                        AssertNamesBoth(ex, true);
-                    }
-                    else
-                    {
-                        await context.SaveChangesAsync();
-                    }
+                    await context.SaveChangesAsync();
                 }
 
-                Assert.Equal(Collides ? "first" : "first,second", Dump(options));
+                Assert.Equal("first,second", Dump(options));
+                await AssertVerifiedAsync(options, 2);
                 break;
             }
             case "transaction":
@@ -247,47 +223,21 @@ public sealed class KeyCase<T> : IKeyCase where T : class
                 var options = await SeedAsync(false);
                 await using (var context = new KeyDb<T>(options))
                 {
-                    async Task Work()
-                    {
-                        await using var transaction = await context.Database.BeginTransactionAsync();
-                        context.Add(_make(1, "first"));
-                        await context.SaveChangesAsync();
-                        context.Add(_make(2, "second"));
-                        await context.SaveChangesAsync();
-                        await transaction.CommitAsync();
-                    }
-
-                    if (Collides)
-                    {
-                        var ex = await Assert.ThrowsAsync<DbUpdateException>(Work);
-                        AssertNamesBoth(ex, false);
-                    }
-                    else
-                    {
-                        await Work();
-                    }
+                    await using var transaction = await context.Database.BeginTransactionAsync();
+                    context.Add(_make(1, "first"));
+                    await context.SaveChangesAsync();
+                    context.Add(_make(2, "second"));
+                    await context.SaveChangesAsync();
+                    await transaction.CommitAsync();
                 }
 
-                Assert.Equal(Collides ? "" : "first,second", Dump(options));
+                Assert.Equal("first,second", Dump(options));
+                await AssertVerifiedAsync(options, 2);
                 break;
             }
             case "find":
             {
-                // A composite key with a struct of one's own is read back as its default value, so the
-                // filter of the scan compares the type name for any such key, in 0.2.0 too: not covered.
-                if (Name == "{string,PlainId}")
-                    break;
                 var options = await SeedAsync(true);
-                if (Name == "PlainId struct")
-                {
-                    // A struct of one's own with a constructor and no setter is read back as its default value, so
-                    // no record can be found by it. EF Core's InMemory finds it; here it stops and says so, not null.
-                    await using var unreadable = new KeyDb<T>(options);
-                    var error = Assert.Throws<NotSupportedException>(() => unreadable.Find<T>(_keys(1)));
-                    Assert.Contains("PlainId", error.Message, StringComparison.Ordinal);
-                    break;
-                }
-
                 await using (var context = new KeyDb<T>(options))
                 {
                     var other = context.Find<T>(_keys(2));
@@ -356,11 +306,11 @@ public sealed class KeyCase<T> : IKeyCase where T : class
                 {
                     context.Remove(_make(1, "first"));
                     context.Add(_make(2, "second"));
-                    var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
-                    AssertNamesBoth(ex, false);
+                    await context.SaveChangesAsync();
                 }
 
-                Assert.Equal("first", Dump(options));
+                Assert.Equal("second", Dump(options));
+                await AssertVerifiedAsync(options, 1);
                 break;
             }
             case "same-key-update-and-remove":
@@ -494,7 +444,7 @@ public sealed class JsonColdStoreKeyCollisionTests
     private static readonly DateTime T = new(1998, 5, 4, 15, 30, 10);
     private static readonly DateTimeOffset TO = new(1998, 5, 4, 12, 0, 0, TimeSpan.Zero);
 
-    private static KeyCase<KeyRow<K>> Single<K>(string name, bool collides, K k1, K k2, string shown1, string shown2)
+    private static KeyCase<KeyRow<K>> Single<K>(string name, bool collides, K k1, K k2)
     {
         var keys = new[] { k1, k2 };
         return new KeyCase<KeyRow<K>>(
@@ -508,9 +458,7 @@ public sealed class JsonColdStoreKeyCollisionTests
             (i, v) => new KeyRow<K> { Key = keys[i - 1], Val = v },
             i => [keys[i - 1]!],
             r => r.Val,
-            (r, v) => r.Val = v,
-            shown1,
-            shown2);
+            (r, v) => r.Val = v);
     }
 
     private static KeyIncludeCase<KeyParent<K>, KeyChild<K>> Include<K>(string name, bool collides, K k1, K k2)
@@ -535,14 +483,14 @@ public sealed class JsonColdStoreKeyCollisionTests
 
     private static readonly Dictionary<string, Func<IKeyCase>> Cases = new()
     {
-        ["DateTime"] = () => Single("DateTime", true, T, T.AddMilliseconds(500), "1998-05-04T15:30:10.0000000", "1998-05-04T15:30:10.5000000"),
-        ["TimeOnly"] = () => Single("TimeOnly", true, new TimeOnly(10, 0, 0), new TimeOnly(10, 0, 30), "10:00:00.0000000", "10:00:30.0000000"),
-        ["DateTimeOffset"] = () => Single("DateTimeOffset", true, TO, TO.AddMilliseconds(500), "1998-05-04T12:00:00.0000000+00:00", "1998-05-04T12:00:00.5000000+00:00"),
-        ["TimeSpan"] = () => Single("TimeSpan", false, TimeSpan.FromTicks(1), TimeSpan.FromTicks(2), "0:00:00.0000001", "0:00:00.0000002"),
-        ["byte[]"] = () => Single("byte[]", true, new byte[] { 1, 2, 3 }, new byte[] { 4, 5, 6 }, "010203", "040506"),
-        ["double"] = () => Single("double", false, 0.1, 0.1000000000000001, "0.1", "0.1000000000000001"),
-        ["float"] = () => Single("float", false, 0.1f, 0.10000001f, "0.1", "0.10000001"),
-        ["decimal"] = () => Single("decimal", false, 1.5m, 1.55m, "1.5", "1.55"),
+        ["DateTime"] = () => Single("DateTime", true, T, T.AddMilliseconds(500)),
+        ["TimeOnly"] = () => Single("TimeOnly", true, new TimeOnly(10, 0, 0), new TimeOnly(10, 0, 30)),
+        ["DateTimeOffset"] = () => Single("DateTimeOffset", true, TO, TO.AddMilliseconds(500)),
+        ["TimeSpan"] = () => Single("TimeSpan", false, TimeSpan.FromTicks(1), TimeSpan.FromTicks(2)),
+        ["byte[]"] = () => Single("byte[]", true, new byte[] { 1, 2, 3 }, new byte[] { 4, 5, 6 }),
+        ["double"] = () => Single("double", false, 0.1, 0.1000000000000001),
+        ["float"] = () => Single("float", false, 0.1f, 0.10000001f),
+        ["decimal"] = () => Single("decimal", false, 1.5m, 1.55m),
         ["{string,DateTime}"] = () => new KeyCase<KeyMeas>(
             "{string,DateTime}",
             true,
@@ -550,9 +498,7 @@ public sealed class JsonColdStoreKeyCollisionTests
             (i, v) => new KeyMeas { DeviceId = "d1", At = i == 1 ? T : T.AddMilliseconds(500), Val = v },
             i => ["d1", i == 1 ? T : T.AddMilliseconds(500)],
             r => r.Val,
-            (r, v) => r.Val = v,
-            "1998-05-04T15:30:10.0000000",
-            "1998-05-04T15:30:10.5000000"),
+            (r, v) => r.Val = v),
         ["PlainId struct"] = () => new KeyCase<KeyRow<PlainId>>(
             "PlainId struct",
             true,
@@ -566,10 +512,7 @@ public sealed class JsonColdStoreKeyCollisionTests
             (i, v) => new KeyRow<PlainId> { Key = new PlainId(i), Val = v },
             i => [new PlainId(i)],
             r => r.Val,
-            (r, v) => r.Val = v,
-            "1",
-            "2",
-            "{\"V\":1}"),
+            (r, v) => r.Val = v),
         ["PlainId class"] = () => new KeyCase<KeyRow<PlainClassId>>(
             "PlainId class",
             true,
@@ -583,10 +526,7 @@ public sealed class JsonColdStoreKeyCollisionTests
             (i, v) => new KeyRow<PlainClassId> { Key = new PlainClassId(i), Val = v },
             i => [new PlainClassId(i)],
             r => r.Val,
-            (r, v) => r.Val = v,
-            "1",
-            "2",
-            "{\"V\":1}"),
+            (r, v) => r.Val = v),
         ["{string,PlainId}"] = () => new KeyCase<KeyPlainMeas>(
             "{string,PlainId}",
             true,
@@ -599,10 +539,7 @@ public sealed class JsonColdStoreKeyCollisionTests
             (i, v) => new KeyPlainMeas { DeviceId = "d1", At = new PlainId(i), Val = v },
             i => ["d1", new PlainId(i)],
             r => r.Val,
-            (r, v) => r.Val = v,
-            "(\"d1\", 1)",
-            "(\"d1\", 2)",
-            "{\"V\":1}"),
+            (r, v) => r.Val = v),
         ["{string,string} with U+001F"] = () => new KeyCase<KeyPair>(
             "{string,string} with U+001F",
             true,
@@ -610,9 +547,7 @@ public sealed class JsonColdStoreKeyCollisionTests
             (i, v) => i == 1 ? new KeyPair { A = "a\u001Fb", B = "c", Val = v } : new KeyPair { A = "a", B = "b\u001Fc", Val = v },
             i => i == 1 ? ["a\u001Fb", "c"] : ["a", "b\u001Fc"],
             r => r.Val,
-            (r, v) => r.Val = v,
-            "a\\u001Fb",
-            "b\\u001Fc"),
+            (r, v) => r.Val = v),
     };
 
     private static readonly Dictionary<string, Func<IKeyCase>> IncludeCases = new()
@@ -668,7 +603,7 @@ public sealed class JsonColdStoreKeyCollisionTests
 
     [Theory]
     [MemberData(nameof(KeyScenarios))]
-    public Task KeysWithTheSameRecordNameAreNeverMixedUp(string key, string scenario) =>
+    public Task KeysWithTheSameTextAreNeverMixedUp(string key, string scenario) =>
         Cases[key]().RunAsync(scenario);
 
     [Theory]
@@ -677,7 +612,7 @@ public sealed class JsonColdStoreKeyCollisionTests
         IncludeCases[key]().RunAsync(scenario);
 
     [Fact]
-    public async Task FiveRecordsOfOneTypeWithoutATextOfTheirOwnAreRefusedInOneSave()
+    public async Task FiveRecordsOfOneTypeWithoutATextOfTheirOwnAreAllStoredInOneSave()
     {
         var options = new DbContextOptionsBuilder<KeyDb<KeyRow<PlainId>>>()
             .UseJsonColdStoreDatabase(
@@ -689,12 +624,12 @@ public sealed class JsonColdStoreKeyCollisionTests
         {
             for (var i = 1; i <= 5; i++)
                 context.Add(new KeyRow<PlainId> { Key = new PlainId(i), Val = "v" + i });
-            var ex = await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
-            Assert.Contains("would share one file", ex.Message);
+            await context.SaveChangesAsync();
         }
 
         await using var read = new KeyDb<KeyRow<PlainId>>(options);
-        Assert.Empty(read.Set<KeyRow<PlainId>>().AsNoTracking().ToList());
+        Assert.Equal(5, read.Set<KeyRow<PlainId>>().AsNoTracking().ToList().Count);
+        Assert.Equal(5, (await read.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
     }
 
     [Fact]

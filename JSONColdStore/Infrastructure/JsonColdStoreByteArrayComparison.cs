@@ -12,6 +12,9 @@ internal static class JsonColdStoreByteArrayComparison
     private static readonly MethodInfo ContainsMethod =
         typeof(JsonColdStoreByteArrayComparison).GetMethod(nameof(ContainsContent), BindingFlags.NonPublic | BindingFlags.Static)!;
 
+    private static readonly MethodInfo ObjectEqualsMethod =
+        typeof(object).GetMethod(nameof(object.Equals), BindingFlags.Public | BindingFlags.Static)!;
+
     private static readonly MethodInfo SequenceMethod =
         typeof(JsonColdStoreByteArrayComparison).GetMethod(nameof(SequenceEquals), BindingFlags.NonPublic | BindingFlags.Static)!;
 
@@ -48,6 +51,19 @@ internal static class JsonColdStoreByteArrayComparison
                     EqualsMethod,
                     AsBytes(Visit(node.Left)),
                     AsBytes(Visit(node.Right)));
+                return node.NodeType == ExpressionType.Equal ? equal : Expression.Not(equal);
+            }
+
+            // A class with Equals of its own and no == (IPAddress, PhysicalAddress) would be compared by reference,
+            // which no record read from the store ever matches. EF Core compares such values with Equals.
+            if (node.NodeType is ExpressionType.Equal or ExpressionType.NotEqual
+                && node.Method is null
+                && node.Left.Type == node.Right.Type
+                && !node.Left.Type.IsValueType
+                && node.Left.Type.GetMethod(nameof(object.Equals), [typeof(object)]) is { } own
+                && own.DeclaringType != typeof(object))
+            {
+                Expression equal = Expression.Call(ObjectEqualsMethod, Visit(node.Left), Visit(node.Right));
                 return node.NodeType == ExpressionType.Equal ? equal : Expression.Not(equal);
             }
 

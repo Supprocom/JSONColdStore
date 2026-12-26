@@ -4,30 +4,48 @@
     <AssemblyName>JSONColdStore</AssemblyName>
     <RootNamespace>JSONColdStore</RootNamespace>
     <PackageId>Supprocom.JSONColdStore</PackageId>
-    <Version>0.2.1</Version>
+    <Version>0.2.2</Version>
     <Title>JSONColdStore</Title>
     <Authors>mkn8rn</Authors>
     <PackageLicenseFile>PACKAGE-LICENSE.txt</PackageLicenseFile>
     <Description>Commercial or AGPL-3.0. EF Core provider foundation for durable local JSON cold storage.</Description>
-    <PackageReleaseNotes>0.2.1 is a security update. Please update. Make a copy of your store first: there's no way back to 0.1.x.
-If you use complex properties, don't go back to 0.2.0: it deletes their values the next time it saves such a record.
-Security: == on a byte[] property, or on a value type of your own without ToString, matched every record. Now the values are compared.
-Security: EF Core value converters (HasConversion) are not applied and were silently ignored. A model that has one now stops at first use; allow a property with the annotation JSONColdStore:StoreWithoutConverter.
-Security: a query filter (HasQueryFilter) on the join record of a many-to-many relationship was ignored by Include. Now it is applied.
-Security: adding an encryption key to an existing store now encrypts the whole store at the first write, and RequireEncryptedStore refuses store files that are not encrypted.
-Fixed: properties without a public setter came back empty, and the next save kept the empty value.
-Fixed: complex properties were not stored, owned types were not loaded, and queries on a base class left out derived records.
-Fixed: changes inside lists, arrays, sets and dictionaries of built-in types were not saved.
-Fixed: loading a record again with Include overwrote relationships that were changed and not saved yet, and could empty a reference.
-Fixed: a transaction now sees its own saves.
-Fixed: filters on enums found nothing, and filters on dates and times ignored fractions of a second.
-Fixed: HasData rows and seeding callbacks were not run by EnsureCreated.
-Fixed: several ways in which a crash, a missing index file or a file that could not be read lost data or gave too few rows without an error.
-Fixed: 0.2.0 replaced a stored record without an error when a new one with the same key was added and the stored one was still in the old file layout. Now the save stops with an error, and Update replaces the record.
-Changed: while an index of a type was not built yet, 0.2.0 ran every query on that type as a full scan, even when full scans are not allowed. Now only a query that filters on such an index does; any other stops with a message. To list small stores, set UseFullScanPolicy(AllowSilentScans).
-Changed: queries that need related records that are not loaded, and FromSql, now stop with a message. Quarantined files are kept until you delete them.
-This version comes with version 4.0 of the Supprocom Commercial License.
-Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.0 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
+    <PackageReleaseNotes>0.2.2 is a security update. Please update. Make a copy of your store first: a store with an encryption or integrity key, or with value converters, is converted, and there's no way back.
+A store with a key from 0.1.x is converted as soon as 0.2.2 opens it, other stores by their first save.
+Update all programs that use a store together: earlier versions can't open a converted store, and 0.1.x doesn't see records that 0.2.x has saved.
+Security: a store with an encryption or integrity key moves to file format 4, which binds each file to the store and its place and writes down what was saved. Then set UseMinimumFileFormat(4): a store that is not fully in that format is refused.
+Security: in an encrypted store, record file names no longer show the keys. On Linux and macOS, a new encrypted store's folder is for its owner only.
+Security: messages and warnings name keys and values only with EnableSensitiveDataLogging. A message about a damaged or missing file still names the file, and in a store without encryption the file name shows the key.
+Security: concurrency tokens and row versions had no effect. Now a save over a record that changed since it was read is refused.
+Security: links inside the store's folder are never followed.
+New: EF Core value converters (HasConversion) are applied, also to values stored before.
+New: int, long and short keys are generated on add, and items of OwnsMany no longer need a key of their own.
+New: queries that read related records, ExecuteUpdate over derived types, and OfType, is and casts that stopped before are answered.
+New: keys that have the same text or are too long for a file name are stored.
+Changed: a query that would read every record of a type needs the scan to be allowed, also when an Include, an owned collection, a query filter or an index that isn't built yet leads to it. Declare the index the error names, query by primary key, or set UseFullScanPolicy.
+Changed: Update and Remove of a record that is not stored throw DbUpdateConcurrencyException.
+Changed: a save stops for a null in a required property and for a value that would not come back from its record.
+Changed: in an encrypted store, a query without OrderBy no longer returns records in the order of their keys.
+Changed: the value of a removed or renamed property stays in the record's file until the record is removed.
+Fixed: changes inside own classes were not saved, and their members without a public setter came back empty.
+Fixed: of two ThenIncludes under the same navigation, only the last one's records were loaded.
+Fixed: AutoInclude was ignored, and Include from the principal side of a one-to-one relationship stopped with an error.
+Fixed: composite indexes and composite keys are used by queries. Ordinary Includes use the index of the foreign key.
+Fixed: queries with missing related values, and paging followed by further steps, answer as EF Core does.
+Fixed: a unique value freed by a change can be taken by another record in the same save.
+Fixed: records changed by hand are found by queries and not overwritten by saves.
+Fixed: records of the old layout could be left out or lost.
+Fixed: owned objects held inside a record of the old layout were not imported, and a save over such a record lost them. A save now imports the old records of types that own objects first.
+Changed: old-layout rows of a shared type with a class of its own are refused by name.
+Fixed: on Windows, looking up a key that is too long for a file name threw instead of finding nothing.
+Fixed: shared-type entities (SharedTypeEntity) can be queried and read back.
+Changed: navigations on a shared-type entity with a class of its own are refused at first use.
+Fixed: records of a generic entity type were no longer found after the assembly version of a type argument changed.
+Fixed: repair, EnsureDeleted and the conversion to a key are safer against lost records and saves from other processes.
+Known limit: a record file added by hand under another name than the library's is not found by its key.
+Known limit: changing part of a value whose type can't read it all back rewrites the whole value.
+Known limit: a whole store folder replaced with an older copy of itself isn't noticed.
+This version comes with version 4.1 of the Supprocom Commercial License.
+Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 4.1 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/Supprocom/JSONColdStore</RepositoryUrl>
     <PackageProjectUrl>https://github.com/Supprocom/JSONColdStore</PackageProjectUrl>
@@ -64,7 +82,7 @@ Security support until December 2031</PackageReleaseNotes>
       <_SupprocomPackageLicenseText>Commercial or AGPL-3.0
 
 This package is available under your choice of two licenses:
-- the Supprocom Commercial License 4.0, for businesses with a subscription (https://supprocom.mkn8rn.com/)%3B or
+- the Supprocom Commercial License 4.1, for businesses with a subscription (https://supprocom.mkn8rn.com/)%3B or
 - the GNU Affero General Public License, version 3 (AGPL-3.0).
 
 Both texts follow. For each version, the COMMERCIAL-LICENSE file in the project's GitHub repository at the commit this package was built from prevails over this copy.

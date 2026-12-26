@@ -11,12 +11,15 @@ internal static class JsonColdStoreManifestTestHelper
     {
         var path = Path.Combine(root, "_transactions", "pending", entry.JournalId.ToString("N") + ".json");
         var bytes = await File.ReadAllBytesAsync(path);
-        var json = JsonColdStorePayloadCodec.IsEnvelope(bytes) ? JsonColdStorePayloadCodec.Decode(bytes, options) : bytes;
+        var json = JsonColdStorePayloadCodec.IsEnvelope(bytes) ? JsonColdStorePayloadCodec.Decode(bytes, options, JsonColdStoreFilePath.In(root, path)) : bytes;
+        // A manifest of a store whose files are bound is written back bound, or recovery refuses it for that.
+        if (JsonColdStorePayloadCodec.BoundStoreId(bytes) is { } storeId)
+            options = options with { Files = new JsonColdStoreFileBinding { StoreId = storeId, Format = JsonColdStoreFileBinding.BoundFormat } };
         var node = JsonNode.Parse(json)!;
         foreach (var operation in node["operations"]!.AsArray())
             operation!.AsObject().Remove("sha256");
 
         var stripped = JsonSerializer.SerializeToUtf8Bytes(node, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllBytesAsync(path, encrypted ? JsonColdStorePayloadCodec.Encode(stripped, options) : stripped);
+        await File.WriteAllBytesAsync(path, encrypted ? JsonColdStorePayloadCodec.Encode(stripped, options, JsonColdStoreFilePath.In(root, path)) : stripped);
     }
 }

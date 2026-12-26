@@ -5,7 +5,10 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 
 namespace JSONColdStore.Tests;
 
-/// <summary>With RequireEncryptedStore, a model catalog or hash file that is not encrypted is not used.</summary>
+/// <summary>
+/// A plain file in the place of the model catalog or a hash file of an encrypted store is not used: it is not what
+/// was saved. With RequireEncryptedStore the refusal says that it is not encrypted.
+/// </summary>
 public sealed class JsonColdStorePlainDocumentTests
 {
     [Theory]
@@ -22,8 +25,11 @@ public sealed class JsonColdStorePlainDocumentTests
 
         if (!required)
         {
-            await AddAsync(directory, key, required, "b");
-            Assert.Equal(["a", "b"], await ReadIdsAsync(directory, key, required));
+            var refusedRead = await Assert.ThrowsAsync<InvalidDataException>(() => ReadIdsAsync(directory, key, required));
+            Assert.Contains(model, refusedRead.Message, StringComparison.Ordinal);
+            var refusedSave = await Assert.ThrowsAsync<InvalidDataException>(() => AddAsync(directory, key, required, "b"));
+            Assert.Contains(model, refusedSave.Message, StringComparison.Ordinal);
+            Assert.Equal(before, Snapshot(directory));
             return;
         }
 
@@ -48,8 +54,9 @@ public sealed class JsonColdStorePlainDocumentTests
 
         if (!required)
         {
-            await AddAsync(directory, key, required, "b");
-            Assert.Equal(["a", "b"], await ReadIdsAsync(directory, key, required));
+            var refused = await Assert.ThrowsAsync<InvalidDataException>(() => AddAsync(directory, key, required, "b"));
+            Assert.Contains(hashes, refused.Message, StringComparison.Ordinal);
+            Assert.Equal(before, Snapshot(directory));
             return;
         }
 
@@ -91,8 +98,15 @@ public sealed class JsonColdStorePlainDocumentTests
 
         if (!required)
         {
-            await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
-            Assert.Equal(1, session.RecoveryResult.CompletedManifests);
+            // The records are compared by content where that can be read, so the save is finished; the next read
+            // then refuses the file.
+            await using (var session = await JsonColdStoreDatabaseSession.OpenAsync(options))
+                Assert.Equal(1, session.RecoveryResult.CompletedManifests);
+
+            var plain = await File.ReadAllBytesAsync(hashes);
+            var refused = await Assert.ThrowsAsync<InvalidDataException>(() => ReadIdsAsync(directory, key, required));
+            Assert.Contains(hashes, refused.Message, StringComparison.Ordinal);
+            Assert.Equal(plain, await File.ReadAllBytesAsync(hashes));
             return;
         }
 
@@ -124,7 +138,7 @@ public sealed class JsonColdStorePlainDocumentTests
     {
         var bytes = File.ReadAllBytes(path);
         Assert.True(JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes));
-        File.WriteAllBytes(path, JsonColdStorePayloadCodec.Decode(bytes, options));
+        File.WriteAllBytes(path, JsonColdStorePayloadCodec.Decode(bytes, options, JsonColdStoreFilePath.In(options.DatabaseDirectory, path)));
     }
 
     private static void AssertRefusal(InvalidOperationException exception, string path)

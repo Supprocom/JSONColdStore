@@ -9,11 +9,21 @@ namespace JSONColdStore.Storage;
 /// between leaves the manifest pending, so the next start sets it aside again and writes the note again. A note that can't be read
 /// counts as "partly in place" too (its name is the id), never as an error of its own. As long as a note lies in failed/, Verify
 /// fails and names the save, and every start of a writer warns. A Repair rebuilds the indexes over what is there and moves the save
-/// to <c>_transactions/handled/</c>, so that it is kept but no longer reported.
+/// to <c>_transactions/handled/</c>, so that it is kept but no longer reported. In a store with <c>_heads.json</c> the files
+/// are not what was saved, so only a Repair that is asked to take them does that; a plain one stops before it changes anything.
 /// </summary>
 internal static class JsonColdStorePartialSaves
 {
     internal const string NoteSuffix = ".note";
+
+    /// <summary>What to do about a partly applied save in a store with <c>_heads.json</c>.</summary>
+    internal const string TakeOrRestore =
+        "To go on, call RepairJsonColdStoreAsync(takeFilesAsTheyAre: true) to keep the files as they are now, "
+        + "or restore the whole store from a backup.";
+
+    internal static bool HasHeads(JsonColdStoreOptions options) =>
+        JsonColdStoreFileSystem.FileExists(
+            JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, JsonColdStoreHeads.FileName));
 
     private static readonly JsonSerializerOptions NoteJsonOptions = new()
     {
@@ -32,10 +42,9 @@ internal static class JsonColdStorePartialSaves
 
         var note = new PartialSaveNote(id, exception.Done.ToArray(), exception.Missing.ToArray(), exception.NotApplied.ToArray(), exception.Message);
         await JsonColdStoreAtomicFileWriter.WriteAsync(
-            options.DatabaseDirectory,
+            options,
             ["_transactions", "failed", id + NoteSuffix],
             JsonSerializer.SerializeToUtf8Bytes(note, NoteJsonOptions),
-            options.FsyncOnWrite,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -53,15 +62,18 @@ internal static class JsonColdStorePartialSaves
             PartialSaveNote? note = null;
             try
             {
-                note = JsonSerializer.Deserialize<PartialSaveNote>(File.ReadAllBytes(path), NoteJsonOptions);
+                note = JsonSerializer.Deserialize<PartialSaveNote>(
+                    JsonColdStoreSafeFiles.ReadAllBytes(options.RootDirectory, path),
+                    NoteJsonOptions);
             }
             catch (Exception exception) when (exception is JsonException or IOException)
             {
                 // Cut by a kill, or not readable: the save is still only partly in place.
             }
 
-            notes.Add(note is { Id.Length: > 0 }
-                ? note
+            // The file's name says which save it is; a note without one of its lists counts as unreadable.
+            notes.Add(note is { Done: not null, Missing: not null, NotApplied: not null }
+                ? note with { Id = id }
                 : new PartialSaveNote(id, [], [], [], "The note of this save can't be read."));
         }
 
@@ -82,7 +94,9 @@ internal static class JsonColdStorePartialSaves
                     + $"not applied: {(note.NotApplied.Length == 0 ? "none" : string.Join(", ", note.NotApplied))}."))
             + " What was replaced can't be restored, and the content of the missing files is gone. "
             + $"Their files are in '{Path.Combine(options.DatabaseDirectory, "_transactions", "failed")}'. "
-            + "Run Repair to rebuild the indexes over what is there; it moves the save to _transactions/handled.");
+            + (HasHeads(options)
+                ? TakeOrRestore
+                : "Run Repair to rebuild the indexes over what is there; it moves the save to _transactions/handled."));
     }
 
     /// <summary>After a repair has rebuilt the indexes: the partly applied saves are kept in handled/ and no longer reported.</summary>
@@ -92,15 +106,20 @@ internal static class JsonColdStorePartialSaves
         foreach (var note in notes)
         {
             var failed = JsonColdStorePathValidator.GetSafeChildPath(options.DatabaseDirectory, "_transactions", "failed");
-            var handled = JsonColdStoreDirectoryGuard.CreateDirectory(options.DatabaseDirectory, "_transactions", "handled");
+            var handled = JsonColdStoreDirectoryGuard.CreateDirectory(options, "_transactions", "handled");
             if (JsonColdStoreFileSystem.DirectoryExists(Path.Combine(failed, note.Id)))
-                Directory.Move(Path.Combine(failed, note.Id), Path.Combine(handled, note.Id));
+                Move(note.Id, overwrite: false);
 
-            var manifest = Path.Combine(failed, note.Id + ".json");
-            if (JsonColdStoreFileSystem.FileExists(manifest))
-                File.Move(manifest, Path.Combine(handled, note.Id + ".json"), overwrite: true);
+            if (JsonColdStoreFileSystem.FileExists(Path.Combine(failed, note.Id + ".json")))
+                Move(note.Id + ".json", overwrite: true);
 
-            File.Move(Path.Combine(failed, note.Id + NoteSuffix), Path.Combine(handled, note.Id + NoteSuffix), overwrite: true);
+            Move(note.Id + NoteSuffix, overwrite: true);
+
+            void Move(string name, bool overwrite) => JsonColdStoreSafeFiles.Move(
+                options.RootDirectory,
+                Path.Combine(failed, name),
+                Path.Combine(handled, name),
+                overwrite);
         }
 
         return notes.Count;

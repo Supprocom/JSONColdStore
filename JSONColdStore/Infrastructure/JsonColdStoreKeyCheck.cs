@@ -127,81 +127,21 @@ internal static class JsonColdStoreKeyCheck
                 continue;
 
             throw new DbUpdateException(
-                $"The JSONColdStore folder ignores case, so {Describe(other)} and {Describe(path)} "
+                $"The JSONColdStore folder ignores case, so the files '{other}' and '{path}' "
                 + "would share one file. Nothing was saved.");
-        }
-    }
-
-    private static string Describe(string path)
-    {
-        var segments = path.Split('/');
-        if (segments.Length == 4 && segments[0] == "entities" && segments[2] == "records")
-        {
-            var stem = Path.GetFileNameWithoutExtension(segments[3]);
-            try
-            {
-                return $"the record with key \"{JsonColdStoreNameEncoder.DecodeRecordName(stem).Replace("\u001F", "\\u001F", StringComparison.Ordinal)}\"";
-            }
-            catch (Exception exception) when (exception is InvalidDataException or ArgumentException or FormatException)
-            {
-                return "the file " + path;
-            }
-        }
-
-        return "the file " + path;
-    }
-
-    // Different keys with one record name in the same save, or the same transaction: no I/O.
-    // Only the operations from firstOfThisSave on belong to the save being made; the others are named
-    // by key alone, because their entries are from earlier saves.
-    internal static void ThrowIfNameIsShared(
-        IReadOnlyList<JsonColdStoreKeyedOperation> operations,
-        int firstOfThisSave = 0)
-    {
-        var first = new Dictionary<string, int>(StringComparer.Ordinal);
-        for (var index = 0; index < operations.Count; index++)
-        {
-            var operation = operations[index];
-            ThrowIfRecordCannotTellTheKey(operation);
-            var name = operation.Descriptor.EntityName + "\u001F" + operation.RecordId;
-            if (!first.TryGetValue(name, out var firstIndex))
-            {
-                first[name] = index;
-                continue;
-            }
-
-            var other = operations[firstIndex];
-            if (operation.Descriptor.Key.KeysEqual(operation.KeyValues, other.KeyValues))
-                continue;
-
-            if (index < firstOfThisSave)
-                continue;
-
-            var entries = new List<IUpdateEntry>();
-            if (firstIndex >= firstOfThisSave && other.Entry is not null)
-                entries.Add(other.Entry);
-            if (operation.Entry is not null)
-                entries.Add(operation.Entry);
-
-            throw new DbUpdateException(
-                $"The JSONColdStore entity '{operation.Descriptor.EntityName}': key "
-                + $"{other.Descriptor.Key.DescribeKey(other.KeyValues)} and key "
-                + $"{operation.Descriptor.Key.DescribeKey(operation.KeyValues)} would share one file. "
-                + "Nothing was saved.",
-                entries);
         }
     }
 
     // A key type of one's own whose JSON is empty (a struct with only fields or private members) leaves
     // no trace of the key in the record: every key of the type would look like every other. Never stored.
-    private static void ThrowIfRecordCannotTellTheKey(JsonColdStoreKeyedOperation operation)
+    internal static void ThrowIfRecordCannotTellTheKey(JsonColdStoreKeyedOperation operation)
     {
         if (operation.Descriptor.Key.ReadsBackExactly())
             return;
 
         for (var index = 0; index < operation.KeyValues.Count; index++)
         {
-            if (operation.KeyValues[index] is { } value
+            if (operation.Descriptor.Key.ToProviderKeyValue(index, operation.KeyValues[index]) is { } value
                 && !JsonColdStoreKeyDescriptor.ReadsBackExactly(value.GetType())
                 && JsonColdStoreEntityRecordStore.ToJson(value) is "{}" or "[]")
             {
@@ -211,46 +151,6 @@ internal static class JsonColdStoreKeyCheck
                     + "not tell which key it holds. Nothing was saved. Give the key type public properties "
                     + "that hold its value, or use a key of a built-in type.",
                     operation.Entry is null ? [] : [operation.Entry]);
-            }
-        }
-    }
-
-    // Under the writer lock, before anything is written: the file for a key holds that key or nothing.
-    // An update or delete of a key whose file holds another key is a concurrency failure, as with
-    // EF Core's InMemory provider. An insert of it is refused with the reason.
-    internal static async Task EnsureStoredKeysAsync(
-        JsonColdStoreEntityRecordStore entityStore,
-        IEnumerable<JsonColdStoreKeyedOperation> operations,
-        CancellationToken cancellationToken)
-    {
-        foreach (var operation in operations)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var stored = await entityStore
-                .ReadStoredKeysAsync(operation.Descriptor, operation.RecordId, cancellationToken)
-                .ConfigureAwait(false);
-            foreach (var storedKey in stored)
-            {
-                if (JsonColdStoreEntityRecordStore.IsKey(operation.Descriptor, storedKey, operation.KeyValues))
-                    continue;
-
-                var requested = operation.Descriptor.Key.DescribeKey(operation.KeyValues);
-                var holds = operation.Descriptor.Key.ReadsBackExactly()
-                    ? operation.Descriptor.Key.DescribeKey(storedKey.Values)
-                    : "(" + string.Join(", ", storedKey.Json) + ")";
-                IReadOnlyList<IUpdateEntry> entries = operation.Entry is null ? [] : [operation.Entry];
-                if (operation.Kind == JsonColdStoreKeyedKind.Insert)
-                {
-                    throw new DbUpdateException(
-                        $"The JSONColdStore entity '{operation.Descriptor.EntityName}': the added key {requested} "
-                        + $"would share one file with the stored key {holds}. Nothing was saved.",
-                        entries);
-                }
-
-                throw new DbUpdateConcurrencyException(
-                    $"The JSONColdStore entity '{operation.Descriptor.EntityName}' has no record with key "
-                    + $"{requested}: the file for that key holds key {holds}. Nothing was saved.",
-                    entries);
             }
         }
     }

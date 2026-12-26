@@ -72,8 +72,12 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
             Assert.Equal(before[relative], File.ReadAllBytes(Path.Combine(store.Directory, relative)));
         }
 
-        // The folder of a type in the model is still converted.
-        Assert.Equal(0x01, File.ReadAllBytes(Path.Combine(store.Directory, "Customer", "legacy1.json"))[0]);
+        // The folder of a type in the model is still converted, and its record's name no longer shows the key.
+        var converted = Assert.Single(
+            Directory.GetFiles(Path.Combine(store.Directory, "Customer"), "*.json"),
+            file => !Path.GetFileName(file).StartsWith('_'));
+        Assert.NotEqual("legacy1.json", Path.GetFileName(converted));
+        Assert.Equal(0x01, File.ReadAllBytes(converted)[0]);
         var warning = string.Join("\n", T.LogSink.For(store.Directory, 63001, 63002));
         Assert.Contains("Not encrypted, because it doesn't belong to the model", warning);
         Assert.Contains("Properties", warning);
@@ -191,9 +195,9 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
             "snapshot" => Directory.GetDirectories(Path.Combine(store.Directory, "_snapshots")).Single(),
             _ => Directory.GetFiles(CustomerRecordsDirectory(store.Directory)).OrderBy(f => f, StringComparer.Ordinal).First(),
         };
-        // Windows refuses a file that is open elsewhere already to the look at the records before the conversion:
-        // then nothing of the store is changed. Everything else stops the conversion on its way.
-        var stopsBefore = OperatingSystem.IsWindows() && what is ("records" or "record");
+        // A record that can't be read stops the look at the records before the conversion: then nothing of the
+        // store is changed. Everything else stops the conversion on its way.
+        var stopsBefore = what is ("records" or "record");
         var files = FilesOf(store.Directory);
         using var key = T.NewKey();
         using (Block(path, what == "record"))
@@ -201,7 +205,7 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
             var exception = await Assert.ThrowsAnyAsync<Exception>(() => SaveWithKeyAsync(store.Directory, key));
             Assert.Contains(Path.GetFileName(path), exception.ToString());
             var diagnostics = await DiagnosticsAsync(store.Directory, key);
-            Assert.Equal(!stopsBefore, diagnostics.EncryptionPending);
+            Assert.True(!stopsBefore == diagnostics.EncryptionPending, exception.ToString());
             Assert.Null(diagnostics.EncryptedExistingStoreAt);
         }
 
@@ -320,7 +324,17 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
 
         Assert.Empty(T.FindMarkers(store.Directory, store.Markers));
         foreach (var cut in cuts)
-            Assert.Equal(shapes[cut].Order(), Shape(cut).Order());
+        {
+            var options = T.Configure(T.Variant.Plain, key).Build(cut);
+            var after = Shape(cut)
+                // The conversion adds these two.
+                .Where(name => name != "_heads.json" && !name.EndsWith("/_old-hashes.json", StringComparison.Ordinal))
+                .Select(name => T.KeyNamePath(options, name));
+            // The stamps of a plain store name its records by their keys: the conversion removes them.
+            var expected = string.Join("\n", shapes[cut].Where(name => !name.EndsWith("/stamps.json", StringComparison.Ordinal)).Order());
+            var actual = string.Join("\n", after.Order());
+            Assert.True(expected == actual, $"{Path.GetFileName(cut)}\nexpected:\n{expected}\nactual:\n{actual}");
+        }
         Assert.False((await DiagnosticsAsync(store.Directory, key)).EncryptionPending);
     }
 
@@ -407,6 +421,54 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         Assert.Equal(13, (await reader.Database.VerifyJsonColdStoreAsync()).VerifiedRecords);
     }
 
+    // The records match the key, so the store file is what is wrong.
+    [Fact]
+    public async Task ADamagedStoreFileWithTheRightIntegrityKeyIsReportedAsDamagedAndNothingIsChanged()
+    {
+        var right = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
+        var directory = await BuildKeyedStoreAsync(right);
+        var storeFile = Path.Combine(directory, "_store.json");
+        var bytes = await File.ReadAllBytesAsync(storeFile);
+        bytes[^1] ^= 1;
+        await File.WriteAllBytesAsync(storeFile, bytes);
+        using var key = T.NewKey();
+        var before = FolderBytes(directory);
+
+        await using (var context = new T.StoreContext(directory, Keyed(right, key)))
+        {
+            context.Customers.Add(T.NewCustomer(13));
+            await Assert.ThrowsAsync<InvalidDataException>(() => context.SaveChangesAsync());
+        }
+
+        Assert.Equal(before, FolderBytes(directory));
+    }
+
+    // This version refuses a wrong key at the store file. Earlier versions saved with one, so their stores can hold
+    // a record under another key.
+    private static Task AsEarlierVersionsLeaveItAsync(string directory, JsonColdStoreIntegrityKey integrity) =>
+        JsonColdStoreBoundFilesTests.RewriteInTheFirstFormatAsync(
+            directory,
+            KeyedOptions(directory, integrity),
+            storeFileEncrypted: false);
+
+    private static JsonColdStoreOptions KeyedOptions(string directory, JsonColdStoreIntegrityKey integrity)
+    {
+        var builder = new JsonColdStoreOptionsBuilder(directory);
+        Keyed(integrity)(builder);
+        return builder.Build();
+    }
+
+    private static async Task SaveUnderAnotherKeyAsync(
+        string directory,
+        JsonColdStoreIntegrityKey right,
+        JsonColdStoreIntegrityKey wrong,
+        Func<IEnumerable<string>, string> choose)
+    {
+        var file = choose(Directory.GetFiles(CustomerRecordsDirectory(directory)).Order(StringComparer.Ordinal));
+        var json = JsonColdStorePayloadCodec.Decode(await File.ReadAllBytesAsync(file), KeyedOptions(directory, right), default);
+        await File.WriteAllBytesAsync(file, JsonColdStorePayloadCodec.Encode(json, KeyedOptions(directory, wrong), default));
+    }
+
     private const string MissingIntegrityKeyMessage =
         "This store was written with an integrity key, and none is configured. Nothing was changed. "
         + "Configure the store's integrity key, then add the encryption key.";
@@ -478,11 +540,8 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         var right = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
         var wrong = JsonColdStoreIntegrityKey.FromBytes(RandomNumberGenerator.GetBytes(32));
         var directory = await BuildKeyedStoreAsync(right);
-        await using (var context = new T.StoreContext(directory, Keyed(wrong)))
-        {
-            context.Customers.Add(T.NewCustomer(99));
-            await context.SaveChangesAsync();
-        }
+        await AsEarlierVersionsLeaveItAsync(directory, right);
+        await SaveUnderAnotherKeyAsync(directory, right, wrong, records => records.Last());
 
         using var key = T.NewKey();
         await using (var context = new T.StoreContext(directory, Keyed(right, key)))
@@ -504,11 +563,8 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         var directory = await BuildKeyedStoreAsync(right);
         if (odd == "wrong")
         {
-            // c1 is the first record by name, saved again under a wrong key.
-            await using var context = new T.StoreContext(directory, Keyed(wrong));
-            var c1 = await context.Customers.FindAsync("c1");
-            c1!.Name = "changed";
-            await context.SaveChangesAsync();
+            await AsEarlierVersionsLeaveItAsync(directory, right);
+            await SaveUnderAnotherKeyAsync(directory, right, wrong, records => records.First());
         }
         else
         {
@@ -606,17 +662,17 @@ public sealed class JsonColdStoreEncryptExistingStoreSuspicionTests
         File.Delete(Path.Combine(directory, "_model.json"));
         var addedBytes = File.ReadAllBytes(added);
 
+        // The other files are a converted store's, so without its store file nothing is opened or written.
         await using (var context = new T.StoreContext(directory, configure))
         {
             context.Customers.Add(T.NewCustomer(3));
-            await context.SaveChangesAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
             await Assert.ThrowsAsync<InvalidOperationException>(
-                async () => await context.Database.ReadJsonColdStoreAsync<T.Customer>("a0"));
-            Assert.NotNull(await context.Database.ReadJsonColdStoreAsync<T.Customer>("c1"));
+                async () => await context.Database.ReadJsonColdStoreAsync<T.Customer>("c1"));
         }
 
         Assert.Equal(addedBytes, File.ReadAllBytes(added));
-        Assert.False((await DiagnosticsAsync(directory, key)).EncryptionPending);
+        Assert.False(File.Exists(Path.Combine(directory, "_store.json")));
     }
 
     private static Action<JsonColdStoreOptionsBuilder> RequiringEncryption(JsonColdStoreEncryptionKey key) =>

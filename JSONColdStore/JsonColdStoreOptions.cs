@@ -8,6 +8,35 @@ public sealed record JsonColdStoreOptions
     /// <summary>Normalized root directory for the JSONColdStore database.</summary>
     public required string DatabaseDirectory { get; init; }
 
+    /// <summary>
+    /// The lowest file format a store may have. A store with a key, for encryption or integrity, is converted to
+    /// format 4 by its first save: every file is bound to the store and its place, and records and documents are
+    /// compared with what was last saved. A store of format 3, as 0.1.3.2 writes it, has the same files: it is read
+    /// as it is, its first save sets 4, and 3 and 4 give the same protection here. Set 4 once a store is converted: a store file of a lower
+    /// format, of a conversion that isn't finished, or without the mark of a configured integrity key is then
+    /// refused, so an old store file can't bring the old rules back.
+    /// Not noticed: the whole folder put back from an earlier moment, or a file put back together with the
+    /// <c>hashes.json</c> and <c>_heads.json</c> of the same moment. While a plain store is encrypted for the
+    /// first time, its plain records can't be told apart from the store's own.
+    /// </summary>
+    public int MinimumFileFormat { get; init; } = 1;
+
+    // Set while a snapshot is opened as a store: the folder of the store it lies in.
+    internal string? OuterDirectory { get; init; }
+
+    /// <summary>
+    /// The folder from which every file is opened without following a link. What is above it is trusted, so for a
+    /// snapshot it is the folder of the store around it.
+    /// </summary>
+    internal string RootDirectory => OuterDirectory ?? DatabaseDirectory;
+
+    // Set by a repair that was asked to take the files as they are: it may open a store whose files are saved ones
+    // while its _store.json is missing or of the first format.
+    internal bool TakesFilesAsTheyAre { get; init; }
+
+    /// <summary>Set for each open store from its store file.</summary>
+    internal Storage.JsonColdStoreFileBinding? Files { get; init; }
+
     /// <summary>Default compression policy for eligible payloads.</summary>
     public JsonColdStoreCompression Compression { get; init; } = JsonColdStoreCompression.None;
 
@@ -149,13 +178,16 @@ public sealed record JsonColdStoreQuarantineOptions
     public TimeSpan Retention { get; init; } = Timeout.InfiniteTimeSpan;
 }
 
-/// <summary>Cold index maintenance behavior.</summary>
+/// <summary>
+/// Cold index maintenance behavior. These settings have no effect in this version: nothing rescans or rebuilds by
+/// them. Indexes are rebuilt by <c>RebuildJsonColdStoreIndexesAsync</c>.
+/// </summary>
 public sealed record JsonColdStoreIndexMaintenanceOptions
 {
-    /// <summary>Periodic full-rescan interval. <see cref="TimeSpan.Zero"/> disables it.</summary>
+    /// <summary>Periodic full-rescan interval. It has no effect in this version.</summary>
     public TimeSpan RescanInterval { get; init; } = TimeSpan.FromHours(1);
 
-    /// <summary>Whether catalog mismatches should trigger index rebuilds.</summary>
+    /// <summary>Whether catalog mismatches should trigger index rebuilds. It has no effect in this version.</summary>
     public bool RebuildOnCatalogMismatch { get; init; } = true;
 }
 
@@ -172,10 +204,16 @@ public sealed record JsonColdStoreEventLogOptions
 /// <summary>Disaster-recovery snapshot behavior.</summary>
 public sealed record JsonColdStoreSnapshotOptions
 {
-    /// <summary>Whether periodic snapshots are enabled.</summary>
+    /// <summary>
+    /// Whether periodic snapshots are enabled. It has no effect in this version: snapshots are made by
+    /// <c>CreateJsonColdStoreSnapshotAsync</c>.
+    /// </summary>
     public bool Enabled { get; init; }
 
-    /// <summary>Time between automatic snapshots.</summary>
+    /// <summary>
+    /// Time between automatic snapshots. It has no effect in this version: snapshots are made by
+    /// <c>CreateJsonColdStoreSnapshotAsync</c>.
+    /// </summary>
     public TimeSpan Interval { get; init; } = TimeSpan.FromHours(24);
 
     /// <summary>Maximum number of snapshots to keep.</summary>

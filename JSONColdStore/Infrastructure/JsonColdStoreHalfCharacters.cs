@@ -12,7 +12,8 @@ namespace JSONColdStore.Infrastructure;
 /// </summary>
 internal static class JsonColdStoreHalfCharacters
 {
-    private const int MaxDepth = 16;
+    // System.Text.Json's default MaxDepth, which records are written with: nothing nested deeper is stored.
+    private const int SerializerMaxDepth = 64;
 
     internal static void ThrowIfAny(
         JsonColdStoreEntityDescriptor descriptor,
@@ -79,7 +80,7 @@ internal static class JsonColdStoreHalfCharacters
                 && value.GetType().GetGenericArguments().All(argument => !CanHoldText(argument)):
                 return false;
             case IDictionary dictionary:
-                if (depth >= MaxDepth)
+                if (depth >= SerializerMaxDepth)
                     return false;
                 foreach (DictionaryEntry pair in dictionary)
                 {
@@ -92,7 +93,7 @@ internal static class JsonColdStoreHalfCharacters
 
                 return false;
             case IEnumerable sequence:
-                if (depth >= MaxDepth)
+                if (depth >= SerializerMaxDepth)
                     return false;
                 foreach (var element in sequence)
                 {

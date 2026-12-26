@@ -131,14 +131,13 @@ public sealed class JsonColdStoreInheritanceTests
         Assert.Equal(["c3:Cat"], last.Animals.Where(a => a.Name == "tom").ToList().Select(Describe).ToArray());
     }
 
-    // A unique value that moves between types in one save by a change, not by a delete. One type refuses it today
-    // (the old value of the changed record still counts); the hierarchy may refuse it too, but never save one value twice.
+    // A unique value that moves between types in one save by a change, not by a delete: it is saved, and never twice.
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void AUniqueValueThatMovesBetweenTypesByAChangeIsNeverSavedTwice(bool encrypted, bool dogFirst)
+    public void AUniqueValueThatMovesBetweenTypesByAChangeIsSavedOnce(bool encrypted, bool dogFirst)
     {
         using var seeded = Seeded(encrypted);
         var directory = seeded.Directory;
@@ -151,17 +150,16 @@ public sealed class JsonColdStoreInheritanceTests
             if (!dogFirst)
                 context.Add(new Dog { Id = "t2", Name = "tom" });
 
-            AssertSavedRightOrRefused(
+            AssertSaved(
                 context,
                 directory,
                 encrypted,
-                ["c:Cat=tim", "d:Dog=rex", "p:Puppy=bit", "t2:Dog=tom"],
-                ["c:Cat=tom", "d:Dog=rex", "p:Puppy=bit"]);
+                ["c:Cat=tim", "d:Dog=rex", "p:Puppy=bit", "t2:Dog=tom"]);
         }
     }
 
     [Theory, MemberData(nameof(Modes))]
-    public void TwoTypesThatSwapTheirUniqueValuesNeverSaveOneValueTwice(bool encrypted)
+    public void TwoTypesCanSwapTheirUniqueValues(bool encrypted)
     {
         using var seeded = Seeded(encrypted);
         var directory = seeded.Directory;
@@ -169,35 +167,25 @@ public sealed class JsonColdStoreInheritanceTests
         context.Animals.Single(a => a.Id == "c").Name = "rex";
         context.Animals.Single(a => a.Id == "d").Name = "tom";
 
-        AssertSavedRightOrRefused(
+        AssertSaved(
             context,
             directory,
             encrypted,
-            ["c:Cat=rex", "d:Dog=tom", "p:Puppy=bit"],
-            ["c:Cat=tom", "d:Dog=rex", "p:Puppy=bit"]);
+            ["c:Cat=rex", "d:Dog=tom", "p:Puppy=bit"]);
     }
 
-    private static void AssertSavedRightOrRefused(
+    private static void AssertSaved(
         ZooContext context,
         string directory,
         bool encrypted,
-        string[] savedState,
-        string[] untouchedState)
+        string[] savedState)
     {
-        var refused = false;
-        try
-        {
-            context.SaveChanges();
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or DbUpdateException)
-        {
-            refused = true;
-        }
+        context.SaveChanges();
 
         using var after = Open(directory, encrypted);
         var state = after.Animals.OrderBy(a => a.Id).ToList().Select(a => Describe(a) + "=" + a.Name).ToArray();
         Assert.Equal(state.Length, after.Animals.ToList().Select(a => a.Name).Distinct().Count());
-        Assert.Equal(refused ? untouchedState : savedState, state);
+        Assert.Equal(savedState, state);
     }
 
     [Theory, MemberData(nameof(Modes))]
@@ -213,14 +201,33 @@ public sealed class JsonColdStoreInheritanceTests
     }
 
     [Theory, MemberData(nameof(Modes))]
-    public void ExecuteUpdateOnATypeWithDerivedTypesStopsAndOnALeafWorks(bool encrypted)
+    public void ExecuteUpdateOnABaseTypeWritesEveryRecordAsItsOwnType(bool encrypted)
     {
         using var context = Seeded(encrypted);
-        var exception = Assert.Throws<NotSupportedException>(
-            () => context.Animals.Where(a => a.Name == "tom").ExecuteUpdate(s => s.SetProperty(a => a.Name, "tim")));
-        Assert.Contains("derived types", exception.Message);
-        Assert.Equal(1, context.Set<Cat>().Where(a => a.Name == "tom").ExecuteUpdate(s => s.SetProperty(a => a.Name, "tim")));
-        Assert.Equal("tim", context.Set<Cat>().AsNoTracking().Single().Name);
+        var directory = context.Directory;
+        Assert.Equal(1, context.Animals.Where(a => a.Name == "tom").ExecuteUpdate(s => s.SetProperty(a => a.Name, "tim")));
+        Assert.Equal(3, context.Animals.Where(a => a.Name != "").ExecuteUpdate(s => s.SetProperty(a => a.Name, a => a.Name + "!")));
+
+        using var after = Open(directory, encrypted);
+        Assert.Equal(["c:Cat=tim!", "d:Dog=rex!", "p:Puppy=bit!"], after.Animals.OrderBy(a => a.Id).ToList().Select(a => Describe(a) + "=" + a.Name).ToArray());
+        Assert.Equal(9, after.Set<Cat>().Single().Lives);
+        Assert.Equal("ball", after.Set<Puppy>().Single().Toy);
+        Assert.Equal(3, after.Animals.Count());
+    }
+
+    [Theory, MemberData(nameof(Modes))]
+    public void ExecuteUpdateKeepsAUniqueValueUniqueOverAllTypes(bool encrypted)
+    {
+        using var context = Seeded(encrypted);
+        var directory = context.Directory;
+        // A value that a record of another type holds, and one value for records of two types.
+        Assert.Throws<InvalidOperationException>(
+            () => context.Set<Cat>().Where(a => a.Name == "tom").ExecuteUpdate(s => s.SetProperty(a => a.Name, "rex")));
+        Assert.Throws<InvalidOperationException>(
+            () => context.Animals.Where(a => a.Name != "bit").ExecuteUpdate(s => s.SetProperty(a => a.Name, "one")));
+
+        using var after = Open(directory, encrypted);
+        Assert.Equal(["bit", "rex", "tom"], after.Animals.ToList().Select(a => a.Name).OrderBy(x => x).ToArray());
     }
 
     [Theory, MemberData(nameof(Modes))]
@@ -257,7 +264,7 @@ public sealed class JsonColdStoreInheritanceTests
         var filtered = Assert.Throws<InvalidOperationException>(() => noTracking.Animals.AsNoTracking().Where(a => a.Id == "d").ToList());
         Assert.Contains("+Dog'", filtered.Message);
         Assert.Contains("+Cat'", filtered.Message);
-        Assert.Contains("/records/d", filtered.Message);
+        AssertNamesBothFiles(filtered.Message, directory, encrypted ? "s_" : "d");
         using var verifier = Open(directory, encrypted);
         var invalid = Assert.Throws<InvalidDataException>(() => verifier.Database.VerifyJsonColdStoreAsync().GetAwaiter().GetResult());
         Assert.Contains("+Dog'", invalid.Message);
@@ -276,6 +283,27 @@ public sealed class JsonColdStoreInheritanceTests
         await repaired.Database.VerifyJsonColdStoreAsync();
     }
 
+    // A key too long for a file name of its text is stored under a name made of its hash.
+    [Theory, MemberData(nameof(Modes))]
+    public async Task TheMessageAboutAKeyUnderTwoTypesNamesTheFilesOfAnExactName(bool encrypted)
+    {
+        using var context = Seeded(encrypted);
+        var directory = context.Directory;
+        var key = new string('d', 300);
+        context.Add(new Dog { Id = key, Name = "long", Barks = 1 });
+        context.SaveChanges();
+        await WriteDirectAsync(context, directory, encrypted, new Cat { Id = key, Name = "other", Lives = 1 });
+
+        using var reader = Open(directory, encrypted);
+        var found = Assert.Throws<InvalidOperationException>(() => reader.Animals.Find(key));
+        using var verifier = Open(directory, encrypted);
+        var invalid = Assert.Throws<InvalidDataException>(() => verifier.Database.VerifyJsonColdStoreAsync().GetAwaiter().GetResult());
+        foreach (var message in new[] { found.Message, invalid.Message })
+        {
+            AssertNamesBothFiles(message, directory, encrypted ? "s_" : "h_");
+        }
+    }
+
     // A tracking query keeps one record per key: it would show one of the two twice and leave the other out.
     [Theory, MemberData(nameof(Modes))]
     public async Task ATrackingQueryOverAKeyStoredUnderTwoTypesStopsAndNamesBoth(bool encrypted)
@@ -285,23 +313,36 @@ public sealed class JsonColdStoreInheritanceTests
         await WriteDirectAsync(context, directory, encrypted, new Cat { Id = "d", Name = "other", Lives = 1 });
 
         using var list = Open(directory, encrypted);
-        AssertStopsWithBothNamed(() => list.Animals.ToList());
+        AssertStopsWithBothNamed(() => list.Animals.ToList(), directory, encrypted);
 
         // The same, when one of the two is already tracked.
         using var second = Open(directory, encrypted);
         Assert.Equal(["c:Cat", "d:Cat"], second.Set<Cat>().ToList().Select(Describe).OrderBy(x => x).ToArray());
-        AssertStopsWithBothNamed(() => second.Animals.Where(a => a.Name == "rex").ToList());
+        AssertStopsWithBothNamed(() => second.Animals.Where(a => a.Name == "rex").ToList(), directory, encrypted);
     }
 
-    private static void AssertStopsWithBothNamed(Func<List<Animal>> query)
+    private static void AssertStopsWithBothNamed(Func<List<Animal>> query, string directory, bool encrypted)
     {
         List<Animal> shown = [];
         var exception = Record.Exception(() => shown = query());
         Assert.True(exception is InvalidOperationException, "shown: " + string.Join(", ", shown.Select(a => Describe(a) + "=" + a.Name)) + " " + exception);
         Assert.Contains("+Dog'", exception!.Message);
         Assert.Contains("+Cat'", exception.Message);
-        Assert.Contains("/records/d", exception.Message);
+        AssertNamesBothFiles(exception.Message, directory, encrypted ? "s_" : "d");
         Assert.Contains("AsNoTracking", exception.Message);
+    }
+
+    // The two record files the message names are there. An encrypted store's names don't show the key.
+    private static void AssertNamesBothFiles(string message, string directory, string nameStart)
+    {
+        var files = System.Text.RegularExpressions.Regex.Matches(message, "entities/([^/ ]+)/records/([A-Za-z0-9_-]+)");
+        Assert.Equal(2, files.Count);
+        Assert.All(files, file =>
+        {
+            Assert.StartsWith(nameStart, file.Groups[2].Value, StringComparison.Ordinal);
+            Assert.Single(System.IO.Directory.GetFiles(
+                Path.Combine(directory, "entities", file.Groups[1].Value, "records"), file.Groups[2].Value + ".*"));
+        });
     }
 
     [Theory, MemberData(nameof(Modes))]
@@ -318,7 +359,7 @@ public sealed class JsonColdStoreInheritanceTests
         Assert.Contains("+Cat'", invalid.Message);
     }
 
-    // Not built for 0.2.1: each of these gives the right answer or stops with a message, never rows missing without an error.
+    // Never rows missing without an error (JsonColdStoreHierarchyQueryTests compares the answers themselves).
     [Theory, MemberData(nameof(Modes))]
     public void OfTypeIsAndCastsGiveTheRightAnswerOrStop(bool encrypted)
     {
@@ -423,7 +464,7 @@ public sealed class JsonColdStoreInheritanceTests
         var store = new JsonColdStoreEntityRecordStore(session, JsonColdStoreModelDescriptor.Create(context));
         // The unique value of the record under the other type is ignored here: this writes what 0.2.0 could write.
         var descriptor = JsonColdStoreModelDescriptor.Create(context).FindEntity(typeof(Dog));
-        store.PendingDeletedRecordIds = new Dictionary<string, HashSet<string>> { [descriptor.EntityName] = ["d"] };
+        store.PendingReplacedRecordIds = new Dictionary<string, HashSet<string>> { [descriptor.EntityName] = ["d"] };
         await store.WriteEntityAsync(entity, entity.GetType());
     }
 

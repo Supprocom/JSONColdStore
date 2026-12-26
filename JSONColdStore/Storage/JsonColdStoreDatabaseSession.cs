@@ -101,6 +101,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
     {
         ArgumentNullException.ThrowIfNull(options);
 
+        options = options with { Files = new JsonColdStoreFileBinding() };
         JsonColdStoreDatabaseLock? writerLock = existingWriterLock;
         try
         {
@@ -136,6 +137,7 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
             else
             {
                 metadata = await new JsonColdStoreCatalog(options).LoadIfExistsOrCreateTransientAsync(cancellationToken);
+                options.Files!.Take(metadata);
                 records = new JsonColdStoreRecordStore(
                     options,
                     metadata.Policy.EncryptionEnabled,
@@ -176,8 +178,15 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         JsonColdStoreOptions options,
         CancellationToken cancellationToken)
     {
-        var deletedTemporaryFiles = JsonColdStoreTemporaryFileCleaner.DeleteOrphanedAtomicTempFiles(options.DatabaseDirectory);
+        // A store file that is refused (a later format, a missing key) is refused before anything changes.
+        _ = await new JsonColdStoreCatalog(options).LoadIfExistsOrCreateTransientAsync(cancellationToken);
+        var deletedTemporaryFiles = JsonColdStoreTemporaryFileCleaner.DeleteOrphanedAtomicTempFiles(
+            options.DatabaseDirectory,
+            options.RootDirectory);
         var metadata = await new JsonColdStoreCatalog(options).EnsureInitializedAsync(cancellationToken);
+        if (options.Files is null)
+            options = options with { Files = new JsonColdStoreFileBinding() };
+        options.Files!.Take(metadata);
         var records = new JsonColdStoreRecordStore(
             options,
             metadata.Policy.EncryptionEnabled,
@@ -191,6 +200,13 @@ internal sealed class JsonColdStoreDatabaseSession : IAsyncDisposable, IDisposab
         catch (Exception exception) when (JsonColdStoreRecordStore.IsTransientReplayException(exception))
         {
             throw CannotFinish(exception);
+        }
+
+        // A save that was finished here can have brought a new store file with it.
+        if (result.CompletedManifests > 0)
+        {
+            metadata = await new JsonColdStoreCatalog(options).LoadAndValidateAsync(cancellationToken);
+            options.Files!.Take(metadata);
         }
 
         return (metadata, records, result with { DeletedTemporaryFiles = deletedTemporaryFiles });

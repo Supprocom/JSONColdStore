@@ -548,7 +548,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
     }
 
     [Fact]
-    public async Task ReadEntityAsyncIgnoresReparsePointLegacyEntityDirectory()
+    public async Task ReadEntityAsyncRejectsReparsePointLegacyEntityDirectory()
     {
         var root = NewTempDirectory();
         var outside = NewTempDirectory();
@@ -568,20 +568,20 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         JsonColdStoreReparsePointTestHelper.CreateRequiredDirectoryLink(
             Path.Combine(root, nameof(ConsumerEvent)),
             outside,
-            nameof(ReadEntityAsyncIgnoresReparsePointLegacyEntityDirectory));
+            nameof(ReadEntityAsyncRejectsReparsePointLegacyEntityDirectory));
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreTestModels.Descriptor(CreateModel()));
 
-        var read = await entityStore.ReadEntityAsync<ConsumerEvent>(id);
+        await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
+            async () => await entityStore.ReadEntityAsync<ConsumerEvent>(id));
 
-        Assert.Null(read);
         Assert.Equal(outsideJson, await File.ReadAllTextAsync(outsideFile));
     }
 
     [Fact]
-    public async Task ImportLegacyRecordsAsyncSkipsReparsePointLegacyEntityDirectory()
+    public async Task ImportLegacyRecordsAsyncRejectsReparsePointLegacyEntityDirectory()
     {
         var root = NewTempDirectory();
         var outside = NewTempDirectory();
@@ -601,7 +601,7 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         JsonColdStoreReparsePointTestHelper.CreateRequiredDirectoryLink(
             Path.Combine(root, nameof(ConsumerEvent)),
             outside,
-            nameof(ImportLegacyRecordsAsyncSkipsReparsePointLegacyEntityDirectory));
+            nameof(ImportLegacyRecordsAsyncRejectsReparsePointLegacyEntityDirectory));
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var model = CreateModel();
         var descriptor = JsonColdStoreTestModels.Descriptor(model)
@@ -610,15 +610,15 @@ public sealed class JsonColdStoreEntityRecordStoreTests
             session,
             JsonColdStoreTestModels.Descriptor(model));
 
-        var imported = await entityStore.ImportLegacyRecordsAsync();
+        await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
+            async () => await entityStore.ImportLegacyRecordsAsync());
 
-        Assert.Equal(0, imported);
         Assert.False(session.Records.RecordExists(descriptor.EntityName, id.ToString()));
         Assert.Equal(outsideJson, await File.ReadAllTextAsync(outsideFile));
     }
 
     [Fact]
-    public async Task ImportLegacyRecordsAsyncSkipsReparsePointLegacySharedRowsDirectory()
+    public async Task ImportLegacyRecordsAsyncRejectsReparsePointLegacySharedRowsDirectory()
     {
         var root = NewTempDirectory();
         var outside = NewTempDirectory();
@@ -643,13 +643,14 @@ public sealed class JsonColdStoreEntityRecordStoreTests
         JsonColdStoreReparsePointTestHelper.CreateRequiredDirectoryLink(
             Path.Combine(root, descriptor.EntityName),
             outside,
-            nameof(ImportLegacyRecordsAsyncSkipsReparsePointLegacySharedRowsDirectory));
+            nameof(ImportLegacyRecordsAsyncRejectsReparsePointLegacySharedRowsDirectory));
         await using var session = await JsonColdStoreDatabaseSession.OpenAsync(options);
         var entityStore = new JsonColdStoreEntityRecordStore(
             session,
             JsonColdStoreTestModels.Descriptor(CreateSharedRowsModel()));
 
-        var imported = await entityStore.ImportLegacyRecordsAsync();
+        await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
+            async () => await entityStore.ImportLegacyRecordsAsync());
         var storedRows = 0;
         await foreach (var _ in session.Records.ReadAllNamedRecordsAsync(
             descriptor.EntityName,
@@ -658,7 +659,6 @@ public sealed class JsonColdStoreEntityRecordStoreTests
             storedRows++;
         }
 
-        Assert.Equal(0, imported);
         Assert.Equal(0, storedRows);
         Assert.Equal(outsideJson, await File.ReadAllTextAsync(outsideRowsPath));
     }
@@ -830,17 +830,15 @@ public sealed class JsonColdStoreEntityRecordStoreTests
 
     private static IModel CreateSharedRowsModel()
     {
-        var modelBuilder = new ModelBuilder(new ConventionSet());
-        modelBuilder.SharedTypeEntity<Dictionary<string, object>>(
-            "ConsumerEventTag",
-            entity =>
-            {
-                entity.IndexerProperty<Guid>("ConsumerEventId");
-                entity.IndexerProperty<Guid>("TagId");
-                entity.HasKey("ConsumerEventId", "TagId");
-            });
-
-        return modelBuilder.FinalizeModel();
+        return JsonColdStoreTestModels.Build(modelBuilder =>
+            modelBuilder.SharedTypeEntity<Dictionary<string, object>>(
+                "ConsumerEventTag",
+                entity =>
+                {
+                    entity.IndexerProperty<Guid>("ConsumerEventId");
+                    entity.IndexerProperty<Guid>("TagId");
+                    entity.HasKey("ConsumerEventId", "TagId");
+                }));
     }
 
     private static string NewTempDirectory()

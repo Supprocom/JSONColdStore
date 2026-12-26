@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Unicode;
 
 namespace JSONColdStore.Storage;
 
@@ -47,20 +48,40 @@ internal static class JsonColdStorePlainRecord
         return buffer.WrittenSpan.ToArray();
     }
 
-    /// <summary>Returns the file content as UTF-8 text without a byte order mark.</summary>
-    internal static byte[] ToUtf8Text(byte[] bytes)
+    /// <summary>
+    /// Returns the file content as UTF-8 text without a byte order mark. A file in another encoding is refused:
+    /// read anyway, its letters outside ASCII would come back wrong without an error.
+    /// </summary>
+    internal static byte[] ToUtf8Text(byte[] bytes, string filePath)
     {
-        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-            return bytes[3..];
-
         if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
-            return Encoding.UTF8.GetBytes(Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2));
+            return FromUtf16(bytes, bigEndian: false, filePath);
 
         if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
-            return Encoding.UTF8.GetBytes(Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2));
+            return FromUtf16(bytes, bigEndian: true, filePath);
 
-        return bytes;
+        var text = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+            ? bytes[3..]
+            : bytes;
+        return Utf8.IsValid(text) ? text : throw WrongEncoding(filePath);
     }
+
+    private static byte[] FromUtf16(byte[] bytes, bool bigEndian, string filePath)
+    {
+        try
+        {
+            var strict = new UnicodeEncoding(bigEndian, byteOrderMark: false, throwOnInvalidBytes: true);
+            return Encoding.UTF8.GetBytes(strict.GetString(bytes, 2, bytes.Length - 2));
+        }
+        catch (DecoderFallbackException)
+        {
+            throw WrongEncoding(filePath);
+        }
+    }
+
+    private static InvalidDataException WrongEncoding(string filePath) =>
+        new($"Record file '{filePath}' isn't saved as UTF-8 (or UTF-16), so it was not read. "
+            + "Save it as UTF-8. In Notepad: Save as, Encoding: UTF-8.");
 
     /// <summary>
     /// Checks the syntax of a plain record file and returns its UTF-8 text. Throws
@@ -69,7 +90,7 @@ internal static class JsonColdStorePlainRecord
     /// </summary>
     internal static byte[] Read(byte[] fileBytes, string filePath)
     {
-        var text = ToUtf8Text(fileBytes);
+        var text = ToUtf8Text(fileBytes, filePath);
         try
         {
             Validate(text, filePath);

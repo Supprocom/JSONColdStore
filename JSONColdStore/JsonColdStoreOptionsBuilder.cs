@@ -5,6 +5,7 @@ namespace JSONColdStore;
 /// </summary>
 public sealed class JsonColdStoreOptionsBuilder
 {
+    private int _minimumFileFormat = 1;
     private readonly string _databaseDirectory;
     private JsonColdStoreCompression _compression = JsonColdStoreCompression.None;
     private JsonColdStoreEncryptionOptions? _encryption;
@@ -34,6 +35,15 @@ public sealed class JsonColdStoreOptionsBuilder
     {
         ThrowIfUndefined(compression);
         _compression = compression;
+        return this;
+    }
+
+    /// <summary>Refuses stores below a file format; see <see cref="JsonColdStoreOptions.MinimumFileFormat"/>.</summary>
+    public JsonColdStoreOptionsBuilder UseMinimumFileFormat(int format)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(format, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(format, 4);
+        _minimumFileFormat = format;
         return this;
     }
 
@@ -163,7 +173,10 @@ public sealed class JsonColdStoreOptionsBuilder
         return this;
     }
 
-    /// <summary>Sets periodic cold-index maintenance behavior.</summary>
+    /// <summary>
+    /// Sets periodic cold-index maintenance behavior. This setting has no effect in this version: indexes are rebuilt
+    /// by <c>RebuildJsonColdStoreIndexesAsync</c>.
+    /// </summary>
     public JsonColdStoreOptionsBuilder UseIndexMaintenance(
         TimeSpan rescanInterval,
         bool rebuildOnCatalogMismatch = true)
@@ -193,7 +206,11 @@ public sealed class JsonColdStoreOptionsBuilder
         return this;
     }
 
-    /// <summary>Sets disaster-recovery snapshot behavior.</summary>
+    /// <summary>
+    /// Sets disaster-recovery snapshot behavior. <paramref name="enabled"/> and <paramref name="interval"/> have no
+    /// effect in this version: snapshots are made by <c>CreateJsonColdStoreSnapshotAsync</c>, which keeps at most
+    /// <paramref name="retentionCount"/> of them.
+    /// </summary>
     public JsonColdStoreOptionsBuilder UseSnapshots(bool enabled, TimeSpan interval, int retentionCount)
     {
         if (interval <= TimeSpan.Zero)
@@ -229,6 +246,7 @@ public sealed class JsonColdStoreOptionsBuilder
     /// <summary>Builds an immutable options instance.</summary>
     public JsonColdStoreOptions Build() => new()
     {
+        MinimumFileFormat = _minimumFileFormat,
         DatabaseDirectory = _databaseDirectory,
         Compression = _compression,
         Encryption = _encryption,

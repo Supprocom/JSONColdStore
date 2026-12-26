@@ -11,4 +11,10 @@ public sealed record JsonColdStoreVerificationResult(
     /// Number of declared current-format index documents verified.
     /// </summary>
     public int VerifiedIndexes { get; init; }
+
+    /// <summary>
+    /// Pairs of record files whose names differ only in case. Windows and macOS keep only one of each pair:
+    /// copying the store there loses a record.
+    /// </summary>
+    public IReadOnlyList<string> FileNamesDifferingOnlyInCase { get; init; } = [];
 }

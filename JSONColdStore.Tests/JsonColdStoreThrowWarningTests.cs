@@ -29,7 +29,11 @@ public sealed class JsonColdStoreThrowWarningTests
         var root = Seed();
         Directory.CreateDirectory(Path.Combine(root, "Thing"));
         File.WriteAllText(Path.Combine(root, "Thing", "50.json"), "{\"Id\":50,\"Name\":\"legacy\"}");
-        using var blocker = new FolderBlocker(RecordsDirectory(root));
+        // Windows: the file held open has to be one that the step replaces. The import adds a record and leaves the
+        // stored ones alone, but it writes the index on Name anew.
+        using var blocker = new FolderBlocker(
+            RecordsDirectory(root),
+            path == "EnsureCreated" ? IndexesDirectory(root) : RecordsDirectory(root));
         var original = Console.Error;
         using var captured = new StringWriter();
         Console.SetError(captured);
@@ -88,7 +92,10 @@ public sealed class JsonColdStoreThrowWarningTests
     private static string RecordsDirectory(string root) =>
         Directory.EnumerateDirectories(root, "records", SearchOption.AllDirectories).First();
 
-    private sealed class FolderBlocker(string directory) : IDisposable
+    private static string IndexesDirectory(string root) =>
+        Path.Combine(Path.GetDirectoryName(RecordsDirectory(root))!, "indexes");
+
+    private sealed class FolderBlocker(string directory, string heldOnWindows) : IDisposable
     {
         private FileStream? _handle;
         private bool _blocked;
@@ -97,7 +104,7 @@ public sealed class JsonColdStoreThrowWarningTests
         {
             if (OperatingSystem.IsWindows())
             {
-                var held = Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal).First();
+                var held = Directory.EnumerateFiles(heldOnWindows, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal).First();
                 _handle = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.Read);
             }
             else

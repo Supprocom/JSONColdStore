@@ -6,9 +6,19 @@ namespace JSONColdStore.Tests;
 public sealed class JsonColdStoreNewIndexScanTests
 {
     [Fact]
-    public void BeforeTheFirstSaveAQueryOnTheNewIndexedPropertyStillWorks()
+    public void AQueryOnTheNewIndexedPropertyNeedsTheIndexToBeBuilt()
     {
         var root = SeedWithoutIndexes();
+
+        using (var reader = Open<IndexedContext>(root))
+        {
+            var notBuilt = Assert.Throws<NotSupportedException>(
+                () => reader.Items.Where(i => i.Tag == "a").ToList());
+            Assert.Contains("isn't built yet", notBuilt.Message);
+        }
+
+        using (var writer = Open<IndexedContext>(root))
+            writer.Database.EnsureCreated();
 
         using var context = Open<IndexedContext>(root);
 
@@ -27,9 +37,19 @@ public sealed class JsonColdStoreNewIndexScanTests
     }
 
     [Fact]
-    public void BeforeTheFirstSaveAQueryOnBothPropertiesWorks()
+    public void AQueryOnBothPropertiesNeedsTheIndexToBeBuilt()
     {
         var root = SeedWithoutIndexes();
+
+        using (var reader = Open<IndexedContext>(root))
+        {
+            var notBuilt = Assert.Throws<NotSupportedException>(
+                () => reader.Items.Where(i => i.Tag == "a" && i.Text == "y").ToList());
+            Assert.Contains("isn't built yet", notBuilt.Message);
+        }
+
+        using (var writer = Open<IndexedContext>(root))
+            writer.Database.EnsureCreated();
 
         using var context = Open<IndexedContext>(root);
 
@@ -37,9 +57,19 @@ public sealed class JsonColdStoreNewIndexScanTests
     }
 
     [Fact]
-    public void BeforeTheFirstSaveARangeOnTheNewIndexedNumberWorksAndOrderingAlonePlusAnUnindexedFilterDoesNot()
+    public void ARangeOnTheNewIndexedNumberNeedsTheIndexAndAnUnindexedFilterAScan()
     {
         var root = SeedWithoutIndexes();
+
+        using (var reader = Open<IndexedContext>(root))
+        {
+            var notBuilt = Assert.Throws<NotSupportedException>(
+                () => reader.Items.Where(i => i.Number >= 2).ToList());
+            Assert.Contains("isn't built yet", notBuilt.Message);
+        }
+
+        using (var writer = Open<IndexedContext>(root))
+            writer.Database.EnsureCreated();
 
         using var context = Open<IndexedContext>(root);
 

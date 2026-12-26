@@ -47,7 +47,7 @@ public sealed class JsonColdStoreIndexStoreTests
         var exception = await Assert.ThrowsAsync<JsonColdStoreUnsafePathException>(
             () => store.ReadRecordIdsAsync("Entity", "Value", "consumer"));
 
-        Assert.Contains("index document", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("cannot be a reparse point", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(root, exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(indexPath, exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(outside, exception.Message, StringComparison.OrdinalIgnoreCase);

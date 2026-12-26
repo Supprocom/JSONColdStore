@@ -28,7 +28,7 @@ public sealed class JsonColdStoreModelChangeTests
     }
 
     [Fact]
-    public void ARemovedPropertyStillReadsAndTheNextSaveDropsTheField()
+    public void ARemovedPropertyStillReadsAndTheNextSaveKeepsTheField()
     {
         var root = NewDirectory();
         Seed<ExtraContext>(root, new Widget { Id = 1, Name = "a", Extra = "old" });
@@ -42,7 +42,9 @@ public sealed class JsonColdStoreModelChangeTests
             context.SaveChanges();
         }
 
-        Assert.DoesNotContain("\"Extra\"", File.ReadAllText(RecordFile(root, 1)));
+        Assert.Contains("\"Extra\"", File.ReadAllText(RecordFile(root, 1)));
+        using var again = Open<ExtraContext>(root);
+        Assert.Equal("old", again.Widgets.Single(w => w.Id == 1).Extra);
     }
 
     [Fact]
@@ -58,13 +60,17 @@ public sealed class JsonColdStoreModelChangeTests
     }
 
     [Fact]
-    public void ANewIndexAnswersAQueryRightAwayAndIsBuiltByTheFirstSave()
+    public void ANewIndexAnswersAQueryOnceTheFirstSaveHasBuiltIt()
     {
         var root = NewDirectory();
         Seed<BaseContext>(root, new Widget { Id = 1, Name = "a" }, new Widget { Id = 2, Name = "b" });
 
         using (var reader = Open<IndexedContext>(root))
-            Assert.Equal([2], reader.Widgets.Where(w => w.Name == "b").Select(w => w.Id).ToArray());
+        {
+            var exception = Assert.Throws<NotSupportedException>(
+                () => reader.Widgets.Where(w => w.Name == "b").ToList());
+            Assert.Contains("isn't built yet", exception.Message);
+        }
 
         Assert.False(File.Exists(IndexFile(root)));
 
@@ -123,7 +129,8 @@ public sealed class JsonColdStoreModelChangeTests
 
         using (var context = Open<IndexedContext>(root))
         {
-            Assert.Single(context.Widgets.Where(w => w.Name == "a").ToList());
+            var notBuilt = Assert.Throws<NotSupportedException>(() => context.Widgets.Where(w => w.Name == "a").ToList());
+            Assert.Contains("isn't built yet", notBuilt.Message);
 
             // No filter uses an index, so this needs an explicit scan whether or not an index is built yet.
             var exception = Assert.Throws<NotSupportedException>(() => context.Widgets.ToList());

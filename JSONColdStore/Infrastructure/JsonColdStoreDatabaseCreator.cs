@@ -24,6 +24,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
     /// <summary>For tests: called after the creator decided whether the store is new, before it writes the marker.</summary>
     internal static readonly AsyncLocal<Action?> AfterTheLookForTests = new();
 
+    /// <summary>For tests: called when EnsureDeleted has deleted the store's files and still holds the writer lock.</summary>
+    internal static readonly AsyncLocal<Action?> BeforeTheLockIsReleasedForTests = new();
+
     private readonly IDiagnosticsLogger<DbLoggerCategory.Infrastructure> _logger;
 
     public JsonColdStoreDatabaseCreator(
@@ -72,26 +75,15 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             JsonColdStoreCatalog.StoreFileName);
         if (!JsonColdStoreCatalog.StoreFileExists(storeFilePath))
         {
-            // A creation that was stopped right after the seed marker leaves only that file.
-            var markerFilePath = JsonColdStorePathValidator.GetSafeChildPath(
-                _options.DatabaseDirectory,
-                [.. SeedMarkerPath]);
-            if (JsonColdStoreFileSystem.FileExists(markerFilePath)
-                && Directory.EnumerateFileSystemEntries(databaseDirectory).Count() == 1)
-            {
-                File.Delete(markerFilePath);
+            // Without a store file nothing is deleted but what a creation that was stopped before it leaves.
+            var entries = Directory.GetFileSystemEntries(databaseDirectory);
+            if (!entries.All(IsLeftOfAStoppedCreation) && !JsonColdStoreCatalog.StoreFileExists(storeFilePath))
+                throw NoStoreToDelete();
+            if (entries.Length == 0)
                 return false;
-            }
-
-            if (Directory.EnumerateFileSystemEntries(databaseDirectory).Any())
-            {
-                throw new InvalidOperationException(
-                    "Refusing to delete the configured directory because it does not contain JSONColdStore metadata.");
-            }
-
-            return false;
         }
 
+        var deleted = false;
         var writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(
                 _options,
                 cancellationToken)
@@ -99,11 +91,16 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!JsonColdStoreCatalog.StoreFileExists(storeFilePath))
-                return false;
-
-            var catalog = new JsonColdStoreCatalog(_options);
-            await catalog.LoadAndValidateAsync(cancellationToken).ConfigureAwait(false);
+            if (JsonColdStoreCatalog.StoreFileExists(storeFilePath))
+            {
+                var catalog = new JsonColdStoreCatalog(_options);
+                await catalog.LoadAndValidateAsync(cancellationToken).ConfigureAwait(false);
+                deleted = true;
+            }
+            else if (!Directory.GetFileSystemEntries(databaseDirectory).All(IsLeftOfAStoppedCreation))
+            {
+                throw NoStoreToDelete();
+            }
 
             cancellationToken.ThrowIfCancellationRequested();
             JsonColdStoreDirectoryGuard.ThrowIfContainsReparsePoint(
@@ -111,14 +108,67 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
                 cancellationToken);
 
             cancellationToken.ThrowIfCancellationRequested();
-            Directory.Delete(databaseDirectory, recursive: true);
+            JsonColdStoreRecordWatch.Forget(databaseDirectory);
+            DeleteStoreFiles(databaseDirectory, storeFilePath);
+            BeforeTheLockIsReleasedForTests.Value?.Invoke();
         }
         finally
         {
             writerLock.Dispose();
         }
 
-        return true;
+        RemoveIfEmpty(databaseDirectory, Path.Combine(databaseDirectory, JsonColdStoreDatabaseLock.LockDirectoryName));
+        if (deleted)
+            RemoveIfEmpty(databaseDirectory, databaseDirectory);
+
+        return deleted;
+    }
+
+    private static InvalidOperationException NoStoreToDelete() => new(
+        "Refusing to delete the configured directory because it does not contain JSONColdStore metadata.");
+
+    // The lock folder, the seed marker and temporary files: all that is written before the store file.
+    private static bool IsLeftOfAStoppedCreation(string path)
+    {
+        var name = Path.GetFileName(path);
+        return JsonColdStoreFileSystem.DirectoryExists(path)
+            ? string.Equals(name, JsonColdStoreDatabaseLock.LockDirectoryName, StringComparison.Ordinal)
+            : string.Equals(name, SeedMarkerPath[0], StringComparison.Ordinal)
+                || JsonColdStoreTemporaryFileCleaner.IsTemporaryFile(path);
+    }
+
+    // The store file goes last: while it is there, a deletion that was stopped can be done again, and nobody takes
+    // what is left for a store without one. The lock folder stays, because the lock in it is still held.
+    private static void DeleteStoreFiles(string databaseDirectory, string storeFilePath)
+    {
+        foreach (var entry in Directory.GetFileSystemEntries(databaseDirectory).Order(StringComparer.Ordinal))
+        {
+            var name = Path.GetFileName(entry);
+            if (string.Equals(name, JsonColdStoreDatabaseLock.LockDirectoryName, StringComparison.Ordinal)
+                || string.Equals(name, JsonColdStoreCatalog.StoreFileName, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (JsonColdStoreFileSystem.DirectoryExists(entry))
+                JsonColdStoreSafeFiles.DeleteFolder(databaseDirectory, entry, recursive: true);
+            else
+                JsonColdStoreSafeFiles.DeleteFile(databaseDirectory, entry);
+        }
+
+        JsonColdStoreSafeFiles.DeleteFile(databaseDirectory, storeFilePath);
+    }
+
+    // Another process may have started a new store here since the lock was released: its files stay.
+    private static void RemoveIfEmpty(string root, string directory)
+    {
+        try
+        {
+            JsonColdStoreSafeFiles.DeleteFolder(root, directory, recursive: false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     public bool EnsureCreated()
@@ -178,6 +228,9 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
 
         using var writerLock = await JsonColdStoreDatabaseLock.AcquireAsync(_options, cancellationToken).ConfigureAwait(false);
 
+        // Before anything is written: records of the old layout that can't all be brought over.
+        await ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(cancellationToken).ConfigureAwait(false);
+
         // New means the folder held no store at all: no store or model file, no record in either layout.
         var brandNew = !JsonColdStoreFileSystem.FileExists(markerFilePath) && HoldsNoStore();
         AfterTheLookForTests.Value?.Invoke();
@@ -198,9 +251,32 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
         if (markerPending && hasSeedData)
             await SaveSeedDataAsync(designModel, writerLock, cancellationToken).ConfigureAwait(false);
         else if (markerPending)
-            File.Delete(markerFilePath);
+            JsonColdStoreSafeFiles.DeleteFile(_options.RootDirectory, markerFilePath);
 
         return (existed, brandNew || markerPending);
+    }
+
+    // Read as a reader reads, which writes nothing. A store whose old-layout files are compared with what was
+    // saved, or must be encrypted, is only read rightly by the writer: it is checked there, before the import.
+    private async Task ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(CancellationToken cancellationToken)
+    {
+        var modelDescriptor = JsonColdStoreModelDescriptor.Create(_currentDbContext.Context);
+        if (_options.Encryption?.RequireEncryptedStore == true
+            || !modelDescriptor.Entities.Any(new JsonColdStoreLegacyRecordStore(_options).HasAnyRecordFile))
+        {
+            return;
+        }
+
+        await using var reader = await JsonColdStoreDatabaseSession.OpenAsync(
+            _options,
+            acquireWriterLock: false,
+            cancellationToken).ConfigureAwait(false);
+        if (JsonColdStoreHeads.Applies(reader.Options))
+            return;
+
+        await new JsonColdStoreEntityRecordStore(reader, modelDescriptor)
+            .ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private bool HoldsNoStore()
@@ -238,7 +314,11 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             onEncrypting: JsonColdStoreWriterOpenLog.Encrypting(_logger)).ConfigureAwait(false);
         JsonColdStoreWriterOpenLog.Report(session, _logger);
         var entityStore = new JsonColdStoreEntityRecordStore(session, modelDescriptor);
-        await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
+        await entityStore.ThrowIfTheOldLayoutHoldsAKeyTwiceAsync(cancellationToken).ConfigureAwait(false);
+        // Records of the old layout come over first, as they are: the values of a type that has some are converted
+        // by a save after that. The import brings _model.json in line itself.
+        if (!entityStore.ConversionWaitsForImport)
+            await entityStore.SynchronizeModelAsync(cancellationToken).ConfigureAwait(false);
         await entityStore.ImportLegacyRecordsAsync(cancellationToken).ConfigureAwait(false);
         JsonColdStoreRecoveryLog.ReportUnfinished(session, _logger);
     }
@@ -332,8 +412,10 @@ internal sealed class JsonColdStoreDatabaseCreator : IDatabaseCreator
             if (!JsonColdStoreModelCatalog.ModelFileExists(modelFilePath))
                 return true;
 
+            var files = new JsonColdStoreFileBinding();
+            files.Take(metadata);
             var modelCatalog = new JsonColdStoreModelCatalog(
-                _options,
+                _options with { Files = files },
                 metadata.Policy.EncryptionEnabled);
             return await modelCatalog.EnsureCompatibleAsync(
                 JsonColdStoreModelDescriptor.Create(_currentDbContext.Context),

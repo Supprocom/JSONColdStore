@@ -37,6 +37,13 @@ internal sealed class JsonColdStoreIndexStore
     {
         ValidateIndexNameAndRecordId(indexName, recordId);
 
+        if (_batch is { KeepsDocuments: true })
+        {
+            var held = await HoldAsync(entityName, indexName, cancellationToken);
+            _batch.StageDocument(GetIndexPathSegments(entityName, indexName), held.With(indexKey, recordId));
+            return;
+        }
+
         var document = await ReadDocumentAsync(entityName, indexName, cancellationToken);
         RemoveRecordId(document, recordId);
 
@@ -63,6 +70,13 @@ internal sealed class JsonColdStoreIndexStore
         if (string.IsNullOrWhiteSpace(recordId))
             throw new ArgumentException("A record id is required.", nameof(recordId));
 
+        if (_batch is { KeepsDocuments: true })
+        {
+            var held = await HoldAsync(entityName, indexName, cancellationToken);
+            _batch.StageDocument(GetIndexPathSegments(entityName, indexName), held.Without(recordId));
+            return;
+        }
+
         var document = await ReadDocumentAsync(entityName, indexName, cancellationToken);
         RemoveRecordId(document, recordId);
         await WriteDocumentAsync(entityName, indexName, Normalize(document), cancellationToken);
@@ -84,6 +98,14 @@ internal sealed class JsonColdStoreIndexStore
                 pair => pair.Value.ToList(),
                 StringComparer.Ordinal));
 
+        if (_batch is { KeepsDocuments: true })
+        {
+            _batch.StageDocument(
+                GetIndexPathSegments(entityName, indexName),
+                JsonColdStoreHeldIndex.From(this, Normalize(document)));
+            return;
+        }
+
         await WriteDocumentAsync(entityName, indexName, Normalize(document), cancellationToken);
     }
 
@@ -96,6 +118,9 @@ internal sealed class JsonColdStoreIndexStore
         if (string.IsNullOrWhiteSpace(indexName))
             throw new ArgumentException("An index name is required.", nameof(indexName));
 
+        if (Held(entityName, indexName) is { } held)
+            return held.RecordIds(indexKey);
+
         var document = await ReadDocumentAsync(entityName, indexName, cancellationToken);
         return document.Buckets.TryGetValue(indexKey, out var bucket)
             ? bucket.Order(StringComparer.Ordinal).ToArray()
@@ -106,6 +131,10 @@ internal sealed class JsonColdStoreIndexStore
     {
         if (string.IsNullOrWhiteSpace(indexName))
             throw new ArgumentException("An index name is required.", nameof(indexName));
+
+        // Asked at every save: a held document is there, and is not written out to answer this.
+        if (Held(entityName, indexName) is not null)
+            return true;
 
         if (_batch is not null && _batch.TryGet(GetIndexPathSegments(entityName, indexName), out var pending))
             return pending is not null;
@@ -146,11 +175,25 @@ internal sealed class JsonColdStoreIndexStore
             StringComparer.Ordinal);
     }
 
+    private JsonColdStoreHeldIndex? Held(string entityName, string indexName) =>
+        _batch?.FindDocument(GetIndexPathSegments(entityName, indexName)) as JsonColdStoreHeldIndex;
+
+    // The document the batch holds, or else the one on disk (or staged as bytes), not yet held.
+    private async Task<JsonColdStoreHeldIndex> HoldAsync(
+        string entityName,
+        string indexName,
+        CancellationToken cancellationToken) =>
+        Held(entityName, indexName)
+        ?? JsonColdStoreHeldIndex.From(this, await ReadDocumentAsync(entityName, indexName, cancellationToken));
+
     private async Task<JsonColdStoreIndexDocument> ReadDocumentAsync(
         string entityName,
         string indexName,
         CancellationToken cancellationToken)
     {
+        if (Held(entityName, indexName) is { } held)
+            return held.ToDocument();
+
         byte[] bytes;
         if (_batch is not null && _batch.TryGet(GetIndexPathSegments(entityName, indexName), out var pending))
         {
@@ -162,10 +205,13 @@ internal sealed class JsonColdStoreIndexStore
         else
         {
             var path = GetIndexPath(entityName, indexName);
-            if (!IndexDocumentFileExists(entityName, indexName, path))
+            var checkedBytes = JsonColdStoreHeads.Applies(_options)
+                ? JsonColdStoreHeads.ReadChecked(_options, GetIndexPathSegments(entityName, indexName))
+                : null;
+            if (checkedBytes is null && !JsonColdStoreFileSystem.FileOrLinkExists(path))
                 return new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
 
-            bytes = await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
+            bytes = checkedBytes ?? await JsonColdStoreFileReader.ReadAllBytesAsync(_options, path, cancellationToken);
             // With RequireEncryptedStore a plain index file is not one the store wrote. Rebuild replaces it unread.
             if (_options.Encryption?.RequireEncryptedStore == true
                 && !JsonColdStorePayloadCodec.IsEncryptedEnvelope(bytes))
@@ -176,12 +222,23 @@ internal sealed class JsonColdStoreIndexStore
             }
         }
 
-        var json = DecodeDocument(bytes);
+        var json = JsonColdStorePayloadCodec.DecodeDocument(
+            bytes,
+            _options,
+            JsonColdStoreFilePath.Of(GetIndexPathSegments(entityName, indexName)));
         var document = JsonSerializer.Deserialize<JsonColdStoreIndexDocument>(
             json,
             IndexJsonOptions);
 
-        return document ?? new JsonColdStoreIndexDocument(new Dictionary<string, List<string>>(StringComparer.Ordinal));
+        // Taken as an empty index, or one with an empty bucket, it would answer queries with too few records.
+        if (document is null || document.Buckets is null || document.Buckets.Values.Any(bucket => bucket is null))
+        {
+            throw new InvalidDataException(
+                $"The JSONColdStore index file '{GetIndexPath(entityName, indexName)}' is damaged: it holds null "
+                + "where record ids belong. It was not used. Rebuild the JSONColdStore indexes to replace it.");
+        }
+
+        return document;
     }
 
     private async Task WriteDocumentAsync(
@@ -190,11 +247,17 @@ internal sealed class JsonColdStoreIndexStore
         JsonColdStoreIndexDocument document,
         CancellationToken cancellationToken)
     {
-        var json = JsonSerializer.SerializeToUtf8Bytes(document, IndexJsonOptions);
-        var bytes = EncodeDocument(json);
+        var bytes = Serialize(GetIndexPathSegments(entityName, indexName), document);
         if (_batch is not null)
         {
             _batch.Stage(GetIndexPathSegments(entityName, indexName), bytes);
+            return;
+        }
+
+        if (JsonColdStoreHeads.Applies(_options))
+        {
+            await JsonColdStoreHeads.CommitAsync(
+                _options, _protectDocuments, GetIndexPathSegments(entityName, indexName), bytes, cancellationToken);
             return;
         }
 
@@ -205,16 +268,14 @@ internal sealed class JsonColdStoreIndexStore
             cancellationToken);
     }
 
-    private byte[] EncodeDocument(ReadOnlySpan<byte> json) =>
-        _protectDocuments
-            ? JsonColdStorePayloadCodec.Encode(json, _options)
+    /// <summary>The file bytes of an index document.</summary>
+    internal byte[] Serialize(string[] segments, JsonColdStoreIndexDocument document)
+    {
+        var json = JsonSerializer.SerializeToUtf8Bytes(document, IndexJsonOptions);
+        return _protectDocuments || _options.Files is { Format: >= JsonColdStoreFileBinding.BoundFormat }
+            ? JsonColdStorePayloadCodec.Encode(json, _options, JsonColdStoreFilePath.Of(segments))
             : json.ToArray();
-
-    /// <summary>The content decides: a store being encrypted holds plain and protected documents side by side.</summary>
-    private byte[] DecodeDocument(ReadOnlySpan<byte> bytes) =>
-        JsonColdStorePayloadCodec.IsEnvelope(bytes)
-            ? JsonColdStorePayloadCodec.Decode(bytes, _options)
-            : bytes.ToArray();
+    }
 
     private static void RemoveRecordId(JsonColdStoreIndexDocument document, string recordId)
     {

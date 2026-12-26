@@ -8,7 +8,7 @@ namespace JSONColdStore.Infrastructure;
 // A comparer of the provider's own, for change detection only. A filter compares the values as it did without one.
 internal interface IJsonColdStoreChangeComparer;
 
-// A list, array, set or dictionary of built-in values that cannot change inside (nested collections of them too).
+// A list, array, set or dictionary of built-in values or plain classes (nested collections of them too).
 // It is equal to its snapshot when it holds the same elements, as they are stored, in the order they are
 // enumerated; the snapshot is a copy of the same type. A collection that cannot be copied as its own type (a Stack,
 // a collection class of the app's own) is its own snapshot, so it is compared by reference, as without a comparer.
@@ -23,21 +23,32 @@ internal sealed class JsonColdStoreCollectionComparer<TCollection, TElement>() :
 
 internal static class JsonColdStoreCollections
 {
-    /// <summary>The comparer of a collection of built-in values, or null when the type is not one.</summary>
+    /// <summary>
+    /// The comparer of a collection of built-in values or plain classes, or of a plain class that can change, or
+    /// null when the type is neither.
+    /// </summary>
     internal static ValueComparer? FindComparer(Type clrType)
     {
         // byte[]: EF Core's InMemory provider does not see a change of one element either.
-        if (clrType == typeof(byte[]) || FindElementType(clrType) is not { } element)
+        if (clrType == typeof(byte[]))
             return null;
 
-        return (ValueComparer)Activator.CreateInstance(
-            typeof(JsonColdStoreCollectionComparer<,>).MakeGenericType(clrType, element))!;
+        if (FindElementType(clrType) is { } element)
+        {
+            return (ValueComparer)Activator.CreateInstance(
+                typeof(JsonColdStoreCollectionComparer<,>).MakeGenericType(clrType, element))!;
+        }
+
+        return JsonColdStorePlainTypes.IsPlain(clrType) && !JsonColdStorePlainTypes.CannotChange(clrType)
+            ? (ValueComparer)Activator.CreateInstance(typeof(JsonColdStorePlainComparer<>).MakeGenericType(clrType))!
+            : null;
     }
 
-    internal static Type? FindElementType(Type type)
+    internal static Type? FindElementType(Type type, Func<Type, bool>? isElement = null)
     {
+        isElement ??= IsElement;
         if (type.IsArray)
-            return type.IsSZArray && IsElement(type.GetElementType()!) ? type.GetElementType() : null;
+            return type.IsSZArray && isElement(type.GetElementType()!) ? type.GetElementType() : null;
 
         if (!type.IsGenericType)
             return null;
@@ -57,7 +68,7 @@ internal static class JsonColdStoreCollections
             || definition == typeof(IReadOnlySet<>)
             || definition == typeof(SortedSet<>))
         {
-            return IsElement(arguments[0]) ? arguments[0] : null;
+            return isElement(arguments[0]) ? arguments[0] : null;
         }
 
         if (definition == typeof(Dictionary<,>)
@@ -66,7 +77,7 @@ internal static class JsonColdStoreCollections
             || definition == typeof(SortedDictionary<,>)
             || definition == typeof(SortedList<,>))
         {
-            return IsBuiltIn(arguments[0]) && IsElement(arguments[1])
+            return IsBuiltIn(arguments[0]) && isElement(arguments[1])
                 ? typeof(KeyValuePair<,>).MakeGenericType(arguments)
                 : null;
         }
@@ -74,7 +85,8 @@ internal static class JsonColdStoreCollections
         return null;
     }
 
-    private static bool IsElement(Type type) => IsBuiltIn(type) || FindElementType(type) is not null;
+    private static bool IsElement(Type type) =>
+        IsBuiltIn(type) || FindElementType(type) is not null || JsonColdStorePlainTypes.IsPlain(type);
 
     internal static bool IsBuiltIn(Type type)
     {
@@ -140,7 +152,9 @@ internal static class JsonColdStoreElements<T>
         if (JsonColdStoreCollections.IsBuiltIn(type))
             return EqualityComparer<T>.Default.Equals;
 
-        var element = JsonColdStoreCollections.FindElementType(type)!;
+        if (JsonColdStoreCollections.FindElementType(type) is not { } element)
+            return (a, b) => JsonColdStorePlainTypes.Same(a, b);
+
         return (Func<T, T, bool>)Delegate.CreateDelegate(
             typeof(Func<T, T, bool>),
             typeof(JsonColdStoreCollections<,>).MakeGenericType(type, element)
@@ -156,7 +170,9 @@ internal static class JsonColdStoreElements<T>
         if (JsonColdStoreCollections.IsBuiltIn(type))
             return value => value;
 
-        var element = JsonColdStoreCollections.FindElementType(type)!;
+        if (JsonColdStoreCollections.FindElementType(type) is not { } element)
+            return value => value is null ? value : (T)JsonColdStorePlainTypes.CopyOf(value);
+
         return (Func<T, T>)Delegate.CreateDelegate(
             typeof(Func<T, T>),
             typeof(JsonColdStoreCollections<,>).MakeGenericType(type, element)

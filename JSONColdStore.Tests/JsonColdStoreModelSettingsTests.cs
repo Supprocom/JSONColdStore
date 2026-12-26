@@ -2,6 +2,7 @@ using System.Text;
 using JSONColdStore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
@@ -57,14 +58,14 @@ public sealed class JsonColdStoreModelSettingsTests
 
     [Theory]
     [MemberData(nameof(FirstUses))]
-    public async Task AnEncryptingConverterIsRefusedAtTheFirstUseWhateverItIs(string firstUse)
+    public async Task AConverterThatCannotBeAppliedIsRefusedAtTheFirstUseWhateverItIs(string firstUse)
     {
         var directory = TestDirectory("model-first-use-" + firstUse);
-        await using var context = Context(directory, "secret", EncryptingSecret);
+        await using var context = Context(directory, "complex-secret", ComplexConverter);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Use(context, firstUse));
 
-        Assert.Contains("Secret", exception.Message);
+        Assert.Contains("Holder.Where.Street", exception.Message);
         Assert.DoesNotContain(PlainText, AllText(directory));
     }
 
@@ -74,21 +75,20 @@ public sealed class JsonColdStoreModelSettingsTests
         var directory = TestDirectory("model-message");
         using var context = Context(directory, "message", modelBuilder =>
         {
-            modelBuilder.Entity<Secret>().Property(e => e.Id).ValueGeneratedNever();
             modelBuilder.Entity<Secret>().Property(e => e.Value).HasConversion(v => Encrypt(v), v => Decrypt(v));
-            modelBuilder.Entity<Secret>().Property(e => e.Other).HasConversion(v => Encrypt(v), v => Decrypt(v));
-            modelBuilder.Entity<Note>().Property(e => e.Id).ValueGeneratedNever();
-            modelBuilder.Entity<Note>().Property(e => e.Text).HasConversion<RotConverter>();
-            modelBuilder.Entity<Note>().Property(e => e.Color).HasConversion<string>();
+            modelBuilder.Entity<Holder>().ComplexProperty<Address>(
+                e => e.Where,
+                b => { b.Property(i => i.Street).HasConversion<RotConverter>(); });
+            modelBuilder.Entity<Tagged>().PrimitiveCollection(e => e.Tags).ElementType().HasConversion<RotConverter>();
         });
 
         var exception = Assert.Throws<InvalidOperationException>(() => context.Model);
 
         Assert.Equal(
-            "JSONColdStore doesn't apply value converters yet, so these values would be stored as they are:\n"
-            + "  Note.Text (RotConverter)\n"
-            + "  Secret.Other (ValueConverter<String, String>)\n"
-            + "  Secret.Value (ValueConverter<String, String>)\n"
+            "JSONColdStore doesn't apply value converters to elements of a collection or inside a complex type, "
+            + "so these values would be stored as they are:\n"
+            + "  Holder.Where.Street (RotConverter)\n"
+            + "  Tagged.Tags, elements (RotConverter)\n"
             + "If a converter protects a value, for example by encrypting it, earlier values already lie readable "
             + "in the store's records, indexes, snapshots, backups and quarantine. "
             + "To protect the values, give the store its own encryption key. "
@@ -98,12 +98,13 @@ public sealed class JsonColdStoreModelSettingsTests
             exception.Message);
         Assert.DoesNotContain('\u2014', exception.Message);
         Assert.DoesNotContain("e.g.", exception.Message);
-        Assert.DoesNotContain("Color", exception.Message);
+        Assert.DoesNotContain("Secret", exception.Message);
     }
 
     [Fact]
     public async Task TheAnnotationPermitsOnlyTheValueTrue()
     {
+        // True stores the value as it is. Any other value of the annotation leaves the converter applied.
         var directory = TestDirectory("model-annotation-true");
         await using (var context = Context(directory, "annotation-true", modelBuilder => ConfigureSecret(modelBuilder, true)))
         {
@@ -112,6 +113,7 @@ public sealed class JsonColdStoreModelSettingsTests
             await context.SaveChangesAsync();
         }
 
+        Assert.Contains(PlainText, AllText(directory));
         await using (var context = Context(directory, "annotation-true", modelBuilder => ConfigureSecret(modelBuilder, true)))
         {
             Assert.Equal(PlainText, (await context.Set<Secret>().SingleAsync(e => e.Id == 1)).Value);
@@ -120,27 +122,41 @@ public sealed class JsonColdStoreModelSettingsTests
         foreach (var notPermission in new object[] { false, "true", "True", 1, null! })
         {
             var key = "annotation-not-" + (notPermission?.GetType().Name ?? "null") + "-" + notPermission;
-            await using var refused = Context(
-                TestDirectory("model-" + key),
-                key,
-                modelBuilder => ConfigureSecret(modelBuilder, notPermission));
+            var other = TestDirectory("model-" + key);
+            await using (var context = Context(other, key, modelBuilder => ConfigureSecret(modelBuilder, notPermission)))
+            {
+                context.Add(new Secret { Id = 1, Value = PlainText });
+                await context.SaveChangesAsync();
+            }
 
-            Assert.Throws<InvalidOperationException>(() => refused.Model);
+            Assert.DoesNotContain(PlainText, AllText(other));
+            await using (var context = Context(other, key, modelBuilder => ConfigureSecret(modelBuilder, notPermission)))
+            {
+                Assert.Equal(PlainText, (await context.Set<Secret>().SingleAsync(e => e.Id == 1)).Value);
+            }
         }
     }
 
     [Theory]
     [MemberData(nameof(WaysToSetOne))]
-    public void EveryWayToSetAConverterIsRefusedAndAnAnnotationPermitsIt(string way)
+    public void EveryWayToSetAConverterIsAppliedOrRefusedAndAnAnnotationTurnsItOff(string way)
     {
-        var refused = Assert.Throws<InvalidOperationException>(
-            () => Context(TestDirectory("model-way-" + way), "way-" + way, Ways[way](null), Conventions(way)).Model);
-        Assert.Contains(WayProperty[way], refused.Message);
+        if (way is "complex" or "element")
+        {
+            var refused = Assert.Throws<InvalidOperationException>(
+                () => Context(TestDirectory("model-way-" + way), "way-" + way, Ways[way](null), Conventions(way)).Model);
+            Assert.Contains(WayProperty[way], refused.Message);
+        }
+        else
+        {
+            using var applied = Context(TestDirectory("model-way-" + way), "way-" + way, Ways[way](null), Conventions(way));
+            Assert.True(JSONColdStore.Infrastructure.JsonColdStoreModelDescriptor.Create(applied).HasConversions);
+        }
 
         using var permitted = Context(
             TestDirectory("model-way-" + way), "way-ok-" + way, Ways[way](true), Conventions(way));
 
-        Assert.NotNull(permitted.Model);
+        Assert.False(JSONColdStore.Infrastructure.JsonColdStoreModelDescriptor.Create(permitted).HasConversions);
     }
 
     [Fact]
@@ -150,7 +166,7 @@ public sealed class JsonColdStoreModelSettingsTests
         var model = BuildUnvalidatedModel(directory, modelBuilder =>
         {
             modelBuilder.Entity<Secret>().Property(e => e.Id).ValueGeneratedNever();
-            modelBuilder.Entity<Secret>().Property(e => e.Value).HasConversion(v => Encrypt(v), v => Decrypt(v));
+            ComplexConverter(modelBuilder);
         });
         var builder = new DbContextOptionsBuilder<DbContext>();
         builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
@@ -160,7 +176,7 @@ public sealed class JsonColdStoreModelSettingsTests
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
             () => context.Database.CanConnectAsync());
-        Assert.Contains("Secret.Value", exception.Message);
+        Assert.Contains("Holder.Where.Street", exception.Message);
 
         // The app caught the error and goes on: the same context and a new one are refused again.
         await Assert.ThrowsAsync<InvalidOperationException>(() => context.Database.CanConnectAsync());
@@ -225,8 +241,8 @@ public sealed class JsonColdStoreModelSettingsTests
 
         var refused = Assert.Throws<InvalidOperationException>(() =>
             JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(
-                BuildUnvalidatedModel(directory, EncryptingSecret)));
-        Assert.Contains("Secret.Value", refused.Message);
+                BuildUnvalidatedModel(directory, ComplexConverter)));
+        Assert.Contains("Holder.Where.Street", refused.Message);
 
         var elements = Assert.Throws<InvalidOperationException>(() =>
             JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(
@@ -241,18 +257,22 @@ public sealed class JsonColdStoreModelSettingsTests
     public async Task AConverterOfTheTypeMappingAloneIsRefusedInAContextAlsoAfterTheModelWasCheckedWithoutMappings()
     {
         var directory = TestDirectory("model-mapping-converter");
-        var model = BuildUnvalidatedModel(directory, modelBuilder => SecretValue(modelBuilder));
-        Assert.Null(model.FindEntityType(typeof(Secret))!.FindProperty(nameof(Secret.Value))!.GetValueConverter());
+        // A member of a complex type: there a converter is refused, on a property of an entity it is applied.
+        var model = BuildUnvalidatedModel(directory, modelBuilder =>
+            modelBuilder.Entity<Holder>().ComplexProperty<Address>(e => e.Where, b => { b.Property(i => i.Street); }));
+        Assert.Null(model.FindEntityType(typeof(Holder))!.FindComplexProperty(nameof(Holder.Where))!
+            .ComplexType.FindProperty(nameof(Address.Street))!.GetValueConverter());
         JSONColdStore.Infrastructure.JsonColdStoreConverterCheck.CheckOnce(model);
         var builder = new DbContextOptionsBuilder<DbContext>();
         builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
         builder.UseModel(model);
         builder.ReplaceService<ITypeMappingSource, RotMappingSource>();
+        builder.ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
 
         await using var context = new DbContext(builder.Options);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => context.Database.CanConnectAsync());
-        Assert.Contains("Secret.Value", exception.Message);
+        Assert.Contains("Holder.Where.Street", exception.Message);
     }
 
     [Fact]
@@ -416,7 +436,10 @@ public sealed class JsonColdStoreModelSettingsTests
             property.HasAnnotation(Annotation, permission);
     }
 
-    private static void EncryptingSecret(ModelBuilder modelBuilder) => ConfigureSecret(modelBuilder, null);
+    private static void ComplexConverter(ModelBuilder modelBuilder) =>
+        modelBuilder.Entity<Holder>().ComplexProperty<Address>(
+            e => e.Where,
+            b => { b.Property(i => i.Street).HasConversion<RotConverter>(); });
 
     private static void Annotate<T>(PropertyBuilder<T> builder, bool? permit)
     {
@@ -463,6 +486,7 @@ public sealed class JsonColdStoreModelSettingsTests
         var builder = new DbContextOptionsBuilder<ModelContext>();
         builder.UseJsonColdStoreDatabase(directory, store => store.UseFsyncOnWrite(false));
         builder.ReplaceService<IModelCacheKeyFactory, KeyFactory>();
+        builder.ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
         return new ModelContext(builder.Options, key, build, conventions);
     }
 
