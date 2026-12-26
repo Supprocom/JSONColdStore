@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using JSONColdStore.Storage;
 using Microsoft.EntityFrameworkCore;
@@ -10,6 +11,7 @@ public sealed class JsonColdStoreReaderWaitTests(ITestOutputHelper output)
 {
     private const int Records = 200;
     private const int Reads = 500;
+    private const int Readers = 4;
 
     [Fact]
     public async Task AReaderAgainstAWriterThatNeverPausesNeverFailsAndIsNeverMixed()
@@ -43,33 +45,49 @@ public sealed class JsonColdStoreReaderWaitTests(ITestOutputHelper output)
         });
 
         var longest = TimeSpan.Zero;
+        var gate = new object();
+        var done = 0;
         var mixed = 0;
-        var failed = new List<string>();
-        using (var reader = NewContext(root))
-        {
-            for (var read = 0; read < Reads; read++)
-            {
-                var watch = Stopwatch.StartNew();
-                try
+        var failed = new ConcurrentQueue<string>();
+        // The readers run beside each other, each with a context and a thread of its own.
+        var readers = Enumerable.Range(0, Readers)
+            .Select(_ => Task.Factory.StartNew(
+                () =>
                 {
-                    var versions = reader.Items.AsNoTracking().Select(i => i.Version).ToList();
-                    if (versions.Count != Records || versions.Distinct().Count() != 1)
-                        mixed++;
-                }
-                catch (Exception exception)
-                {
-                    failed.Add(exception.GetType().Name + ": " + exception.Message);
-                }
+                    using var reader = NewContext(root);
+                    for (var read = 0; read < Reads / Readers; read++)
+                    {
+                        var watch = Stopwatch.StartNew();
+                        try
+                        {
+                            var versions = reader.Items.AsNoTracking().Select(i => i.Version).ToList();
+                            if (versions.Count != Records || versions.Distinct().Count() != 1)
+                                Interlocked.Increment(ref mixed);
+                        }
+                        catch (Exception exception)
+                        {
+                            failed.Enqueue(exception.GetType().Name + ": " + exception.Message);
+                        }
 
-                if (watch.Elapsed > longest)
-                    longest = watch.Elapsed;
-            }
-        }
+                        Interlocked.Increment(ref done);
+                        lock (gate)
+                        {
+                            if (watch.Elapsed > longest)
+                                longest = watch.Elapsed;
+                        }
+                    }
+                },
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default))
+            .ToArray();
+        await Task.WhenAll(readers);
 
         Volatile.Write(ref reading, false);
         await writer;
 
         output.WriteLine($"{Reads} reads of {Records} records against {saves} saves of {Records} records without a pause (fsync on): longest read {longest.TotalMilliseconds:F0} ms, mixed {mixed}, failed {failed.Count}");
+        Assert.Equal(Reads, done);
         Assert.Empty(failed);
         Assert.Equal(0, mixed);
     }
